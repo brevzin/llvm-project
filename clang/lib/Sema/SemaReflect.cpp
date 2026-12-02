@@ -4371,10 +4371,14 @@ bool Sema::EvaluateInjectMembersAnnotation(Decl *TagDecl, unsigned Index,
   }
   Out = ER.Val.getTokenSequence();
 
-  // Injections queued by the callback target scopes outside the class; they
-  // drain after the class completes, like on_complete's.
-  PendingInjections.append(ER.PendingInjections.begin(),
-                           ER.PendingInjections.end());
+  // Injections queued by the callback target scopes outside the class; a unary
+  // queue_injection targets the nearest enclosing namespace, like on_complete's.
+  DeclContext *NS = RD->getDeclContext()->getEnclosingNamespaceContext();
+  for (Expr::EvalStatus::TokenInjection Inj : ER.PendingInjections) {
+    if (!Inj.TargetDC)
+      Inj.TargetDC = NS;
+    PendingInjections.push_back(Inj);
+  }
   return true;
 }
 

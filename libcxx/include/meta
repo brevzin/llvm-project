@@ -640,6 +640,7 @@ enum : unsigned {
   __metafn_transform_type,
   __metafn_display_string_of,
   __metafn_is_convertible_type,
+  __metafn_injection_context,
 };
 
 consteval auto __workaround_expand_compiler_builtins(info type) -> info;
@@ -3891,6 +3892,20 @@ consteval auto as_lvalue(info r) -> info {
 // ordinary constant expression is an error.
 consteval auto macro_expansion_context() -> info {
   return __metafunction(detail::__metafn_macro_expansion_context);
+}
+
+// Reflects the scope that a unary queue_injection(...) called here would
+// inject into: the enclosing class, namespace, or function for a consteval
+// block, or the nearest enclosing namespace for an annotation callback
+// (on_complete, on_template_defined, inject_members). Unlike current_class() /
+// current_namespace(), this is dynamic: a helper function called from a
+// consteval block or callback observes the block's or callback's injection
+// target, not its own lexical scope.
+//
+// Only meaningful in a plainly constant-evaluated context; evaluating it in an
+// ordinary constant expression or macro body is an error.
+consteval auto injection_context() -> info {
+  return __metafunction(detail::__metafn_injection_context);
 }
 
 // Makes the macro being expanded wait for template instantiation. In a

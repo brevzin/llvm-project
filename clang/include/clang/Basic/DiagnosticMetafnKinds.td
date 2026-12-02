@@ -133,6 +133,9 @@ def metafn_interpolation_not_type_reflection : Note<
 def metafn_no_macro_expansion_context : Note<
   "std::meta::macro_expansion_context() is only available while expanding an "
   "expression macro">;
+def metafn_no_injection_context : Note<
+  "std::meta::injection_context() is only available in a plainly "
+  "constant-evaluated context">;
 def metafn_expand_at_instantiation : Note<
   "expansion of the macro waits for template instantiation">;
 def metafn_no_expand_at_instantiation_context : Note<

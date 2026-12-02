@@ -809,6 +809,12 @@ static bool macro_expansion_context(APValue &Result, ASTContext &C,
                                     ArrayRef<Expr *> Args,
                                     Decl *ContainingDecl);
 
+static bool injection_context(APValue &Result, ASTContext &C,
+                              MetaActions &Meta, EvalFn Evaluator,
+                              DiagFn Diagnoser, bool AllowInjection,
+                              QualType ResultTy, SourceRange Range,
+                              ArrayRef<Expr *> Args, Decl *ContainingDecl);
+
 static bool declaration_of(APValue &Result, ASTContext &C, MetaActions &Meta,
                            EvalFn Evaluator, DiagFn Diagnoser,
                            bool AllowInjection, QualType ResultTy,
@@ -1183,6 +1189,7 @@ static constexpr Metafunction Metafunctions[] = {
     {Metafunction::MFRK_metaInfo, 2, 2, transform_type},
     {Metafunction::MFRK_spliceFromArg, 3, 3, display_string_of},
     {Metafunction::MFRK_bool, 3, 3, is_convertible_type},
+    {Metafunction::MFRK_metaInfo, 0, 0, injection_context},
 };
 constexpr const unsigned NumMetafunctions = sizeof(Metafunctions) /
                                             sizeof(Metafunction);
@@ -4663,6 +4670,41 @@ bool macro_expansion_context(APValue &Result, ASTContext &C, MetaActions &Meta,
     return SetAndSucceed(Result, makeReflection(C.getCanonicalTagType(RD)));
 
   return SetAndSucceed(Result, makeReflection(ContainingDecl));
+}
+
+bool injection_context(APValue &Result, ASTContext &C, MetaActions &Meta,
+                       EvalFn Evaluator, DiagFn Diagnoser,
+                       bool AllowInjection, QualType ResultTy,
+                       SourceRange Range, ArrayRef<Expr *> Args,
+                       Decl *ContainingDecl) {
+  assert(ResultTy == C.MetaInfoTy);
+
+  if (!AllowInjection || !ContainingDecl)
+    return Diagnoser(Range.getBegin(), diag::metafn_no_injection_context)
+        << Range;
+
+  Decl *Ctx = ContainingDecl;
+  if (auto *TD = dyn_cast<TagDecl>(Ctx)) {
+    // Annotation callbacks (on_complete, on_template_defined, inject_members):
+    // a unary queue_injection targets the nearest namespace enclosing the type.
+    Ctx = cast<Decl>(TD->getDeclContext()->getEnclosingNamespaceContext());
+  } else {
+    // Consteval block: walk out of ConstevalBlockDecl and any non-scope
+    // contexts (e.g. linkage specs) to the enclosing function, class, or
+    // namespace.
+    while (!isa<FunctionDecl, RecordDecl, NamespaceDecl, TranslationUnitDecl>(
+        Ctx)) {
+      if (auto *DC = Ctx->getDeclContext())
+        Ctx = cast<Decl>(DC);
+      else
+        break;
+    }
+  }
+
+  if (auto *RD = dyn_cast<CXXRecordDecl>(Ctx))
+    return SetAndSucceed(Result, makeReflection(C.getCanonicalTagType(RD)));
+
+  return SetAndSucceed(Result, makeReflection(Ctx));
 }
 
 // In a templated invocation context, ends the macro's evaluation so that the
