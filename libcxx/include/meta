@@ -730,6 +730,37 @@ public:
     return __metafunction(detail::__metafn_tokens_subseq, *this, __pos, __n);
   }
 
+  consteval auto remove_prefix(size_type __n) -> void {
+    *this = subseq(__n);
+  }
+  consteval auto remove_suffix(size_type __n) -> void {
+    *this = subseq(0, size() - __n);
+  }
+
+  consteval auto starts_with(token_sequence const& __t) const -> bool {
+    return size() >= __t.size() && subseq(0, __t.size()) == __t;
+  }
+  consteval auto starts_with(token __t) const -> bool {
+    return !empty() && front() == __t;
+  }
+  consteval auto starts_with(punctuator __p) const -> bool {
+    return !empty() &&
+           __metafunction(detail::__metafn_tokens_find, front(),
+                          static_cast<size_t>(__p), size_t(0), false) == 0;
+  }
+
+  consteval auto ends_with(token_sequence const& __t) const -> bool {
+    return size() >= __t.size() && subseq(size() - __t.size()) == __t;
+  }
+  consteval auto ends_with(token __t) const -> bool {
+    return !empty() && back() == __t;
+  }
+  consteval auto ends_with(punctuator __p) const -> bool {
+    return !empty() &&
+           __metafunction(detail::__metafn_tokens_find, back(),
+                          static_cast<size_t>(__p), size_t(0), false) == 0;
+  }
+
   // The position of the first occurrence, at or after __pos, of a token
   // sequence (all of its tokens, in order), a token, or a punctuator; npos if
   // there is none. (An empty sequence occurs at __pos.)
@@ -770,6 +801,26 @@ public:
                           static_cast<size_t>(__p), __pos, true);
   }
 
+  consteval auto contains(token_sequence const& __t) const -> bool {
+    return find(__t) != npos;
+  }
+  consteval auto contains(token __t) const -> bool {
+    return find(__t) != npos;
+  }
+  consteval auto contains(punctuator __p) const -> bool {
+    return find(__p) != npos;
+  }
+
+  consteval auto balanced_contains(token_sequence const& __t) const -> bool {
+    return balanced_find(__t) != npos;
+  }
+  consteval auto balanced_contains(token __t) const -> bool {
+    return balanced_find(__t) != npos;
+  }
+  consteval auto balanced_contains(punctuator __p) const -> bool {
+    return balanced_find(__p) != npos;
+  }
+
   // The tokens before and after the first occurrence of the separator (as
   // find), or, if there is none, all of them and none.
   consteval auto split_at(token_sequence const& __t) const
@@ -799,6 +850,56 @@ public:
   consteval auto balanced_split_at(punctuator __p) const
       -> pair<token_sequence, token_sequence> {
     return __split(balanced_find(__p), 1);
+  }
+
+private:
+  template <class _Needle>
+  consteval auto __split_all(_Needle const& __needle, size_type __n,
+                             bool __balanced) const -> vector<token_sequence> {
+    vector<token_sequence> __out;
+    if (empty())
+      return __out;
+    if (__n == 0) {
+      __out.push_back(*this);
+      return __out;
+    }
+    size_type __pos = 0;
+    for (;;) {
+      size_type __i = __metafunction(detail::__metafn_tokens_find, *this,
+                                     __needle, __pos, __balanced);
+      if (__i == npos) {
+        __out.push_back(subseq(__pos));
+        return __out;
+      }
+      __out.push_back(subseq(__pos, __i - __pos));
+      __pos = __i + __n;
+    }
+  }
+
+public:
+  // All subsequences separated by occurrences of the separator (as find /
+  // balanced_find). Empty input yields an empty vector.
+  consteval auto split(token_sequence const& __t) const
+      -> vector<token_sequence> {
+    return __split_all(__t, __t.size(), false);
+  }
+  consteval auto split(token __t) const -> vector<token_sequence> {
+    return __split_all(__t, 1, false);
+  }
+  consteval auto split(punctuator __p) const -> vector<token_sequence> {
+    return __split_all(static_cast<size_t>(__p), 1, false);
+  }
+
+  consteval auto balanced_split(token_sequence const& __t) const
+      -> vector<token_sequence> {
+    return __split_all(__t, __t.size(), true);
+  }
+  consteval auto balanced_split(token __t) const -> vector<token_sequence> {
+    return __split_all(__t, 1, true);
+  }
+  consteval auto balanced_split(punctuator __p) const
+      -> vector<token_sequence> {
+    return __split_all(static_cast<size_t>(__p), 1, true);
   }
 
   // Appending and concatenating, and comparing token by token. (Hidden

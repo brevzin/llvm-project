@@ -158,4 +158,86 @@ static_assert(splits(nested.balanced_split_at(^^{ , h }),
 static_assert(splits((^^{ f(a, b) }).balanced_split_at(punctuator::comma),
                      ^^{ f(a, b) }, token_sequence()));
 
+// ----------------------------------------- contains / balanced_contains ---
+
+static_assert(ts.contains(punctuator::colon));
+static_assert(ts.contains(^^{ b : c }));
+static_assert(ts.contains(ts[1]));
+static_assert(!ts.contains(punctuator::minus));
+static_assert(!token_sequence().contains(punctuator::plus));
+
+static_assert(nested.contains(punctuator::comma));
+static_assert(nested.balanced_contains(punctuator::comma));
+static_assert(nested.contains(^^{ c }));
+static_assert(!nested.balanced_contains(^^{ c }));
+static_assert(nested.balanced_contains(^^{ h }));
+
+// --------------------------------------------- starts_with / ends_with ----
+
+static_assert(ts.starts_with(^^{ a + b }));
+static_assert(ts.starts_with(ts[0]));
+static_assert((^^{ + a }).starts_with(punctuator::plus));
+static_assert((^^{ <% x %> }).starts_with(punctuator::left_brace));
+static_assert(!ts.starts_with(^^{ b }));
+static_assert(!token_sequence().starts_with(punctuator::plus));
+static_assert(token_sequence().starts_with(token_sequence()));
+
+static_assert(ts.ends_with(^^{ c + d }));
+static_assert(ts.ends_with(ts[6]));
+static_assert((^^{ a + }).ends_with(punctuator::plus));
+static_assert((^^{ <% x %> }).ends_with(punctuator::right_brace));
+static_assert(!ts.ends_with(^^{ c }));
+static_assert(!token_sequence().ends_with(punctuator::plus));
+static_assert(token_sequence().ends_with(token_sequence()));
+
+// ----------------------------------------- remove_prefix / remove_suffix --
+
+consteval bool test_remove() {
+  token_sequence s = ^^{ a + b : c + d };
+  s.remove_prefix(2);
+  if (s != ^^{ b : c + d })
+    return false;
+  s.remove_suffix(2);
+  if (s != ^^{ b : c })
+    return false;
+  return true;
+}
+static_assert(test_remove());
+
+// ----------------------------------------------- split / balanced_split ---
+
+static_assert(token_sequence().split(punctuator::comma).empty());
+static_assert(token_sequence().balanced_split(punctuator::comma).empty());
+
+static_assert((^^{ a, b, c }).split(punctuator::comma) ==
+              std::vector<token_sequence>{^^{ a }, ^^{ b }, ^^{ c }});
+static_assert((^^{ a, b, c }).split(^^{ , }) ==
+              std::vector<token_sequence>{^^{ a }, ^^{ b }, ^^{ c }});
+static_assert((^^{ a, b, c }).split((^^{ , })[0]) ==
+              std::vector<token_sequence>{^^{ a }, ^^{ b }, ^^{ c }});
+
+// Trailing and leading separators preserve empty parts.
+static_assert((^^{ a, }).split(punctuator::comma) ==
+              std::vector<token_sequence>{^^{ a }, token_sequence()});
+static_assert((^^{ , a }).split(punctuator::comma) ==
+              std::vector<token_sequence>{token_sequence(), ^^{ a }});
+
+// Multi-token separator, no match, and empty separator.
+static_assert((^^{ a :: b :: c }).split(^^{ :: }) ==
+              std::vector<token_sequence>{^^{ a }, ^^{ b }, ^^{ c }});
+static_assert((^^{ a + b }).split(punctuator::comma) ==
+              std::vector<token_sequence>{^^{ a + b }});
+static_assert((^^{ a, b }).split(token_sequence()) ==
+              std::vector<token_sequence>{^^{ a, b }});
+
+// Balanced split ignores nested separators.
+static_assert(nested.balanced_split(punctuator::comma) ==
+              std::vector<token_sequence>{^^{ f(a, b) }, ^^{ [c, d] },
+                                          ^^{ {e, g} }, ^^{ h }});
+static_assert(nested.balanced_split(^^{ , }) ==
+              std::vector<token_sequence>{^^{ f(a, b) }, ^^{ [c, d] },
+                                          ^^{ {e, g} }, ^^{ h }});
+static_assert((^^{ f(a, b) }).balanced_split(punctuator::comma) ==
+              std::vector<token_sequence>{^^{ f(a, b) }});
+
 int main() {}
