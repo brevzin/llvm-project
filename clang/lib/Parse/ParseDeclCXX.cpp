@@ -1304,6 +1304,12 @@ void Parser::ProcessTokenInjections(
   for (auto &Inj : Injections) {
     SourceLocation Loc = Inj.Loc;
     TokenSequenceData TSD = Inj.TSD;
+    if (getLangOpts().DumpMacroExpansions && !Inj.Invocation.isValid()) {
+      std::string Header = "queue_injection";
+      if (const auto *ND = dyn_cast_or_null<NamedDecl>(Inj.TargetDC))
+        Header += " into '" + ND->getQualifiedNameAsString() + "'";
+      Actions.DumpTokenExpansion(Loc, Header, TSD);
+    }
     // Build a token stream with an eof sentinel at the end.
     SmallVector<Token, 16> Toks;
     Toks.append(TSD.begin(), TSD.end());

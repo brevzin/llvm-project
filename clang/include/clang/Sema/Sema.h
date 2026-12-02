@@ -16855,6 +16855,11 @@ public:
   /// levels of expansion unwinding from it do not each add a note.
   bool MacroExpansionDepthExceeded = false;
 
+  /// Dump a token-sequence macro expansion or injection to stderr when
+  /// -fdump-macro-expansions is enabled.
+  void DumpTokenExpansion(SourceLocation Loc, StringRef Header,
+                          const TokenSequenceData &TSD);
+
   /// Counts one level of macro expansion for the lifetime of the object.
   class MacroExpansionDepthRAII {
     Sema &S;

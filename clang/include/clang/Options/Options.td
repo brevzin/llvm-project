@@ -2196,6 +2196,10 @@ def fmacro_expansion_depth_EQ : Joined<["-"], "fmacro-expansion-depth=">,
   Group<f_Group>, Visibility<[ClangOption, CC1Option]>,
   HelpText<"Set the maximum depth of nested expression macro expansions">,
   MarshallingInfoInt<LangOpts<"MacroExpansionDepth">, "256">;
+def fdump_macro_expansions : Flag<["-"], "fdump-macro-expansions">,
+  Group<f_Group>, Visibility<[ClangOption, CC1Option]>,
+  HelpText<"Dump token-sequence macro expansions and injections to stderr">,
+  MarshallingInfoFlag<LangOpts<"DumpMacroExpansions">>;
 def fconstexpr_steps_EQ : Joined<["-"], "fconstexpr-steps=">, Group<f_Group>,
   Visibility<[ClangOption, CC1Option]>,
   HelpText<"Set the maximum number of steps in constexpr function evaluation (0 = no limit)">,

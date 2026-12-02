@@ -8494,7 +8494,176 @@ bool Sema::EvaluateMacroExpansion(Expr *Fn, FunctionDecl *Macro,
     return true;
   }
   Expansion = Result.getTokenSequence();
+  if (getLangOpts().DumpMacroExpansions)
+    DumpTokenExpansion(Fn->getBeginLoc(),
+                       "macro '" + Macro->getQualifiedNameAsString() + "'",
+                       Expansion);
   return false;
+}
+
+static void printFormattedExpansion(llvm::raw_ostream &OS, StringRef Text) {
+  // Check whether a '{' opens a multi-statement/member block (contains a ';'
+  // outside string/char literals before its matching '}'). Braced initializers
+  // like `{ 1, 2 }` and empty `{}` stay inline.
+  auto IsBlockBrace = [&](size_t Open) -> bool {
+    int Depth = 0;
+    char Quote = 0;
+    for (size_t I = Open + 1; I < Text.size(); ++I) {
+      char C = Text[I];
+      if (Quote) {
+        if (C == '\\' && I + 1 < Text.size())
+          ++I;
+        else if (C == Quote)
+          Quote = 0;
+        continue;
+      }
+      if (C == '"' || C == '\'') {
+        Quote = C;
+      } else if (C == '{') {
+        ++Depth;
+      } else if (C == '}') {
+        if (Depth == 0)
+          return false;
+        --Depth;
+      } else if (C == ';') {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  unsigned Indent = 1;
+  int ParenDepth = 0;
+  SmallVector<std::pair<bool, int>, 16> BraceStack;
+  char Quote = 0;
+  bool AtLineStart = true;
+
+  auto EmitIndent = [&] {
+    OS.indent(Indent * 2);
+    AtLineStart = false;
+  };
+  auto SkipSpaces = [&](size_t &I) {
+    while (I + 1 < Text.size() && Text[I + 1] == ' ')
+      ++I;
+  };
+
+  for (size_t I = 0; I < Text.size(); ++I) {
+    char C = Text[I];
+    if (Quote) {
+      if (AtLineStart)
+        EmitIndent();
+      OS << C;
+      if (C == '\\' && I + 1 < Text.size())
+        OS << Text[++I];
+      else if (C == Quote)
+        Quote = 0;
+      continue;
+    }
+
+    if (AtLineStart && C == ' ')
+      continue;
+
+    if (C == '"' || C == '\'') {
+      if (AtLineStart)
+        EmitIndent();
+      OS << C;
+      Quote = C;
+      continue;
+    }
+
+    if (C == '(') {
+      if (AtLineStart)
+        EmitIndent();
+      ++ParenDepth;
+      OS << C;
+      continue;
+    }
+    if (C == ')') {
+      if (AtLineStart)
+        EmitIndent();
+      if (ParenDepth > 0)
+        --ParenDepth;
+      OS << C;
+      continue;
+    }
+
+    if (C == '{') {
+      if (AtLineStart)
+        EmitIndent();
+      bool Block = IsBlockBrace(I);
+      BraceStack.push_back({Block, ParenDepth});
+      ParenDepth = 0;
+      OS << '{';
+      if (Block) {
+        ++Indent;
+        OS << '\n';
+        AtLineStart = true;
+        SkipSpaces(I);
+      }
+      continue;
+    }
+
+    if (C == '}') {
+      bool Block = false;
+      if (!BraceStack.empty()) {
+        std::tie(Block, ParenDepth) = BraceStack.pop_back_val();
+      }
+      if (Block) {
+        if (!AtLineStart)
+          OS << '\n';
+        if (Indent > 1)
+          --Indent;
+        EmitIndent();
+        OS << '}';
+        // Keep a following ';' glued to '}' (e.g. '};'), then break.
+        size_t Next = I + 1;
+        while (Next < Text.size() && Text[Next] == ' ')
+          ++Next;
+        if (Next < Text.size() && Text[Next] == ';') {
+          OS << ';';
+          I = Next;
+        }
+        SkipSpaces(I);
+        if (I + 1 < Text.size()) {
+          OS << '\n';
+          AtLineStart = true;
+        }
+      } else {
+        if (AtLineStart)
+          EmitIndent();
+        OS << '}';
+      }
+      continue;
+    }
+
+    if (C == ';' && ParenDepth == 0) {
+      if (AtLineStart)
+        EmitIndent();
+      OS << ';';
+      SkipSpaces(I);
+      if (I + 1 < Text.size()) {
+        OS << '\n';
+        AtLineStart = true;
+      }
+      continue;
+    }
+
+    if (AtLineStart)
+      EmitIndent();
+    OS << C;
+  }
+  OS << '\n';
+}
+
+void Sema::DumpTokenExpansion(SourceLocation Loc, StringRef Header,
+                              const TokenSequenceData &TSD) {
+  llvm::raw_fd_ostream &OS = llvm::errs();
+  PresumedLoc PLoc = SourceMgr.getPresumedLoc(Loc);
+  if (PLoc.isValid())
+    OS << PLoc.getFilename() << ":" << PLoc.getLine() << ":"
+       << PLoc.getColumn() << ": ";
+  OS << Header << ":\n";
+  printFormattedExpansion(OS, StringizeTokenSequence(Context, TSD));
 }
 
 ExprResult Sema::BuildExpressionMacroExpansion(

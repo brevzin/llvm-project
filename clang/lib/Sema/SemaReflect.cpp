@@ -4370,6 +4370,11 @@ bool Sema::EvaluateInjectMembersAnnotation(Decl *TagDecl, unsigned Index,
     return true;
   }
   Out = ER.Val.getTokenSequence();
+  if (getLangOpts().DumpMacroExpansions && !Out.empty())
+    DumpTokenExpansion(Loc,
+                       "inject_members into '" + RD->getQualifiedNameAsString() +
+                           "'",
+                       Out);
 
   // Injections queued by the callback target scopes outside the class; a unary
   // queue_injection targets the nearest enclosing namespace, like on_complete's.
