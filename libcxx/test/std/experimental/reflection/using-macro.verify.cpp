@@ -28,10 +28,9 @@ using std::meta::token_sequence;
 // is a comma-separated list of items, each a name or 'prefix::{ names }'.
 consteval void add_declarators(list_builder& out, token_sequence scope,
                                token_sequence names) {
-  for (std::size_t pos = 0;;) {
-    // The item runs to the next top-level comma, or to the end.
-    std::size_t comma = names.balanced_find(punctuator::comma, pos);
-    token_sequence item = names.subseq(pos, comma - pos);
+  if (names.empty())
+    std::consteval_error_str("using_", "expected a name");
+  for (token_sequence item : names.balanced_split(punctuator::comma)) {
     if (item.empty())
       std::consteval_error_str("using_", "expected a name");
 
@@ -47,10 +46,6 @@ consteval void add_declarators(list_builder& out, token_sequence scope,
       add_declarators(out, scope + item.subseq(0, open),
                       item.subseq(open + 1, close - open - 1));
     }
-
-    if (comma == token_sequence::npos)
-      return;
-    pos = comma + 1;
   }
 }
 }  // namespace using_detail

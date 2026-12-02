@@ -259,8 +259,9 @@ consteval auto parse_params(token_sequence ts) -> std::vector<param> {
 
 consteval auto parse(token_sequence ts) -> std::vector<item> {
     // strip the enclosing braces
-    if (!ts.empty() && ts[0] == punctuator::left_brace) {
-        ts = ts.subseq(1, ts.size() - 2);
+    if (ts.starts_with(punctuator::left_brace)) {
+        ts.remove_prefix(1);
+        ts.remove_suffix(1);
     }
 
     std::vector<item> items;
@@ -336,9 +337,9 @@ consteval auto parse(token_sequence ts) -> std::vector<item> {
             }
             it.params = parse_params(d.subseq(open + 1, close - open - 1));
             token_sequence quals = d.subseq(close + 1, arrow - close - 1);
-            it.is_const = quals.find(^^{ const }) != quals.npos;
-            it.is_volatile = quals.find(^^{ volatile }) != quals.npos;
-            it.is_rvalue = quals.find(punctuator::ampersand_ampersand) != quals.npos;
+            it.is_const = quals.contains(^^{ const });
+            it.is_volatile = quals.contains(^^{ volatile });
+            it.is_rvalue = quals.contains(punctuator::ampersand_ampersand);
             it.ret = d.subseq(arrow + 1);
             items.push_back(it);
             i = end + 1;
@@ -581,7 +582,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
     token_sequence base = name.subseq(0, 1), head;
     bool is_template = name.size() > 1;
     if (is_template) {
-        if (name[1] != punctuator::less || name.back() != punctuator::greater) {
+        if (name[1] != punctuator::less || !name.ends_with(punctuator::greater)) {
             std::consteval_error_str("trait", "expected 'Name' or 'Name<template-parameters>'");
         }
         head = name.subseq(2, name.size() - 3);
