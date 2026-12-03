@@ -3481,27 +3481,31 @@ static bool sameToken(const Token &A, const Token &B) {
   return true;
 }
 
-// tokens_find(tokens, needle, pos, balanced): the position of the first
-// occurrence of 'needle' -- a token sequence (a token is one token) or a
-// punctuator -- at or after 'pos', or npos. If 'balanced', only an occurrence
-// outside any brackets ((), [], {}, [: :]) opened at or after 'pos' counts,
-// and the search ends at a closer that doesn't match such an opener (the end
-// of the group 'pos' is in).
+// tokens_find(tokens, needle, pos, mode): the position of the first occurrence
+// of 'needle' -- a token sequence (a token is one token) or a punctuator -- at
+// or after 'pos', or npos.
+//   mode == 0: unbalanced search.
+//   mode == 1: balanced outside (), [], {}, [: :] opened at or after 'pos';
+//              an unmatched closer ends the search.
+//   mode == 2: balanced as mode == 1, plus '<', '>', and '>>' (outside any
+//              non-angle brackets, so '(1 > 0)' does not close '<').
 bool tokens_find(APValue &Result, ASTContext &C, MetaActions &Meta,
                  EvalFn Evaluator, DiagFn Diagnoser, bool AllowInjection,
                  QualType ResultTy, SourceRange Range, ArrayRef<Expr *> Args,
                  Decl *ContainingDecl) {
   assert(ResultTy == C.getSizeType());
-  APValue Haystack, Needle, PosV, BalancedV;
+  APValue Haystack, Needle, PosV, ModeV;
   if (!Evaluator(Haystack, Args[0], true) ||
       !Evaluator(Needle, Args[1], true) || !Evaluator(PosV, Args[2], true) ||
-      !Evaluator(BalancedV, Args[3], true))
+      !Evaluator(ModeV, Args[3], true))
     return true;
   if (!Haystack.isTokenSequence())
     return DiagnoseReflectionKind(Diagnoser, Range, "a token sequence");
   TokenSequenceData Toks = Haystack.getTokenSequence();
   uint64_t Pos = PosV.getInt().getZExtValue();
-  bool Balanced = BalancedV.getInt().getBoolValue();
+  uint64_t Mode = ModeV.getInt().getZExtValue();
+  bool Balanced = Mode != 0;
+  bool Angles = Mode == 2;
 
   // The needle: a single token kind (a punctuator, or a one-token sequence
   // that is one), a single token, or a sequence.
@@ -3542,26 +3546,53 @@ bool tokens_find(APValue &Result, ASTContext &C, MetaActions &Meta,
     return true;
   };
 
-  unsigned Depth = 0;
+  SmallVector<tok::TokenKind, 16> Stack;
   for (uint64_t I = Pos; I != Toks.size(); ++I) {
-    if (Depth == 0 && MatchesAt(I))
+    if (Stack.empty() && MatchesAt(I))
       return Found(I);
     if (!Balanced)
       continue;
-    switch (Toks[I].getKind()) {
+    tok::TokenKind TK = Toks[I].getKind();
+    switch (TK) {
     case tok::l_paren:
     case tok::l_square:
     case tok::l_brace:
     case tok::l_splice:
-      ++Depth;
+      Stack.push_back(TK);
       break;
     case tok::r_paren:
     case tok::r_square:
     case tok::r_brace:
     case tok::r_splice:
-      if (Depth == 0)
+      while (!Stack.empty() && Stack.back() == tok::less)
+        Stack.pop_back();
+      if (Stack.empty())
         return Found(NPos);
-      --Depth;
+      Stack.pop_back();
+      break;
+    case tok::less:
+      if (Angles && (Stack.empty() || Stack.back() == tok::less))
+        Stack.push_back(tok::less);
+      break;
+    case tok::greater:
+      if (Angles) {
+        if (Stack.empty())
+          return Found(NPos);
+        if (Stack.back() == tok::less)
+          Stack.pop_back();
+      }
+      break;
+    case tok::greatergreater:
+      if (Angles) {
+        for (int Cnt = 0; Cnt < 2; ++Cnt) {
+          if (Stack.empty())
+            return Found(NPos);
+          if (Stack.back() == tok::less)
+            Stack.pop_back();
+          else
+            break;
+        }
+      }
       break;
     default:
       break;

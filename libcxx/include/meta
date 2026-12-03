@@ -656,6 +656,14 @@ using token = decltype(__metafunction(detail::__metafn_token_type));
 
 enum class punctuator;
 
+struct balanced_options {
+  // Whether '<', '>', and '>>' count as brackets (in addition to (), [], {},
+  // and [: :]). Enable when parsing type, parameter, template, or base lists
+  // where template-ids appear. A '>' or '>>' closes only an open '<' outside
+  // other brackets, so '(1 > 0)' inside '<...>' does not close '<'.
+  bool angles = false;
+};
+
 // Any contiguous run of tokens: a token_sequence, a span, an array.
 template <class _Rp>
 concept __token_range =
@@ -780,25 +788,41 @@ public:
   }
 
   // The same, counting only an occurrence outside any brackets -- (), [], {},
-  // and [: :], as delimit a macro's arguments; not <> -- opened at or after
-  // __pos. A closer that matches no such opener ends the search: starting
-  // just inside a group, this finds an occurrence within it (and starting
-  // just after a '(', balanced_find(punctuator::right_paren, __pos) finds its
-  // ')').
-  consteval auto balanced_find(token_sequence const& __t,
-                               size_type __pos = 0) const -> size_type {
-    return __metafunction(detail::__metafn_tokens_find, *this, __t, __pos,
-                          true);
-  }
-  consteval auto balanced_find(token __t, size_type __pos = 0) const
+  // and [: :], as delimit a macro's arguments (plus '<', '>', '>>' when
+  // __opts.angles is true) -- opened at or after __pos. A closer that matches
+  // no such opener ends the search: starting just inside a group, this finds
+  // an occurrence within it (and starting just after a '(',
+  // balanced_find(punctuator::right_paren, __pos) finds its ')').
+  consteval auto balanced_find(token_sequence const& __t, size_type __pos = 0,
+                               balanced_options __opts = {}) const
       -> size_type {
     return __metafunction(detail::__metafn_tokens_find, *this, __t, __pos,
-                          true);
+                          __opts.angles ? size_t(2) : size_t(1));
   }
-  consteval auto balanced_find(punctuator __p, size_type __pos = 0) const
+  consteval auto balanced_find(token_sequence const& __t,
+                               balanced_options __opts) const -> size_type {
+    return balanced_find(__t, 0, __opts);
+  }
+  consteval auto balanced_find(token __t, size_type __pos = 0,
+                               balanced_options __opts = {}) const
+      -> size_type {
+    return __metafunction(detail::__metafn_tokens_find, *this, __t, __pos,
+                          __opts.angles ? size_t(2) : size_t(1));
+  }
+  consteval auto balanced_find(token __t, balanced_options __opts) const
+      -> size_type {
+    return balanced_find(__t, 0, __opts);
+  }
+  consteval auto balanced_find(punctuator __p, size_type __pos = 0,
+                               balanced_options __opts = {}) const
       -> size_type {
     return __metafunction(detail::__metafn_tokens_find, *this,
-                          static_cast<size_t>(__p), __pos, true);
+                          static_cast<size_t>(__p), __pos,
+                          __opts.angles ? size_t(2) : size_t(1));
+  }
+  consteval auto balanced_find(punctuator __p, balanced_options __opts) const
+      -> size_type {
+    return balanced_find(__p, 0, __opts);
   }
 
   consteval auto contains(token_sequence const& __t) const -> bool {
@@ -811,14 +835,17 @@ public:
     return find(__p) != npos;
   }
 
-  consteval auto balanced_contains(token_sequence const& __t) const -> bool {
-    return balanced_find(__t) != npos;
+  consteval auto balanced_contains(token_sequence const& __t,
+                                   balanced_options __opts = {}) const -> bool {
+    return balanced_find(__t, 0, __opts) != npos;
   }
-  consteval auto balanced_contains(token __t) const -> bool {
-    return balanced_find(__t) != npos;
+  consteval auto balanced_contains(token __t,
+                                   balanced_options __opts = {}) const -> bool {
+    return balanced_find(__t, 0, __opts) != npos;
   }
-  consteval auto balanced_contains(punctuator __p) const -> bool {
-    return balanced_find(__p) != npos;
+  consteval auto balanced_contains(punctuator __p,
+                                   balanced_options __opts = {}) const -> bool {
+    return balanced_find(__p, 0, __opts) != npos;
   }
 
   // The tokens before and after the first occurrence of the separator (as
@@ -839,23 +866,26 @@ public:
   // The same, at the first occurrence outside any brackets (as
   // balanced_find): 'int i : range' splits at the ':' of the declaration, not
   // one in the range (a ? b : c).
-  consteval auto balanced_split_at(token_sequence const& __t) const
+  consteval auto balanced_split_at(token_sequence const& __t,
+                                   balanced_options __opts = {}) const
       -> pair<token_sequence, token_sequence> {
-    return __split(balanced_find(__t), __t.size());
+    return __split(balanced_find(__t, 0, __opts), __t.size());
   }
-  consteval auto balanced_split_at(token __t) const
+  consteval auto balanced_split_at(token __t,
+                                   balanced_options __opts = {}) const
       -> pair<token_sequence, token_sequence> {
-    return __split(balanced_find(__t), 1);
+    return __split(balanced_find(__t, 0, __opts), 1);
   }
-  consteval auto balanced_split_at(punctuator __p) const
+  consteval auto balanced_split_at(punctuator __p,
+                                   balanced_options __opts = {}) const
       -> pair<token_sequence, token_sequence> {
-    return __split(balanced_find(__p), 1);
+    return __split(balanced_find(__p, 0, __opts), 1);
   }
 
 private:
   template <class _Needle>
   consteval auto __split_all(_Needle const& __needle, size_type __n,
-                             bool __balanced) const -> vector<token_sequence> {
+                             size_t __mode) const -> vector<token_sequence> {
     vector<token_sequence> __out;
     if (empty())
       return __out;
@@ -866,7 +896,7 @@ private:
     size_type __pos = 0;
     for (;;) {
       size_type __i = __metafunction(detail::__metafn_tokens_find, *this,
-                                     __needle, __pos, __balanced);
+                                     __needle, __pos, __mode);
       if (__i == npos) {
         __out.push_back(subseq(__pos));
         return __out;
@@ -881,25 +911,28 @@ public:
   // balanced_find). Empty input yields an empty vector.
   consteval auto split(token_sequence const& __t) const
       -> vector<token_sequence> {
-    return __split_all(__t, __t.size(), false);
+    return __split_all(__t, __t.size(), 0);
   }
   consteval auto split(token __t) const -> vector<token_sequence> {
-    return __split_all(__t, 1, false);
+    return __split_all(__t, 1, 0);
   }
   consteval auto split(punctuator __p) const -> vector<token_sequence> {
-    return __split_all(static_cast<size_t>(__p), 1, false);
+    return __split_all(static_cast<size_t>(__p), 1, 0);
   }
 
-  consteval auto balanced_split(token_sequence const& __t) const
+  consteval auto balanced_split(token_sequence const& __t,
+                                balanced_options __opts = {}) const
       -> vector<token_sequence> {
-    return __split_all(__t, __t.size(), true);
+    return __split_all(__t, __t.size(), __opts.angles ? 2 : 1);
   }
-  consteval auto balanced_split(token __t) const -> vector<token_sequence> {
-    return __split_all(__t, 1, true);
-  }
-  consteval auto balanced_split(punctuator __p) const
+  consteval auto balanced_split(token __t, balanced_options __opts = {}) const
       -> vector<token_sequence> {
-    return __split_all(static_cast<size_t>(__p), 1, true);
+    return __split_all(__t, 1, __opts.angles ? 2 : 1);
+  }
+  consteval auto balanced_split(punctuator __p,
+                                balanced_options __opts = {}) const
+      -> vector<token_sequence> {
+    return __split_all(static_cast<size_t>(__p), 1, __opts.angles ? 2 : 1);
   }
 
   // Appending and concatenating, and comparing token by token. (Hidden

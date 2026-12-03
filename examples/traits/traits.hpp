@@ -45,8 +45,9 @@
 // Reading the expansion
 // ---------------------
 // trait!(Range, {...}) expands to an ordinary struct Range, all of it written
-// out by the macro -- nothing is added later -- so `-Xclang -ast-print` shows
-// the whole implementation. For each function f declared in the trait:
+// out by the macro -- nothing is added later -- so `-fdump-macro-expansions`
+// and `-Xclang -ast-print` show the whole implementation. For each function f
+// declared in the trait:
 //
 //   __custom_f(o, args...)    the type's own f: its impl's, if it has an impl
 //                             (and then only there), otherwise its member
@@ -151,45 +152,9 @@ struct item {
     token_sequence ret;
 };
 
-consteval auto is_opener(std::meta::token t) -> bool {
-    return t == punctuator::left_paren || t == punctuator::left_square
-        || t == punctuator::left_brace || t == punctuator::less;
-}
-
 consteval auto is_closer(std::meta::token t) -> bool {
     return t == punctuator::right_paren || t == punctuator::right_square
         || t == punctuator::right_brace || t == punctuator::greater;
-}
-
-// The position of the first p outside any brackets, counting '<' '>' as
-// brackets (in a parameter declaration, they are), or npos.
-consteval auto find_top_level(token_sequence ts, punctuator p) -> size_t {
-    int depth = 0;
-    for (size_t i = 0; i < ts.size(); ++i) {
-        if (depth == 0 && ts[i] == p) {
-            return i;
-        }
-        if (is_opener(ts[i])) {
-            ++depth;
-        }
-        else if (is_closer(ts[i])) {
-            --depth;
-        }
-        else if (ts[i] == punctuator::greater_greater) {
-            depth -= 2;
-        }
-    }
-    return ts.npos;
-}
-
-consteval auto split_top_level(token_sequence ts, punctuator p) -> std::vector<token_sequence> {
-    std::vector<token_sequence> parts;
-    for (size_t at = find_top_level(ts, p); at != ts.npos; at = find_top_level(ts, p)) {
-        parts.push_back(ts.subseq(0, at));
-        ts = ts.subseq(at + 1);
-    }
-    parts.push_back(ts);
-    return parts;
 }
 
 // Whether a parameter declaration (default argument removed) names its
@@ -236,13 +201,13 @@ consteval auto is_named(token_sequence d) -> bool {
 
 consteval auto parse_params(token_sequence ts) -> std::vector<param> {
     std::vector<param> params;
-    if (ts.empty() || (ts.size() == 1 && ts[0] == ^^{ void })) {
+    if (ts.empty() || ts == ^^{ void }) {
         return params;
     }
-    for (int k = 0; token_sequence t : split_top_level(ts, punctuator::comma)) {
+    for (int k = 0; token_sequence t : ts.balanced_split(punctuator::comma, {.angles = true})) {
         param p;
-        token_sequence d = split_top_level(t, punctuator::equals)[0];
-        p.pack = find_top_level(d, punctuator::ellipsis) != d.npos;
+        token_sequence d = t.balanced_split_at(punctuator::equals, {.angles = true}).first;
+        p.pack = d.balanced_contains(punctuator::ellipsis, {.angles = true});
         if (is_named(d)) {
             p.name = d.subseq(d.size() - 1);
             p.decl = d;

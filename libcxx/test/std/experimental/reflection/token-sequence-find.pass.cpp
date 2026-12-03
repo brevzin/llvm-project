@@ -240,4 +240,30 @@ static_assert(nested.balanced_split(^^{ , }) ==
 static_assert((^^{ f(a, b) }).balanced_split(punctuator::comma) ==
               std::vector<token_sequence>{^^{ f(a, b) }});
 
+// -------------------------------------------- balanced_options{.angles} ---
+
+// Nested template-ids, '>>' closing two '<'s, and comparisons/shifts inside
+// parentheses not closing '<'.
+constexpr token_sequence param_list =
+    ^^{ std::pair<int, std::vector<int>> p, std::array<int, (1 > 0 ? 2 : 3)> a, int x = (1 >> 1) };
+
+static_assert(param_list.balanced_split(punctuator::comma, {.angles = true}) ==
+              std::vector<token_sequence>{
+                  ^^{ std::pair<int, std::vector<int>> p },
+                  ^^{ std::array<int, (1 > 0 ? 2 : 3)> a },
+                  ^^{ int x = (1 >> 1) }});
+
+static_assert((^^{ A<b, c> , d }).balanced_find(punctuator::comma, {.angles = true}) == 6);
+static_assert((^^{ A<b, c> , d }).balanced_find(punctuator::comma, 2, {.angles = true}) == 3);
+static_assert((^^{ A<b, c> , d }).balanced_find(punctuator::comma, 4, {.angles = true}) == npos);
+static_assert((^^{ A<b, c> , d }).balanced_find(punctuator::greater, 2, {.angles = true}) == 5);
+
+static_assert((^^{ std::tuple<int...> t }).balanced_contains(punctuator::ellipsis));
+static_assert(!(^^{ std::tuple<int...> t }).balanced_contains(punctuator::ellipsis, {.angles = true}));
+static_assert((^^{ std::tuple<int...> ... ts }).balanced_contains(punctuator::ellipsis, {.angles = true}));
+
+static_assert(splits(
+    (^^{ std::pair<int, int> p = {1, 2} }).balanced_split_at(punctuator::equals, {.angles = true}),
+    ^^{ std::pair<int, int> p }, ^^{ {1, 2} }));
+
 int main() {}
