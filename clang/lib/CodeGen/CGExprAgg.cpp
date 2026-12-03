@@ -130,8 +130,268 @@ public:
     return Visit(E->getReplacement());
   }
 
+  static void stripDynamicAllocs(APValue &V) {
+    switch (V.getKind()) {
+    case APValue::LValue:
+      if (V.getLValueBase().is<DynamicAllocLValue>())
+        V = APValue(APValue::LValueBase(), CharUnits::Zero(),
+                    APValue::NoLValuePath(), /*IsNullPtr=*/true);
+      return;
+    case APValue::Struct:
+      for (unsigned I = 0, N = V.getStructNumBases(); I != N; ++I)
+        stripDynamicAllocs(V.getStructBase(I));
+      for (unsigned I = 0, N = V.getStructNumFields(); I != N; ++I)
+        stripDynamicAllocs(V.getStructField(I));
+      return;
+    case APValue::Union:
+      if (V.getUnionField())
+        stripDynamicAllocs(V.getUnionValue());
+      return;
+    case APValue::Array:
+      for (unsigned I = 0, N = V.getArrayInitializedElts(); I != N; ++I)
+        stripDynamicAllocs(V.getArrayInitializedElt(I));
+      if (V.hasArrayFiller())
+        stripDynamicAllocs(V.getArrayFiller());
+      return;
+    default:
+      return;
+    }
+  }
+
+  void patchDynamicAllocs(
+      const APValue &V, QualType Ty, llvm::Value *BasePtr, CharUnits ByteOffset,
+      const llvm::DenseMap<unsigned, llvm::Value *> &AllocPtrs) {
+    ASTContext &Ctx = CGF.getContext();
+    switch (V.getKind()) {
+    case APValue::LValue: {
+      DynamicAllocLValue DA = V.getLValueBase().dyn_cast<DynamicAllocLValue>();
+      if (!DA)
+        return;
+      llvm::Value *Target = AllocPtrs.lookup(DA.getIndex());
+      assert(Target && "missing materialized allocation pointer");
+      CharUnits TargetOff = V.getLValueOffset();
+      llvm::Value *PtrVal =
+          TargetOff.isZero()
+              ? Target
+              : Builder.CreateConstInBoundsGEP1_64(CGF.Int8Ty, Target,
+                                                   TargetOff.getQuantity());
+      llvm::Value *Slot =
+          ByteOffset.isZero()
+              ? BasePtr
+              : Builder.CreateConstInBoundsGEP1_64(CGF.Int8Ty, BasePtr,
+                                                   ByteOffset.getQuantity());
+      Builder.CreateAlignedStore(PtrVal, Slot, CGF.getPointerAlign());
+      return;
+    }
+    case APValue::Struct: {
+      const CXXRecordDecl *RD = Ty->getAsCXXRecordDecl();
+      if (!RD)
+        return;
+      const ASTRecordLayout &Layout = Ctx.getASTRecordLayout(RD);
+      unsigned BaseIdx = 0;
+      for (const CXXBaseSpecifier &Base : RD->bases()) {
+        if (Base.isVirtual())
+          continue;
+        const CXXRecordDecl *BaseRD = Base.getType()->getAsCXXRecordDecl();
+        CharUnits BaseOff = ByteOffset + Layout.getBaseClassOffset(BaseRD);
+        patchDynamicAllocs(V.getStructBase(BaseIdx++), Base.getType(), BasePtr,
+                           BaseOff, AllocPtrs);
+      }
+      unsigned FieldIdx = 0;
+      for (const FieldDecl *FD : RD->fields()) {
+        if (!FD->isBitField()) {
+          CharUnits FieldOff =
+              ByteOffset +
+              Ctx.toCharUnitsFromBits(Layout.getFieldOffset(FieldIdx));
+          patchDynamicAllocs(V.getStructField(FieldIdx), FD->getType(), BasePtr,
+                             FieldOff, AllocPtrs);
+        }
+        ++FieldIdx;
+      }
+      return;
+    }
+    case APValue::Union: {
+      if (const FieldDecl *FD = V.getUnionField())
+        patchDynamicAllocs(V.getUnionValue(), FD->getType(), BasePtr,
+                           ByteOffset, AllocPtrs);
+      return;
+    }
+    case APValue::Array: {
+      const ConstantArrayType *CAT = Ctx.getAsConstantArrayType(Ty);
+      if (!CAT)
+        return;
+      QualType ElemTy = CAT->getElementType();
+      CharUnits ElemSize = Ctx.getTypeSizeInChars(ElemTy);
+      unsigned InitElts = V.getArrayInitializedElts();
+      for (unsigned I = 0; I != InitElts; ++I)
+        patchDynamicAllocs(V.getArrayInitializedElt(I), ElemTy, BasePtr,
+                           ByteOffset + ElemSize * I, AllocPtrs);
+      if (V.hasArrayFiller()) {
+        uint64_t Total = CAT->getZExtSize();
+        for (uint64_t I = InitElts; I != Total; ++I)
+          patchDynamicAllocs(V.getArrayFiller(), ElemTy, BasePtr,
+                             ByteOffset + ElemSize * I, AllocPtrs);
+      }
+      return;
+    }
+    default:
+      return;
+    }
+  }
+
+  struct FreeMaterializedAlloc final : EHScopeStack::Cleanup {
+    llvm::Value *Ptr;
+    CharUnits Align;
+    CharUnits NewAlign;
+    bool IsArrayNew;
+    FreeMaterializedAlloc(llvm::Value *Ptr, CharUnits Align, CharUnits NewAlign,
+                          bool IsArrayNew)
+        : Ptr(Ptr), Align(Align), NewAlign(NewAlign), IsArrayNew(IsArrayNew) {}
+    void Emit(CodeGenFunction &CGF, Flags F) override {
+      CodeGenModule &CGM = CGF.CGM;
+      if (Align > NewAlign) {
+        llvm::FunctionType *FTy = llvm::FunctionType::get(
+            CGF.VoidTy, {CGF.Int8PtrTy, CGF.SizeTy}, false);
+        llvm::FunctionCallee OpDel = CGM.CreateRuntimeFunction(
+            FTy, IsArrayNew ? "_ZdaPvSt11align_val_t" : "_ZdlPvSt11align_val_t");
+        CGF.EmitNounwindRuntimeCall(
+            OpDel,
+            {Ptr, llvm::ConstantInt::get(CGF.SizeTy, Align.getQuantity())});
+      } else {
+        llvm::FunctionType *FTy =
+            llvm::FunctionType::get(CGF.VoidTy, {CGF.Int8PtrTy}, false);
+        llvm::FunctionCallee OpDel =
+            CGM.CreateRuntimeFunction(FTy, IsArrayNew ? "_ZdaPv" : "_ZdlPv");
+        CGF.EmitNounwindRuntimeCall(OpDel, {Ptr});
+      }
+    }
+  };
+
+  void emitMaterializedConstantExpr(
+      ConstantExpr *E, ArrayRef<ASTContext::MaterializedAlloc> MatAllocs) {
+    ASTContext &Ctx = CGF.getContext();
+    CodeGenModule &CGM = CGF.CGM;
+    CharUnits NewAlign =
+        CharUnits::fromQuantity(Ctx.getTargetInfo().getNewAlign() / 8);
+
+    llvm::FunctionType *OpNewTy =
+        llvm::FunctionType::get(CGF.Int8PtrTy, {CGF.SizeTy}, false);
+    llvm::FunctionType *OpNewAlignedTy = llvm::FunctionType::get(
+        CGF.Int8PtrTy, {CGF.SizeTy, CGF.SizeTy}, false);
+
+    // 1. Allocate each surviving comptime block on the runtime heap and copy
+    //    its static template bytes (with dynamic-alloc pointers nulled out).
+    llvm::DenseMap<unsigned, llvm::Value *> AllocPtrs;
+    SmallVector<std::pair<EHScopeStack::stable_iterator, llvm::Instruction *>,
+                4>
+        Cleanups;
+    for (const ASTContext::MaterializedAlloc &MA : MatAllocs) {
+      const auto *NE = dyn_cast_or_null<CXXNewExpr>(MA.AllocExpr);
+      bool IsArrayNew = NE && NE->isArray();
+      CharUnits Size = Ctx.getTypeSizeInChars(MA.Type);
+      CharUnits Align = Ctx.getTypeAlignInChars(MA.Type);
+      CharUnits CookieSize = IsArrayNew ? CGM.getCXXABI().GetArrayCookieSize(NE)
+                                        : CharUnits::Zero();
+      CharUnits TotalSize = Size + CookieSize;
+
+      llvm::Value *SizeVal =
+          llvm::ConstantInt::get(CGF.SizeTy, TotalSize.getQuantity());
+      llvm::Instruction *AllocCall;
+      if (Align > NewAlign) {
+        llvm::FunctionCallee OpNewAligned = CGM.CreateRuntimeFunction(
+            OpNewAlignedTy,
+            IsArrayNew ? "_ZnamSt11align_val_t" : "_ZnwmSt11align_val_t");
+        llvm::Value *AlignVal =
+            llvm::ConstantInt::get(CGF.SizeTy, Align.getQuantity());
+        AllocCall =
+            CGF.EmitRuntimeCallOrInvoke(OpNewAligned, {SizeVal, AlignVal});
+      } else {
+        llvm::FunctionCallee OpNew =
+            CGM.CreateRuntimeFunction(OpNewTy, IsArrayNew ? "_Znam" : "_Znwm");
+        AllocCall = CGF.EmitRuntimeCallOrInvoke(OpNew, {SizeVal});
+      }
+      if (MatAllocs.size() > 1) {
+        CGF.EHStack.pushCleanup<FreeMaterializedAlloc>(
+            EHCleanup, AllocCall, Align, NewAlign, IsArrayNew);
+        Cleanups.push_back({CGF.EHStack.stable_begin(), AllocCall});
+      }
+
+      llvm::Value *ElemPtr = AllocCall;
+      if (!CookieSize.isZero()) {
+        const ConstantArrayType *CAT = Ctx.getAsConstantArrayType(MA.Type);
+        llvm::Value *NumElts =
+            llvm::ConstantInt::get(CGF.SizeTy, CAT->getZExtSize());
+        Address ElemAddr = CGM.getCXXABI().InitializeArrayCookie(
+            CGF, Address(AllocCall, CGF.Int8Ty, Align), NumElts, NE,
+            CAT->getElementType());
+        ElemPtr = ElemAddr.emitRawPointer(CGF);
+      }
+      AllocPtrs[MA.Index] = ElemPtr;
+
+      APValue Stripped = MA.Value;
+      stripDynamicAllocs(Stripped);
+      ConstantEmitter Emitter(CGM);
+      llvm::Constant *Init = Emitter.emitForInitializer(
+          Stripped, MA.Type.getAddressSpace(), MA.Type);
+      auto *GV = new llvm::GlobalVariable(
+          CGM.getModule(), Init->getType(), /*isConstant=*/true,
+          llvm::GlobalValue::PrivateLinkage, Init, ".consteval.mat");
+      GV->setAlignment(Align.getAsAlign());
+      GV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+      Emitter.finalize(GV);
+      Builder.CreateMemCpy(Address(ElemPtr, CGF.Int8Ty, Align),
+                           Address(GV, CGF.Int8Ty, Align), Size.getQuantity());
+    }
+
+    // All allocations succeeded: deactivate the exception-path cleanups; Dest's
+    // runtime destructor now owns them.
+    for (auto &[Cleanup, Dominator] : llvm::reverse(Cleanups))
+      CGF.DeactivateCleanupBlock(Cleanup, Dominator);
+
+    // 2. Store the top-level object's static template bytes into Dest.
+    APValue TopStripped = E->getAPValueResult();
+    stripDynamicAllocs(TopStripped);
+    ConstantEmitter Emitter(CGM);
+    llvm::Constant *TopInit = Emitter.emitForInitializer(
+        TopStripped, E->getType().getAddressSpace(), E->getType());
+    auto *TopGV = new llvm::GlobalVariable(
+        CGM.getModule(), TopInit->getType(), /*isConstant=*/true,
+        llvm::GlobalValue::PrivateLinkage, TopInit, ".consteval.mat.top");
+    CharUnits TopAlign = Ctx.getTypeAlignInChars(E->getType());
+    TopGV->setAlignment(TopAlign.getAsAlign());
+    TopGV->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    Emitter.finalize(TopGV);
+    CharUnits TopSize = Ctx.getTypeSizeInChars(E->getType());
+    Builder.CreateMemCpy(Dest.getAddress(), Address(TopGV, CGF.Int8Ty, TopAlign),
+                         TopSize.getQuantity());
+
+    // 3. Patch all pointers into surviving allocations in both Dest and each
+    //    allocated block.
+    patchDynamicAllocs(E->getAPValueResult(), E->getType(),
+                       Dest.getAddress().emitRawPointer(CGF), CharUnits::Zero(),
+                       AllocPtrs);
+    for (const ASTContext::MaterializedAlloc &MA : MatAllocs)
+      patchDynamicAllocs(MA.Value, MA.Type, AllocPtrs[MA.Index],
+                         CharUnits::Zero(), AllocPtrs);
+  }
+
   void VisitConstantExpr(ConstantExpr *E) {
+    bool WasExternallyDestructed = Dest.isExternallyDestructed();
     EnsureDest(E->getType());
+
+    if (auto MatAllocs = CGF.getContext().getMaterializedAllocs(E);
+        !MatAllocs.empty()) {
+      emitMaterializedConstantExpr(E, MatAllocs);
+      if (!WasExternallyDestructed) {
+        const Expr *Sub = E->getSubExpr();
+        if (const auto *EWC = dyn_cast<ExprWithCleanups>(Sub))
+          Sub = EWC->getSubExpr();
+        if (const auto *BTE = dyn_cast<CXXBindTemporaryExpr>(Sub))
+          CGF.EmitCXXTemporary(BTE->getTemporary(), E->getType(),
+                               Dest.getAddress());
+      }
+      return;
+    }
 
     if (llvm::Value *Result = ConstantEmitter(CGF).tryEmitConstantExpr(E)) {
       CGF.CreateCoercedStore(

@@ -20222,6 +20222,19 @@ static void EvaluateAndDiagnoseImmediateInvocation(
   Expr::EvalResult Eval;
   Eval.Diag = &Notes;
   ConstantExpr *CE = Candidate.getPointer();
+  // P4341 ext (runtime materialization): if the immediate invocation returns a
+  // class type with a nontrivial constexpr destructor, ensure the destructor
+  // is instantiated before evaluation so hypothetical destruction can check
+  // leak-freedom of any surviving comptime allocations.
+  if (SemaRef.getLangOpts().CPlusPlus29 && CE->isPRValue()) {
+    QualType BaseTy = SemaRef.getASTContext().getBaseElementType(CE->getType());
+    if (const CXXRecordDecl *RD = BaseTy->getAsCXXRecordDecl();
+        RD && RD->hasDefinition() && !RD->hasTrivialDestructor()) {
+      if (CXXDestructorDecl *Dtor = RD->getDestructor();
+          Dtor && Dtor->isConstexpr())
+        SemaRef.MarkFunctionReferenced(CE->getBeginLoc(), Dtor);
+    }
+  }
   bool Result = CE->EvaluateAsConstantExpr(
       Eval, SemaRef.getASTContext(), ConstantExprKind::ImmediateInvocation);
   if (!Result || !Notes.empty()) {

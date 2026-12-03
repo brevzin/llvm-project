@@ -1167,6 +1167,8 @@ public:
   llvm::Constant *VisitStmt(const Stmt *S, QualType T) { return nullptr; }
 
   llvm::Constant *VisitConstantExpr(const ConstantExpr *CE, QualType T) {
+    if (!CGM.getContext().getMaterializedAllocs(CE).empty())
+      return nullptr;
     if (llvm::Constant *Result = Emitter.tryEmitConstantExpr(CE))
       return Result;
     return Visit(CE->getSubExpr(), T);
@@ -1647,7 +1649,8 @@ ConstantEmitter::tryEmitAbstract(const APValue &value, QualType destType) {
 }
 
 llvm::Constant *ConstantEmitter::tryEmitConstantExpr(const ConstantExpr *CE) {
-  if (!CE->hasAPValueResult())
+  if (!CE->hasAPValueResult() ||
+      !CGM.getContext().getMaterializedAllocs(CE).empty())
     return nullptr;
 
   QualType RetType = CE->getType();

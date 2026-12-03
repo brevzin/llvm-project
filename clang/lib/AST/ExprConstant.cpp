@@ -929,6 +929,11 @@ namespace {
     };
     std::optional<HypotheticalDestructionState> HypDtor;
 
+    /// P4341 ext (runtime materialization): surviving DynamicAllocLValue
+    /// pointers that passed leak-free hypothetical destruction for an
+    /// immediate invocation and are permitted in CheckLValueConstantExpression.
+    llvm::SmallPtrSet<const void *, 8> MaterializingAllocs;
+
     bool isHypotheticalDestruction() const { return HypDtor.has_value(); }
 
     /// When a do-expression body terminates via `return`/`break`/`continue`
@@ -2574,6 +2579,13 @@ static bool CheckLValueConstantExpression(EvalInfo &Info, SourceLocation Loc,
       return false;
     }
   }
+
+  // P4341 ext (runtime materialization): a surviving allocation that passed
+  // leak-free hypothetical destruction for an immediate invocation will be
+  // re-allocated at runtime by CodeGen.
+  if (DynamicAllocLValue DA = Base.dyn_cast<DynamicAllocLValue>();
+      DA && Info.MaterializingAllocs.contains(DA.getOpaqueValue()))
+    return true;
 
   // Check that the object is a global. Note that the fake 'this' object we
   // manufacture when checking potential constant expressions is conservatively
@@ -9509,7 +9521,7 @@ public:
     return StmtVisitorTy::Visit(E->getFunctionName());
   }
   bool VisitConstantExpr(const ConstantExpr *E) {
-    if (E->hasAPValueResult())
+    if (E->hasAPValueResult() && Info.Ctx.getMaterializedAllocs(E).empty())
       return DerivedSuccess(E->getAPValueResult(), E);
 
     return StmtVisitorTy::Visit(E->getSubExpr());
@@ -25200,6 +25212,73 @@ bool Expr::EvaluateAsConstantExpr(EvalResult &Result, const ASTContext &Ctx,
 
   if (!Info.discardCleanups())
     llvm_unreachable("Unhandled cleanup; missing full expression marker?");
+
+  // P4341 ext (runtime materialization): if comptime allocations survived an
+  // immediate invocation returning a prvalue with a nontrivial constexpr
+  // destructor, verify leak-freedom via hypothetical destruction (with no
+  // immutability restriction, since the real runtime destructor will run on
+  // freshly ::operator new'd heap blocks). On success, attach the surviving
+  // allocations to the ConstantExpr for CodeGen to materialize at runtime.
+  if (!Info.HeapAllocs.empty() &&
+      (Kind == ConstantExprKind::ImmediateInvocation ||
+       Kind == ConstantExprKind::EscalatoryImmediateInvocation) &&
+      isa<ConstantExpr>(this) && Ctx.getLangOpts().CPlusPlus29 &&
+      isPRValue()) {
+    const CXXRecordDecl *RD = Ctx.getBaseElementType(T)->getAsCXXRecordDecl();
+    const CXXDestructorDecl *Dtor =
+        (RD && RD->hasDefinition() && !RD->hasTrivialDestructor())
+            ? RD->getDestructor()
+            : nullptr;
+    if (Dtor && Dtor->isConstexpr()) {
+      Expr::EvalStatus DtorStatus;
+      DtorStatus.Diag = Result.Diag;
+      EvalInfo DtorInfo(Ctx, DtorStatus, EvaluationMode::ConstantExpression);
+      DtorInfo.InConstantContext = true;
+
+      {
+        FullExpressionRAII DtorScope(DtorInfo);
+        LValue DtorLVal;
+        APValue &DestroyedValue = DtorInfo.CurrentCall->createTemporary(
+            &BaseMTE, T, ScopeKind::FullExpression, DtorLVal);
+        DestroyedValue = Result.Val;
+        DtorInfo.NumHeapAllocs = Info.NumHeapAllocs;
+        for (const auto &[DA, Alloc] : Info.HeapAllocs) {
+          auto It = DtorInfo.HeapAllocs.emplace(std::piecewise_construct,
+                                                std::forward_as_tuple(DA),
+                                                std::tuple<>());
+          It.first->second.Value = Alloc.Value;
+          It.first->second.AllocExpr = Alloc.AllocExpr;
+          It.first->second.AllocType = Alloc.AllocType;
+        }
+
+        if (!DtorScope.destroy() || DtorStatus.HasSideEffects)
+          return false;
+      }
+      if (!DtorInfo.discardCleanups())
+        llvm_unreachable("Unhandled cleanup; missing full expression marker?");
+      if (!CheckMemoryLeaks(DtorInfo))
+        return false;
+
+      // Leak-free! Allow these surviving DynamicAllocLValues during
+      // permitted-result checking and attach them to the ConstantExpr.
+      SmallVector<ASTContext::MaterializedAlloc, 4> MatAllocs;
+      for (const auto &[DA, Alloc] : Info.HeapAllocs) {
+        Info.MaterializingAllocs.insert(DA.getOpaqueValue());
+        MatAllocs.push_back({DynamicAllocLValue(DA).getIndex(), Alloc.AllocType,
+                             Alloc.Value, Alloc.AllocExpr});
+      }
+      for (const auto &MA : MatAllocs) {
+        CheckedTemporaries CheckedTemps;
+        if (!CheckEvaluationResult(
+                CheckEvaluationResultKind::ConstantExpressionAllowUninit, Info,
+                getExprLoc(), MA.Type, MA.Value, Kind,
+                /*SubobjectDecl=*/nullptr, CheckedTemps))
+          return false;
+      }
+      Ctx.setMaterializedAllocs(cast<ConstantExpr>(this), std::move(MatAllocs));
+      Info.HeapAllocs.clear();
+    }
+  }
 
   if (!CheckConstantExpression(Info, getExprLoc(), getStorageType(Ctx, this),
                                Result.Val, Kind))

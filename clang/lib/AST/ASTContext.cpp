@@ -14054,6 +14054,19 @@ ASTContext::findPersistentAllocDecl(const VarDecl *OwningVar,
   return PersistentAllocDecls.lookup({Key, AllocIndex});
 }
 
+void ASTContext::setMaterializedAllocs(
+    const ConstantExpr *CE, SmallVector<MaterializedAlloc, 4> Allocs) const {
+  MaterializedConstExprAllocs[CE] = std::move(Allocs);
+}
+
+ArrayRef<ASTContext::MaterializedAlloc>
+ASTContext::getMaterializedAllocs(const ConstantExpr *CE) const {
+  auto It = MaterializedConstExprAllocs.find(CE);
+  if (It == MaterializedConstExprAllocs.end())
+    return {};
+  return It->second;
+}
+
 bool ASTContext::AtomicUsesUnsupportedLibcall(const AtomicExpr *E) const {
   const llvm::Triple &T = getTargetInfo().getTriple();
   if (!T.isOSDarwin())

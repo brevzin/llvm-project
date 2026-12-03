@@ -392,6 +392,22 @@ class ASTContext : public RefCountedBase<ASTContext> {
   /// one allocation.
   mutable llvm::DenseSet<const VarDecl *> VarsWithPersistentAllocs;
 
+public:
+  /// P4341 ext (runtime materialization): a surviving comptime allocation
+  /// attached to an immediate invocation ConstantExpr, to be materialized via
+  /// runtime ::operator new + memcpy + pointer patching.
+  struct MaterializedAlloc {
+    unsigned Index;
+    QualType Type;
+    APValue Value;
+    const Expr *AllocExpr = nullptr;
+  };
+
+private:
+  mutable llvm::DenseMap<const ConstantExpr *,
+                         SmallVector<MaterializedAlloc, 4>>
+      MaterializedConstExprAllocs;
+
   /// A cache mapping a string value to a StringLiteral object with the same
   /// value.
   ///
@@ -3747,6 +3763,13 @@ public:
   /// (the caller should merge \p D into it), or null if \p D is now the
   /// registered decl.
   PersistentAllocDecl *registerPersistentAllocDecl(PersistentAllocDecl *D) const;
+
+  /// P4341 ext (runtime materialization): record/query surviving comptime
+  /// allocations to be materialized at runtime for an immediate invocation.
+  void setMaterializedAllocs(const ConstantExpr *CE,
+                             SmallVector<MaterializedAlloc, 4> Allocs) const;
+  ArrayRef<MaterializedAlloc>
+  getMaterializedAllocs(const ConstantExpr *CE) const;
 
   /// Parses the target attributes passed in, and returns only the ones that are
   /// valid feature names.
