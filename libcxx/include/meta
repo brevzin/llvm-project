@@ -371,7 +371,7 @@ consteval auto variable_of(info) -> info;
 
 // annotations (P3394)
 consteval auto annotations_of(info) -> vector<info>;
-consteval auto annotations_of(info, info) -> vector<info>;
+consteval auto annotations_of_with_type(info, info) -> vector<info>;
 template <typename T>
   consteval auto annotation_of_type(info) -> optional<info>;
 consteval auto is_annotation(info) -> bool;
@@ -2616,7 +2616,7 @@ consteval auto annotations_of(info r) -> vector<info> {
   return vector<info>{rng.begin(), rng.end()};
 }
 
-consteval auto annotations_of(info r, info ty) -> vector<info> {
+consteval auto annotations_of_with_type(info r, info ty) -> vector<info> {
   if (!is_type(ty))
     throw "Expected a reflection of a type";
 
@@ -2627,7 +2627,7 @@ consteval auto annotations_of(info r, info ty) -> vector<info> {
 
 template<typename T>
 consteval optional<T> annotation_of_type(info r) {
-  auto v = annotations_of(r, ^^T);
+  auto v = annotations_of_with_type(r, ^^T);
   optional<T> result{};
   for (info a: v) {
     if (result.has_value()) {

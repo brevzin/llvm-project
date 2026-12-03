@@ -73,8 +73,8 @@ inline void violated(const char*) {}
 
 __macro check() {
   std::meta::token_sequence out;
-  for (std::meta::info a : annotations_of(std::meta::macro_expansion_context(),
-                                          ^^clause)) {
+  for (std::meta::info a : annotations_of_with_type(
+           std::meta::macro_expansion_context(), ^^clause)) {
     auto c = extract<clause>(a);
     auto cond = std::meta::tokenize(c.cond);
     auto spelled = std::meta::str_lit(c.cond);
