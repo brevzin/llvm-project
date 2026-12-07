@@ -69,53 +69,63 @@ namespace clang {
   /// Various flags that control template argument deduction.
   ///
   /// These flags can be bitwise-OR'd together.
-  enum TemplateDeductionFlags {
-    /// No template argument deduction flags, which indicates the
-    /// strictest results for template argument deduction (as used for, e.g.,
-    /// matching class template partial specializations).
-    TDF_None = 0,
+enum TemplateDeductionFlags {
+  /// No template argument deduction flags, which indicates the
+  /// strictest results for template argument deduction (as used for, e.g.,
+  /// matching class template partial specializations).
+  TDF_None = 0,
 
-    /// Within template argument deduction from a function call, we are
-    /// matching with a parameter type for which the original parameter was
-    /// a reference.
-    TDF_ParamWithReferenceType = 0x1,
+  /// Within template argument deduction from a function call, we are
+  /// matching with a parameter type for which the original parameter was
+  /// a reference.
+  TDF_ParamWithReferenceType = 0x1,
 
-    /// Within template argument deduction from a function call, we
-    /// are matching in a case where we ignore cv-qualifiers.
-    TDF_IgnoreQualifiers = 0x02,
+  /// Within template argument deduction from a function call, we
+  /// are matching in a case where we ignore cv-qualifiers.
+  TDF_IgnoreQualifiers = 0x02,
 
-    /// Within template argument deduction from a function call,
-    /// we are matching in a case where we can perform template argument
-    /// deduction from a template-id of a derived class of the argument type.
-    TDF_DerivedClass = 0x04,
+  /// Within template argument deduction from a function call,
+  /// we are matching in a case where we can perform template argument
+  /// deduction from a template-id of a derived class of the argument type.
+  TDF_DerivedClass = 0x04,
 
-    /// Allow non-dependent types to differ, e.g., when performing
-    /// template argument deduction from a function call where conversions
-    /// may apply.
-    TDF_SkipNonDependent = 0x08,
+  /// Allow non-dependent types to differ, e.g., when performing
+  /// template argument deduction from a function call where conversions
+  /// may apply.
+  TDF_SkipNonDependent = 0x08,
 
-    /// Whether we are performing template argument deduction for
-    /// parameters and arguments in a top-level template argument
-    TDF_TopLevelParameterTypeList = 0x10,
+  /// Whether we are performing template argument deduction for
+  /// parameters and arguments in a top-level template argument
+  TDF_TopLevelParameterTypeList = 0x10,
 
-    /// Within template argument deduction from overload resolution per
-    /// C++ [over.over] allow matching function types that are compatible in
-    /// terms of noreturn and default calling convention adjustments, or
-    /// similarly matching a declared template specialization against a
-    /// possible template, per C++ [temp.deduct.decl]. In either case, permit
-    /// deduction where the parameter is a function type that can be converted
-    /// to the argument type.
-    TDF_AllowCompatibleFunctionType = 0x20,
+  /// Within template argument deduction from overload resolution per
+  /// C++ [over.over] allow matching function types that are compatible in
+  /// terms of noreturn and default calling convention adjustments, or
+  /// similarly matching a declared template specialization against a
+  /// possible template, per C++ [temp.deduct.decl]. In either case, permit
+  /// deduction where the parameter is a function type that can be converted
+  /// to the argument type.
+  TDF_AllowCompatibleFunctionType = 0x20,
 
-    /// Within template argument deduction for a conversion function, we are
-    /// matching with an argument type for which the original argument was
-    /// a reference.
-    TDF_ArgWithReferenceType = 0x40,
-  };
+  /// Within template argument deduction for a conversion function, we are
+  /// matching with an argument type for which the original argument was
+  /// a reference.
+  TDF_ArgWithReferenceType = 0x40,
+
+  /// P2481: the parameter is a bounded type template parameter at the top
+  /// level of a function parameter, whose bound has already been deduced
+  /// from the call argument ([temp.deduct.call]).
+  TDF_BoundAlreadyDeduced = 0x80,
+};
 }
 
 using namespace clang;
 using namespace sema;
+
+static bool boundTakesPartInDeduction(Sema &S,
+                                      TemplateParameterList *TemplateParams,
+                                      TemplateTypeParmDecl *TTP,
+                                      unsigned NumExplicitArgs);
 
 /// The kind of PartialOrdering we're performing template argument deduction
 /// for (C++11 [temp.deduct.partial]).
@@ -1796,6 +1806,22 @@ static TemplateDeductionResult DeduceTemplateArgumentsByTypeMatch(
     Deduced[Index] = Result;
     if (HasDeducedAnyParam)
       *HasDeducedAnyParam = true;
+
+    // P2481 [temp.deduct.type]: if the parameter has a bound with template
+    // parameters left to deduce, deduce them from the deduced type too.
+    if (auto *BTTP =
+            dyn_cast<TemplateTypeParmDecl>(TemplateParams->getParam(Index));
+        BTTP && BTTP->hasBound() && POK == PartialOrderingKind::None &&
+        !(TDF & TDF_BoundAlreadyDeduced) &&
+        Info.getBoundHandling() !=
+            TemplateDeductionInfo::BoundHandling::Ignore &&
+        boundTakesPartInDeduction(S, TemplateParams, BTTP,
+                                  Info.getNumExplicitArgs()))
+      return DeduceTemplateArgumentsByTypeMatch(
+          S, TemplateParams, BTTP->getBound(),
+          DeducedType.getNonReferenceType().getUnqualifiedType(), Info, Deduced,
+          TDF_None, PartialOrderingKind::None,
+          /*DeducedFromArrayBound=*/false, HasDeducedAnyParam);
     return TemplateDeductionResult::Success;
   }
 
@@ -3057,8 +3083,8 @@ static bool boundTakesPartInDeduction(Sema &S,
                       [&](unsigned I) { return I >= NumExplicitArgs; });
 }
 
-/// P2481: rewrite \p Arg, deduced for the bounded type parameter \p TTP, as
-/// the bound it binds to: the bound with the deduced type's cv- and
+/// P2481: in a call, rewrite \p Arg, deduced for the bounded type parameter
+/// \p TTP, as the bound it binds to: the bound with the deduced type's cv- and
 /// ref-qualifiers if the deduced type is the bound or derived from it, or
 /// else, if the bound did not take part in deduction, the bound itself.
 ///
@@ -3066,6 +3092,10 @@ static bool boundTakesPartInDeduction(Sema &S,
 /// known then; this handles a bound that named the parameter itself, or
 /// parameters deduced later or not at all (defaulted, say), and T deduced from
 /// somewhere other than the top level of a function parameter.
+///
+/// Outside a call (taking the address of a function template, matching a
+/// declaration or a partial specialization, ...), \p Arg is not rewritten: it
+/// must already be the bound, up to cv- and ref-qualifiers.
 ///
 /// \returns true if deduction fails.
 static bool rebaseDeducedArgumentOntoBound(
@@ -3079,6 +3109,8 @@ static bool rebaseDeducedArgumentOntoBound(
   Args.push_back(Arg);
   bool Convertible = !boundTakesPartInDeduction(S, TemplateParams, TTP,
                                                 Info.getNumExplicitArgs());
+  bool InCall =
+      Info.getBoundHandling() == TemplateDeductionInfo::BoundHandling::Rebase;
   bool Failed = false;
   auto Rebase = [&](const TemplateArgument &A,
                     UnsignedOrNone PackIndex) -> TemplateArgument {
@@ -3096,6 +3128,27 @@ static bool rebaseDeducedArgumentOntoBound(
     }
     if (U->isDependentType())
       return A;
+    // A bound that substitutes to something that cannot be a bound.
+    if (U->isReferenceType() || U.getCanonicalType().hasQualifiers()) {
+      S.Diag(TTP->getLocation(), diag::err_template_param_bound_qualified)
+          << (U->isReferenceType() ? 0 : 1) << U;
+      Failed = true;
+      return A;
+    }
+    if (!U->isObjectType()) {
+      S.Diag(TTP->getLocation(), diag::err_template_param_bound_not_object)
+          << U;
+      Failed = true;
+      return A;
+    }
+    if (!InCall) {
+      if (S.Context.hasSameUnqualifiedType(D.getNonReferenceType(), U))
+        return A;
+      S.Diag(TTP->getLocation(), diag::err_template_arg_violates_bound)
+          << D << U << TTP;
+      Failed = true;
+      return A;
+    }
     if (S.isReferenceCompatibleWithBound(Info.getLocation(), D, U))
       return TemplateArgument(rebaseOntoBound(S.Context, D, U));
     if (Convertible)
@@ -3173,10 +3226,14 @@ static TemplateDeductionResult ConvertDeducedTemplateArguments(
       }
 
       // P2481: a deduced argument for a bounded type parameter is rewritten as
-      // the bound it binds to, now that the bound is known. Partial ordering
-      // deduces unique types, which say nothing about bounds.
+      // the bound it binds to (in a call), or checked against it (elsewhere),
+      // now that the bound is known. Partial ordering deduces unique types,
+      // which say nothing about bounds.
       if (auto *TTP = dyn_cast<TemplateTypeParmDecl>(Param);
-          TTP && TTP->hasBound() && !CTAI.PartialOrdering &&
+          TTP && TTP->hasBound() &&
+          Info.getBoundHandling() !=
+              TemplateDeductionInfo::BoundHandling::Ignore &&
+          !CTAI.MatchingTTP &&
           rebaseDeducedArgumentOntoBound(S, Template, TemplateParams, TTP,
                                          Deduced[I], Info, CTAI)) {
         // Say what was deduced for the parameter, which its bound may name.
@@ -4676,6 +4733,8 @@ static TemplateDeductionResult DeduceTemplateArgumentsFromCallArgument(
   if (Arg && !BoundedParam)
     OriginalCallArgs.push_back(
         Sema::OriginalCallArg(OrigParamType, DecomposedParam, ArgIdx, ArgType));
+  if (BoundedParam)
+    TDF |= TDF_BoundAlreadyDeduced;
   return DeduceTemplateArgumentsByTypeMatch(
       S, TemplateParams, ParamType, ArgType, Info, Deduced, TDF,
       PartialOrderingKind::None, /*DeducedFromArrayBound=*/false,
@@ -4712,6 +4771,9 @@ TemplateDeductionResult Sema::DeduceTemplateArguments(
   }
 
   unsigned FirstInnerIndex = getFirstInnerIndex(FunctionTemplate);
+
+  // P2481: in a call, deduced arguments are rebased onto their bounds.
+  Info.setBoundHandling(TemplateDeductionInfo::BoundHandling::Rebase);
 
   // C++ [temp.deduct.call]p1:
   //   Template argument deduction is done by comparing each function template
@@ -5845,6 +5907,95 @@ static TemplateDeductionResult FinishTemplateArgumentDeduction(
   return CheckDeductionConsistency(S, FTD, CTAI.SugaredConverted);
 }
 
+namespace {
+/// P2481: for partial ordering, a bounded type template parameter is treated
+/// as its bound, so that 'Rhs&&' with 'Rhs : tuple<Us...>' orders like
+/// 'tuple<Us...>&&'. Packs, and parameters whose bound names the parameter
+/// itself, are left alone.
+class SubstituteBoundsForPartialOrdering
+    : public TreeTransform<SubstituteBoundsForPartialOrdering> {
+  using inherited = TreeTransform<SubstituteBoundsForPartialOrdering>;
+  TemplateParameterList *TPL;
+
+public:
+  SubstituteBoundsForPartialOrdering(Sema &S, TemplateParameterList *TPL)
+      : inherited(S), TPL(TPL) {}
+
+  bool AlreadyTransformed(QualType T) {
+    return T.isNull() || !T->isInstantiationDependentType();
+  }
+
+  QualType TransformTemplateTypeParmType(TypeLocBuilder &TLB,
+                                         TemplateTypeParmTypeLoc TL) {
+    return TransformTemplateTypeParmType(TLB, TL,
+                                         /*SuppressObjCLifetime=*/false);
+  }
+
+  QualType TransformTemplateTypeParmType(TypeLocBuilder &TLB,
+                                         TemplateTypeParmTypeLoc TL,
+                                         bool SuppressObjCLifetime) {
+    if (QualType Bound = getReplaceableBound(TL.getTypePtr());
+        !Bound.isNull()) {
+      QualType Result = getDerived().TransformType(Bound);
+      if (Result.isNull())
+        return QualType();
+      TLB.pushTrivial(SemaRef.Context, Result, TL.getNameLoc());
+      return Result;
+    }
+    return inherited::TransformTemplateTypeParmType(TLB, TL,
+                                                    SuppressObjCLifetime);
+  }
+
+  static bool hasReplaceableBound(Sema &S, TemplateParameterList *TPL) {
+    return llvm::any_of(*TPL, [&](NamedDecl *P) {
+      return !getReplaceableBound(S, TPL, P).isNull();
+    });
+  }
+
+private:
+  QualType getReplaceableBound(const TemplateTypeParmType *T) const {
+    if (T->getDepth() != TPL->getDepth() || T->getIndex() >= TPL->size())
+      return QualType();
+    return getReplaceableBound(SemaRef, TPL, TPL->getParam(T->getIndex()));
+  }
+
+  static QualType getReplaceableBound(Sema &S, TemplateParameterList *TPL,
+                                      NamedDecl *P) {
+    auto *TTP = dyn_cast<TemplateTypeParmDecl>(P);
+    if (!TTP || !TTP->hasBound() || TTP->isParameterPack())
+      return QualType();
+    QualType Bound = TTP->getBound();
+    llvm::SmallBitVector Used(TTP->getIndex() + 1);
+    S.MarkUsedTemplateParameters(Bound, /*OnlyDeduced=*/false, TPL->getDepth(),
+                                 Used);
+    if (Used[TTP->getIndex()])
+      return QualType();
+    return Bound;
+  }
+};
+} // namespace
+
+/// P2481: the types \p Types of \p FT with its bounded type template
+/// parameters replaced by their bounds, for partial ordering.
+static void
+substituteBoundsForPartialOrdering(Sema &S, FunctionTemplateDecl *FT,
+                                   MutableArrayRef<QualType> Types) {
+  TemplateParameterList *TPL = FT->getTemplateParameters();
+  if (!SubstituteBoundsForPartialOrdering::hasReplaceableBound(S, TPL))
+    return;
+  SubstituteBoundsForPartialOrdering Transform(S, TPL);
+  for (QualType &T : Types) {
+    if (T.isNull())
+      continue;
+    // The types are dependent, so rebuilding them shouldn't fail; if it
+    // somehow does, order on the type as written.
+    Sema::SFINAETrap Trap(S);
+    if (QualType New = Transform.TransformType(T);
+        !New.isNull() && !Trap.hasErrorOccurred())
+      T = New;
+  }
+}
+
 /// Determine whether the function template \p FT1 is at least as
 /// specialized as \p FT2.
 static bool isAtLeastAsSpecializedAs(
@@ -5856,6 +6007,14 @@ static bool isAtLeastAsSpecializedAs(
   const FunctionProtoType *Proto1 = FD1->getType()->getAs<FunctionProtoType>();
   const FunctionProtoType *Proto2 = FD2->getType()->getAs<FunctionProtoType>();
   assert(Proto1 && Proto2 && "Function templates must have prototypes");
+
+  // P2481: compare the return types (and, outside a call, the parameter types)
+  // with bounded type template parameters replaced by their bounds. In a call,
+  // the caller has already done this for Args1 and Args2.
+  QualType Return1 = Proto1->getReturnType(), Return2 = Proto2->getReturnType();
+  substituteBoundsForPartialOrdering(S, FT1, Return1);
+  substituteBoundsForPartialOrdering(S, FT2, Return2);
+  SmallVector<QualType, 4> OtherArgs1, OtherArgs2;
 
   // C++26 [temp.deduct.partial]p3:
   //   The types used to determine the ordering depend on the context in which
@@ -5877,21 +6036,26 @@ static bool isAtLeastAsSpecializedAs(
 
     assert(Args1.empty() && Args2.empty() &&
            "Only call context should have arguments");
-    Args1 = Proto1->getParamTypes();
-    Args2 = Proto2->getParamTypes();
+    OtherArgs1.assign(Proto1->param_type_begin(), Proto1->param_type_end());
+    OtherArgs2.assign(Proto2->param_type_begin(), Proto2->param_type_end());
+    substituteBoundsForPartialOrdering(S, FT1, OtherArgs1);
+    substituteBoundsForPartialOrdering(S, FT2, OtherArgs2);
+    Args1 = OtherArgs1;
+    Args2 = OtherArgs2;
   }
 
   TemplateParameterList *TemplateParams = FT2->getTemplateParameters();
   SmallVector<DeducedTemplateArgument, 4> Deduced(TemplateParams->size());
   TemplateDeductionInfo Info(Loc);
+  Info.setBoundHandling(TemplateDeductionInfo::BoundHandling::Ignore);
 
   bool HasDeducedAnyParamFromReturnType = false;
   if (TPOC != TPOC_Call) {
-    if (DeduceTemplateArgumentsByTypeMatch(
-            S, TemplateParams, Proto2->getReturnType(), Proto1->getReturnType(),
-            Info, Deduced, TDF_None, PartialOrderingKind::Call,
-            /*DeducedFromArrayBound=*/false,
-            &HasDeducedAnyParamFromReturnType) !=
+    if (DeduceTemplateArgumentsByTypeMatch(S, TemplateParams, Return2, Return1,
+                                           Info, Deduced, TDF_None,
+                                           PartialOrderingKind::Call,
+                                           /*DeducedFromArrayBound=*/false,
+                                           &HasDeducedAnyParamFromReturnType) !=
         TemplateDeductionResult::Success)
       return false;
   }
@@ -5930,8 +6094,7 @@ static bool isAtLeastAsSpecializedAs(
               // in deduction. We will still try to substitute them though.
               if (TPOC != TPOC_Call) {
                 if (auto TDR = ::CheckDeductionConsistency(
-                        S, FTD, /*ArgIdx=*/std::nullopt,
-                        Proto2->getReturnType(), Proto1->getReturnType(),
+                        S, FTD, /*ArgIdx=*/std::nullopt, Return2, Return1,
                         DeducedArgs,
                         /*CheckConsistency=*/HasDeducedAnyParamFromReturnType);
                     TDR != TemplateDeductionResult::Success)
@@ -5989,7 +6152,7 @@ static bool isAtLeastAsSpecializedAs(
     break;
 
   case TPOC_Conversion:
-    ::MarkUsedTemplateParameters(S.Context, Proto2->getReturnType(),
+    ::MarkUsedTemplateParameters(S.Context, Return2,
                                  /*OnlyDeduced=*/false,
                                  TemplateParams->getDepth(), UsedParameters);
     break;
@@ -6018,6 +6181,12 @@ static bool isAtLeastAsSpecializedAs(
         S.Context,
         S.Context.getFunctionTypeWithExceptionSpec(FD2->getType(), EST_None),
         /*OnlyDeduced=*/false, TemplateParams->getDepth(), UsedParameters);
+    // P2481: and the parameters that the bounds put there.
+    for (QualType T : Args2)
+      ::MarkUsedTemplateParameters(S.Context, T, /*OnlyDeduced=*/false,
+                                   TemplateParams->getDepth(), UsedParameters);
+    ::MarkUsedTemplateParameters(S.Context, Return2, /*OnlyDeduced=*/false,
+                                 TemplateParams->getDepth(), UsedParameters);
     break;
   }
 
@@ -6152,6 +6321,10 @@ FunctionTemplateDecl *Sema::getMoreSpecializedTemplate(
 
     if (Reversed)
       std::reverse(Args2.begin(), Args2.end());
+
+    // P2481: a bounded type template parameter is ordered as its bound.
+    substituteBoundsForPartialOrdering(*this, FT1, Args1);
+    substituteBoundsForPartialOrdering(*this, FT2, Args2);
   } else {
     assert(!Reversed && "Only call context could have reversed arguments");
   }
@@ -6269,28 +6442,26 @@ FunctionTemplateDecl *Sema::getMoreSpecializedTemplate(
       !Context.hasSameType(FD1->getReturnType(), FD2->getReturnType()))
     return nullptr;
 
-  // P2481: bounds act like constraints here. A template is at least as
-  // bounded as another if each of its type parameters that the other bounds
-  // has the same bound.
-  {
-    bool AtLeastAsBounded1 = true, AtLeastAsBounded2 = true;
-    for (unsigned I = 0, N = TPL1->size(); I != N; ++I) {
-      auto *P1 = dyn_cast<TemplateTypeParmDecl>(TPL1->getParam(I));
-      auto *P2 = dyn_cast<TemplateTypeParmDecl>(TPL2->getParam(I));
-      if (!P1 || !P2)
-        continue;
-      if (P1->hasBound() && P2->hasBound() &&
-          !Context.hasSameType(P1->getBound(), P2->getBound()))
-        return nullptr;
-      AtLeastAsBounded1 &= P1->hasBound() || !P2->hasBound();
-      AtLeastAsBounded2 &= P2->hasBound() || !P1->hasBound();
-    }
-    if (!AtLeastAsBounded1 && !AtLeastAsBounded2)
+  // P2481 [temp.func.order]p8: corresponding bounds must be equivalent. A
+  // template is at least as bounded as another if each of the other's bounded
+  // type parameters corresponds to a bounded one. Bounds are mostly accounted
+  // for by ordering each bounded parameter as its bound, above; this decides
+  // ties, e.g. between packs or self-referential bounds.
+  bool AtLeastAsBounded1 = true, AtLeastAsBounded2 = true;
+  for (unsigned I = 0, N = TPL1->size(); I != N; ++I) {
+    auto *P1 = dyn_cast<TemplateTypeParmDecl>(TPL1->getParam(I));
+    auto *P2 = dyn_cast<TemplateTypeParmDecl>(TPL2->getParam(I));
+    if (!P1 || !P2)
+      continue;
+    if (P1->hasBound() && P2->hasBound() &&
+        !Context.hasSameType(P1->getBound(), P2->getBound()))
       return nullptr;
-    if (AtLeastAsBounded1 != AtLeastAsBounded2)
-      return AtLeastAsBounded1 ? FT1 : FT2;
+    AtLeastAsBounded1 &= P1->hasBound() || !P2->hasBound();
+    AtLeastAsBounded2 &= P2->hasBound() || !P1->hasBound();
   }
 
+  // A template is more specialized if it is at least as bounded and at least
+  // as constrained as the other, and the other is not both.
   llvm::SmallVector<AssociatedConstraint, 3> AC1, AC2;
   FT1->getAssociatedConstraints(AC1);
   FT2->getAssociatedConstraints(AC2);
@@ -6299,9 +6470,11 @@ FunctionTemplateDecl *Sema::getMoreSpecializedTemplate(
     return nullptr;
   if (IsAtLeastAsConstrained(FT2, AC2, FT1, AC1, AtLeastAsConstrained2))
     return nullptr;
-  if (AtLeastAsConstrained1 == AtLeastAsConstrained2)
+  bool AtLeastAsSpecialized1 = AtLeastAsBounded1 && AtLeastAsConstrained1;
+  bool AtLeastAsSpecialized2 = AtLeastAsBounded2 && AtLeastAsConstrained2;
+  if (AtLeastAsSpecialized1 == AtLeastAsSpecialized2)
     return nullptr;
-  return AtLeastAsConstrained1 ? FT1 : FT2;
+  return AtLeastAsSpecialized1 ? FT1 : FT2;
 }
 
 UnresolvedSetIterator Sema::getMostSpecialized(
@@ -6423,6 +6596,7 @@ static bool isAtLeastAsSpecializedAs(Sema &S, QualType T1, QualType T2,
                                      TemplateLikeDecl *P2,
                                      TemplateDecl *Template,
                                      TemplateDeductionInfo &Info) {
+  Info.setBoundHandling(TemplateDeductionInfo::BoundHandling::Ignore);
   // C++ [temp.class.order]p1:
   //   For two class template partial specializations, the first is at least as
   //   specialized as the second if, given the following rewrite to two
@@ -6781,6 +6955,7 @@ bool Sema::isTemplateTemplateParameterAtLeastAsSpecializedAs(
 
   // Determine whether P1 is at least as specialized as P2.
   TemplateDeductionInfo Info(ArgLoc, A->getDepth());
+  Info.setBoundHandling(TemplateDeductionInfo::BoundHandling::Ignore);
   SmallVector<DeducedTemplateArgument, 4> Deduced;
   Deduced.resize(A->size());
 
@@ -7432,6 +7607,20 @@ void Sema::MarkDeducedTemplateParameters(
   for (unsigned I = 0, N = Function->getNumParams(); I != N; ++I)
     ::MarkUsedTemplateParameters(Ctx, Function->getParamDecl(I)->getType(),
                                  true, TemplateParams->getDepth(), Deduced);
+  MarkTemplateParametersDeducedThroughBounds(Ctx, TemplateParams, Deduced);
+}
+
+void Sema::MarkTemplateParametersDeducedThroughBounds(
+    ASTContext &Ctx, TemplateParameterList *TemplateParams,
+    llvm::SmallBitVector &Deduced) {
+  // A bound can only name earlier template parameters, so one pass from the
+  // back reaches everything a chain of bounds can deduce.
+  for (unsigned I = TemplateParams->size(); I-- != 0;) {
+    auto *TTP = dyn_cast<TemplateTypeParmDecl>(TemplateParams->getParam(I));
+    if (Deduced[I] && TTP && TTP->hasBound())
+      ::MarkUsedTemplateParameters(Ctx, TTP->getBound(), /*OnlyDeduced=*/true,
+                                   TemplateParams->getDepth(), Deduced);
+  }
 }
 
 bool hasDeducibleTemplateParameters(Sema &S,

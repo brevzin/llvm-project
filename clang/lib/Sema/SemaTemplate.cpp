@@ -4473,6 +4473,8 @@ static void checkTemplatePartialSpecialization(Sema &S,
   llvm::SmallBitVector DeducibleParams(TemplateParams->size());
   S.MarkUsedTemplateParameters(Partial->getTemplateArgs(), true,
                                TemplateParams->getDepth(), DeducibleParams);
+  Sema::MarkTemplateParametersDeducedThroughBounds(S.Context, TemplateParams,
+                                                   DeducibleParams);
 
   if (!DeducibleParams.all()) {
     unsigned NumNonDeducible = DeducibleParams.size() - DeducibleParams.count();

@@ -68,6 +68,22 @@ class TemplateDeductionInfo {
   SmallVector<PartialDiagnosticAt, 4> SuppressedDiagnostics;
 
 public:
+  /// P2481: what deduction does with a template argument deduced for a
+  /// bounded type template parameter.
+  enum class BoundHandling {
+    /// Outside a function call: the argument must already be the bound, up
+    /// to cv- and ref-qualifiers.
+    Check,
+    /// In a function call: the argument is rebased onto the bound.
+    Rebase,
+    /// In partial ordering: bounds are not considered.
+    Ignore,
+  };
+
+private:
+  BoundHandling Bounds = BoundHandling::Check;
+
+public:
   TemplateDeductionInfo(SourceLocation Loc, unsigned DeducedDepth = 0)
       : Loc(Loc), DeducedDepth(DeducedDepth) {}
   TemplateDeductionInfo(const TemplateDeductionInfo &) = delete;
@@ -78,7 +94,8 @@ public:
   /// against a base class of an argument's type.
   TemplateDeductionInfo(ForBaseTag, const TemplateDeductionInfo &Info)
       : DeducedSugared(Info.DeducedSugared), Loc(Info.Loc),
-        DeducedDepth(Info.DeducedDepth), ExplicitArgs(Info.ExplicitArgs) {}
+        DeducedDepth(Info.DeducedDepth), ExplicitArgs(Info.ExplicitArgs),
+        Bounds(Info.Bounds) {}
 
   /// Returns the location at which template argument is
   /// occurring.
@@ -91,6 +108,9 @@ public:
   unsigned getDeducedDepth() const {
     return DeducedDepth;
   }
+
+  BoundHandling getBoundHandling() const { return Bounds; }
+  void setBoundHandling(BoundHandling B) { Bounds = B; }
 
   bool hasStrictPackMatch() const { return StrictPackMatch; }
 

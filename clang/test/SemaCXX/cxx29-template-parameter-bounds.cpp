@@ -335,7 +335,8 @@ template <typename T : Other> struct S; // expected-error {{template parameter b
 } // namespace redeclaration
 
 namespace partial_ordering {
-// A bound acts like a constraint: it wins a tie with an unbounded template.
+// For partial ordering, a bounded parameter is treated as its bound, so a
+// bounded template is more specialized than an unbounded one.
 template <class T> constexpr int f(T &&) { return 0; }
 template <typename T : Base> constexpr int f(T &&) { return 1; }
 static_assert(f(Base{}) == 1);
@@ -353,7 +354,136 @@ template <typename T : Base> constexpr int k(T &&) { return 2; }
 constexpr Base cb{};
 static_assert(k(cb) == 1);
 static_assert(k(Derived{}) == 2);
+
+// A bound with parameters to deduce orders like the type it names: 'Rhs&&'
+// with 'Rhs : tup<Us...>' orders like 'tup<Us...>&&', which is more
+// specialized than a forwarding reference, even one that is constrained.
+template <class T>
+concept tuple_like = same<typename std::remove_reference_t<T>::tuple_tag, std::remove_reference_t<T>>;
+template <class A, class B> struct pr { using tuple_tag = pr; };
+template <class... Ts> struct tup {
+  using tuple_tag = tup;
+  template <class... Us>
+  constexpr int which(Us &&...) const { return 1; }
+  template <class... Us, typename Rhs : tup<Us...>>
+  constexpr int which(Rhs &&) const { return 2; }
+  template <class U1, class U2, typename P : pr<U1, U2>>
+  constexpr int which(P &&) const { return 3; }
+  template <tuple_like U>
+  constexpr int which(U &&) const { return 4; }
+};
+struct other_tuple { using tuple_tag = other_tuple; };
+constexpr tup<int> ti{};
+static_assert(tup<long>().which(tup<int>()) == 2);
+static_assert(tup<long>().which(ti) == 2);
+static_assert(tup<tup<int>>().which(tup<int>()) == 2);
+static_assert(tup<long, long>().which(pr<int, int>()) == 3);
+static_assert(tup<long>().which(other_tuple()) == 4);
+
+template <class T> constexpr int g(T &&) { return 0; }
+template <class... Us, typename Tuple : tup<Us...>> constexpr int g(Tuple &&) { return 1; }
+static_assert(g(tup<int, char>()) == 1);
+static_assert(g(1) == 0);
+
+// The bounded template is more specialized than a constrained one, and than
+// one taking 'T&', since its parameter orders as 'Base&&'.
+template <class T> concept C = true;
+template <C T> constexpr int c(T &&) { return 0; }
+template <typename T : Base> constexpr int c(T &&) { return 1; }
+static_assert(c(Base{}) == 1);
+template <class T> constexpr int r(T &) { return 0; }
+template <typename T : Base> constexpr int r(T &&) { return 1; }
+Base b;
+static_assert(r(b) == 1);
+
+// A bounded pack is not replaced by its bound, nor is a bound that names its
+// own parameter. Then a template that is at least as bounded and at least as
+// constrained as the other, and not vice versa, is more specialized.
+template <class... Ts> constexpr int p(Ts...) { return 0; }
+template <class... Ts : int> constexpr int p(Ts...) { return 1; }
+static_assert(p(1, 2) == 1);
+template <C... Ts> constexpr int q(Ts...) { return 0; } // #q0
+template <class... Ts : int> constexpr int q(Ts...) { return 1; } // #q1
+void ambiguous() {
+  q(1, 2); // expected-error {{call to 'q' is ambiguous}}
+  // expected-note@#q0 {{candidate function}}
+  // expected-note@#q1 {{candidate function}}
+}
+template <class T> struct vw {
+  using value_type = T;
+  constexpr vw() = default;
+  template <class R> constexpr vw(R &&) {}
+};
+template <class R> using value_type_t = typename std::remove_reference_t<R>::value_type;
+template <class R> constexpr int s(R) { return 0; }
+template <typename R : vw<value_type_t<R>>> constexpr int s(R) { return 1; }
+static_assert(s(vw<int>()) == 1);
+
+// Outside a call too: taking the address.
+template <class T> constexpr int a(T &&) { return 0; }
+template <typename T : Base> constexpr int a(T &&) { return 1; }
+constexpr int (*pa)(Base &&) = a;
+static_assert(pa(Base{}) == 1);
 } // namespace partial_ordering
+
+namespace non_call_deduction {
+// Outside a call, a bound with template parameters left to deduce is deduced
+// from the deduced type, and the deduced type must be the bound as is.
+template <class... Ts> struct tup {};
+struct DT : tup<int, char> {};
+
+template <class... Us, typename Tuple : tup<Us...>>
+constexpr int m(Tuple &&) { return sizeof...(Us); } // #m
+constexpr int (*m1)(tup<int, char> &&) = &m;
+constexpr int (*m2)(const tup<int, char> &) = &m;
+static_assert(m1({}) == 2);
+static_assert(m2(tup<int, char>()) == 2);
+template <> constexpr int m(tup<double> &&) { return 100; }
+constexpr int (*m3)(tup<double> &&) = &m;
+static_assert(m3({}) == 100);
+void m_derived() {
+  int (*p)(DT &&) = &m; // expected-error {{address of overloaded function 'm' does not match required type 'int (non_call_deduction::DT &&)'}}
+  // expected-note@#m {{candidate template ignored: could not match 'tup<Us...>' against 'non_call_deduction::DT'}}
+}
+
+// Also when the bounded parameter is not at the top level of a call.
+template <class T> struct box {};
+template <class... Us, typename Tuple : tup<Us...>>
+constexpr int nested(box<Tuple>) { return sizeof...(Us); }
+static_assert(nested(box<tup<int, char, long>>()) == 3);
+
+// Chains of bounds deduce too, and count as deducible.
+template <class T, typename U : T, typename V : U> T chain(V);
+static_assert(same<decltype(chain(1)), int>);
+template <class E> struct guided { template <class R> guided(R); };
+template <class E, typename R : tup<E>> guided(R) -> guided<E>;
+static_assert(same<decltype(guided(tup<int>())), guided<int>>);
+
+// Partial specializations deduce through a bound, but don't rebase.
+template <class T> struct ps { static constexpr int value = -1; };
+template <class... Us, typename T : tup<Us...>>
+struct ps<T *> { static constexpr int value = sizeof...(Us); };
+static_assert(ps<tup<int, char> *>::value == 2);
+static_assert(ps<DT *>::value == -1);
+
+// A bound with nothing to deduce: the deduced type must match it.
+template <typename T : Base> void k(T); // #k
+void (*k1)(Base) = k;
+void k_derived() {
+  void (*p)(Derived) = k; // expected-error {{address of overloaded function 'k' does not match required type 'void (Derived)'}}
+  // expected-note@#k {{candidate template ignored: substitution failure [with T = Derived]: template argument 'Derived' does not satisfy the bound 'Base' of template parameter 'T'; it must be the bound, optionally cv- or ref-qualified}}
+}
+
+struct conv { template <typename T : int> operator T(); };
+int conv1 = conv();
+
+// A bound that substitutes to an invalid bound.
+template <class A, typename T : A> void ka(T); // #ka
+void ka_ref() {
+  ka<int &>(0); // expected-error {{no matching function for call to 'ka'}}
+  // expected-note@#ka {{candidate template ignored: substitution failure [with A = int &, T = int]: bound 'int &' of a template parameter cannot be a reference type}}
+}
+} // namespace non_call_deduction
 
 namespace invalid_bounds {
 template <typename T : Base &> void f(); // expected-error {{bound 'Base &' of a template parameter cannot be a reference type}}

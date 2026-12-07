@@ -13708,6 +13708,13 @@ public:
                                 const FunctionTemplateDecl *FunctionTemplate,
                                 llvm::SmallBitVector &Deduced);
 
+  /// P2481: extend \p Deduced, the template parameters of \p TemplateParams
+  /// known to be deduced, with those in deduced contexts of the bounds of
+  /// deduced bounded type parameters, repeatedly ([temp.deduct.type]).
+  static void MarkTemplateParametersDeducedThroughBounds(
+      ASTContext &Ctx, TemplateParameterList *TemplateParams,
+      llvm::SmallBitVector &Deduced);
+
   /// Returns the more specialized function template according
   /// to the rules of function template partial ordering (C++
   /// [temp.func.order]).
