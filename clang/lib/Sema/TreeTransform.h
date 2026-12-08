@@ -9489,12 +9489,13 @@ ExprResult TreeTransform<Derived>::TransformCXXMacroInvocationExpr(
               E->getMemberNameInfo().getLoc(), RawParams, ShapeUnknown))
         return ExprError();
       if (ShapeUnknown) {
-        ExprResult Blob = getDerived().TransformExpr(E->getArg(0));
-        if (Blob.isInvalid())
+        SmallVector<Expr *, 2> UnparsedArgs;
+        if (getDerived().TransformExprs(E->getArgs().data(), E->getNumArgs(),
+                                        /*IsCall=*/true, UnparsedArgs))
           return ExprError();
         auto *New = CXXMacroInvocationExpr::CreateMember(
             getSema().Context, Base.get(), E->isArrow(), E->getOperatorLoc(),
-            E->getMemberNameInfo(), {Blob.get()}, E->getExclaimLoc(),
+            E->getMemberNameInfo(), UnparsedArgs, E->getExclaimLoc(),
             E->getLParenLoc(), E->getRParenLoc(), TemplateArgs);
         getDerived().TransformUnparsedMacroEnvironment(E, New);
         return New;
@@ -9533,11 +9534,12 @@ ExprResult TreeTransform<Derived>::TransformCXXMacroInvocationExpr(
                                                StillDependent, TemplateArgs))
       return ExprError();
     if (StillDependent) {
-      ExprResult Blob = getDerived().TransformExpr(E->getArg(0));
-      if (Blob.isInvalid())
+      SmallVector<Expr *, 2> UnparsedArgs;
+      if (getDerived().TransformExprs(E->getArgs().data(), E->getNumArgs(),
+                                      /*IsCall=*/true, UnparsedArgs))
         return ExprError();
       auto *New = CXXMacroInvocationExpr::Create(
-          getSema().Context, Callee, {Blob.get()}, E->getExclaimLoc(),
+          getSema().Context, Callee, UnparsedArgs, E->getExclaimLoc(),
           E->getLParenLoc(), E->getRParenLoc());
       getDerived().TransformUnparsedMacroEnvironment(E, New);
       return New;

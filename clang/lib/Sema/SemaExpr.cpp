@@ -7486,15 +7486,23 @@ bool Sema::ParseDeferredMacroArguments(ArrayRef<MacroParamKind> RawParams,
     CollectLocalDeclsForLookup(Functions.back(), E, MacroExpansionLocalScopes);
   }
 
+  bool HasTrailingBlock = E->getNumArgs() == 2;
+  ArrayRef<MacroParamKind> ParenRawParams = RawParams;
+  if (HasTrailingBlock && !ParenRawParams.empty() &&
+      ParenRawParams.back() == MacroParamKind::Raw)
+    ParenRawParams = ParenRawParams.drop_back();
+
   assert(ParserBridge.canParseDeferredMacroArguments() &&
          "no parser for deferred macro arguments");
   if (ParserBridge.parseDeferredMacroArguments(
-          RawParams, Braced, TSE->getTokenSequence(), E->getRParenLoc(), Ctx,
-          E->getUnparsedTemplateParams(), PatternArgs)) {
+          ParenRawParams, Braced, TSE->getTokenSequence(), E->getRParenLoc(),
+          Ctx, E->getUnparsedTemplateParams(), PatternArgs)) {
     // The parser's diagnostics do not show the instantiation context.
     PrintContextStack();
     return true;
   }
+  if (HasTrailingBlock)
+    PatternArgs.push_back(E->getArg(1));
   ForgetConsumedMacroArguments(PatternArgs);
   return false;
 }

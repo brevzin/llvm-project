@@ -8,13 +8,13 @@
 #include <string>
 #include <vector>
 
-trait!(Shape, {
+trait!(Shape) {
     auto area() const -> double;
     auto name() const -> std::string;
     auto describe() const -> std::string {
         return std::format("{} with area {:.2f}", self.name(), self.area());
     }
-});
+}
 
 struct Circle {
     float r;

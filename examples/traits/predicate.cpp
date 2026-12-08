@@ -6,7 +6,7 @@
 #include <cassert>
 #include <vector>
 
-trait!(Predicate<class Arg>, { auto operator()(Arg) const->bool; });
+trait!(Predicate<class Arg>) { auto operator()(Arg) const->bool; }
 
 // Evil is convertible to bool, but && on it doesn't mean what you think
 struct Evil {

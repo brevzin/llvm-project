@@ -3,7 +3,7 @@
 // traits.hpp -- a prototype of Rust-trait / Swift-protocol style
 // customization for C++, built on reflection and token-sequence macros.
 //
-//   trait!(Range, {
+//   trait!(Range) {
 //       typename iterator;                       // associated types
 //       typename sentinel;
 //       typename value_type = std::iter_value_t<iterator>;
@@ -14,7 +14,7 @@
 //       auto empty() -> bool {                   // provided (overridable)
 //           return self.begin() == self.end();
 //       }
-//   });
+//   }
 //
 // The functions are written as if they were members of the conforming type,
 // Self. Self is a cv-qualified (never reference) object type, and a
@@ -44,7 +44,7 @@
 //
 // Reading the expansion
 // ---------------------
-// trait!(Range, {...}) expands to an ordinary struct Range, all of it written
+// trait!(Range) {...} expands to an ordinary struct Range, all of it written
 // out by the macro -- nothing is added later -- so `-fdump-macro-expansions`
 // and `-Xclang -ast-print` show the whole implementation. For each function f
 // declared in the trait:
@@ -539,7 +539,7 @@ consteval auto spec_head_of(token_sequence assoc_params) -> token_sequence {
     return assoc_params.empty() ? ^^{ class... } : assoc_params;
 }
 
-// trait!(Name, {...}) or trait!(Name<class T, ...>, {...})
+// trait!(Name) {...} or trait!(Name<class T, ...>) {...}
 consteval auto generate(token_sequence name, token_sequence body) -> token_sequence {
     std::vector<item> items = parse(body);
 
@@ -820,13 +820,6 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
 }  // namespace detail
 }  // namespace traits
 
-// The last argument is the body; everything before it, the (possibly
-// templated, so possibly comma-containing) name.
-__macro trait(std::meta::token_sequence first, std::meta::token_sequence... rest) {
-    std::vector<std::meta::token_sequence> args = {first, rest...};
-    std::meta::list_builder name(^^{ , });
-    for (auto const& a : std::span(args).first(args.size() - 1)) {
-        name += a;
-    }
-    return ::traits::detail::generate(name, args.back());
+__macro trait(std::meta::token_sequence name, std::meta::token_sequence body) {
+    return ::traits::detail::generate(name, body);
 }

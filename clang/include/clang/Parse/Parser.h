@@ -8734,6 +8734,18 @@ private:
   bool ParseMacroArgumentList(ArrayRef<MacroParamKind> RawParams, tok::TokenKind Close,
                               bool Braced, ExprVector &Args);
   ExprResult ParseMacroRawArgument(tok::TokenKind Close, bool Greedy);
+  /// Skip balanced '()', '[]', or '{}' starting at the current token without
+  /// emitting diagnostics (for tentative lookahead). Returns false on mismatch
+  /// or eof.
+  bool skipBalancedMacroBrackets();
+  /// Whether the balanced '(' or '[' macro argument list at the current token
+  /// is immediately followed by a trailing '{ ... }' block argument and the
+  /// macro's parameter shape accepts one.
+  bool hasTrailingMacroBlock(ArrayRef<MacroParamKind> RawParams,
+                             bool ShapeUnknown);
+  /// Capture a trailing '{ ... }' block argument (including its outer braces)
+  /// as a std::meta::token_sequence value, recording the closing '}' location.
+  ExprResult ParseMacroTrailingBlock(SourceLocation &RBraceLoc);
   /// Parse an argument list captured when the macro's shape was unknown
   /// (see ParseMacroArguments), now that it is known: in the context \p Ctx
   /// it was written in, with the template parameters of that context (and

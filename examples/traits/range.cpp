@@ -8,7 +8,7 @@
 #include <list>
 #include <vector>
 
-trait!(Range, {
+trait!(Range) {
     typename iterator;
     typename sentinel;
     typename value_type = std::iter_value_t<iterator>;
@@ -20,7 +20,7 @@ trait!(Range, {
     auto empty() -> bool {
         return self.begin() == self.end();
     }
-});
+}
 
 using traits::models;
 

@@ -598,6 +598,14 @@ DeclResult Parser::ParseCXXSpliceAsNamespace() {
 //===----------------------------------------------------------------------===//
 
 
+static ArrayRef<MacroParamKind>
+macroParenRawParams(ArrayRef<MacroParamKind> RawParams, bool HasTrailingBlock) {
+  if (HasTrailingBlock && !RawParams.empty() &&
+      RawParams.back() == MacroParamKind::Raw)
+    return RawParams.drop_back();
+  return RawParams;
+}
+
 /// Parse the argument list of an expression-macro invocation and hand it to
 /// Sema. The macro name has already been consumed; the current token is '!',
 /// followed by whichever bracket the invocation chose.
@@ -620,6 +628,7 @@ ExprResult Parser::ParseMacroInvocation(CXXScopeSpec &SS,
   std::optional<TemplateArgumentListInfo> TemplateArgs;
   if (ParseMacroTemplateArguments(TemplateArgs))
     return ExprError();
+  bool HasTrailingBlock = hasTrailingMacroBlock(RawParams, ShapeUnknown);
   BalancedDelimiterTracker T(*this, Tok.getKind());
   T.consumeOpen();
 
@@ -629,22 +638,31 @@ ExprResult Parser::ParseMacroInvocation(CXXScopeSpec &SS,
   }
 
   ExprVector Args;
-  if (ParseMacroArguments(RawParams, ShapeUnknown, T, Args))
+  if (ParseMacroArguments(macroParenRawParams(RawParams, HasTrailingBlock),
+                          ShapeUnknown, T, Args)) {
+    if (HasTrailingBlock && Tok.is(tok::l_brace))
+      skipBalancedMacroBrackets();
     return ExprError();
+  }
   if (T.consumeClose())
     return ExprError();
+  SourceLocation EndLoc = T.getCloseLocation();
+  if (HasTrailingBlock) {
+    ExprResult Block = ParseMacroTrailingBlock(EndLoc);
+    if (Block.isInvalid())
+      return ExprError();
+    Args.push_back(Block.get());
+  }
 
   ExprResult Result = Actions.ActOnMacroInvocation(
       getCurScope(), SS, II, NameLoc, ExclaimLoc, T.getOpenLocation(), Args,
-      T.getCloseLocation(), ShapeUnknown,
-      TemplateArgs ? &*TemplateArgs : nullptr);
+      EndLoc, ShapeUnknown, TemplateArgs ? &*TemplateArgs : nullptr);
   // As for a failed call: keep an error-containing placeholder, so the
   // failure (already diagnosed) does not cascade -- e.g. into deducing 'void'
   // for the enclosing 'auto' function from 'return m!();'.
   if (Result.isInvalid())
-    Result = Actions.CreateRecoveryExpr(SS.isEmpty() ? NameLoc
-                                                     : SS.getBeginLoc(),
-                                        T.getCloseLocation(), Args);
+    Result = Actions.CreateRecoveryExpr(
+        SS.isEmpty() ? NameLoc : SS.getBeginLoc(), EndLoc, Args);
   return Result;
 }
 
@@ -668,6 +686,7 @@ ExprResult Parser::ParseMemberMacroInvocation(Expr *Base, SourceLocation OpLoc,
   std::optional<TemplateArgumentListInfo> TemplateArgs;
   if (ParseMacroTemplateArguments(TemplateArgs))
     return ExprError();
+  bool HasTrailingBlock = hasTrailingMacroBlock(RawParams, ShapeUnknown);
   BalancedDelimiterTracker T(*this, Tok.getKind());
   T.consumeOpen();
 
@@ -677,19 +696,29 @@ ExprResult Parser::ParseMemberMacroInvocation(Expr *Base, SourceLocation OpLoc,
   }
 
   ExprVector Args;
-  if (ParseMacroArguments(RawParams, ShapeUnknown, T, Args))
+  if (ParseMacroArguments(macroParenRawParams(RawParams, HasTrailingBlock),
+                          ShapeUnknown, T, Args)) {
+    if (HasTrailingBlock && Tok.is(tok::l_brace))
+      skipBalancedMacroBrackets();
     return ExprError();
+  }
   if (T.consumeClose())
     return ExprError();
+  SourceLocation EndLoc = T.getCloseLocation();
+  if (HasTrailingBlock) {
+    ExprResult Block = ParseMacroTrailingBlock(EndLoc);
+    if (Block.isInvalid())
+      return ExprError();
+    Args.push_back(Block.get());
+  }
 
   ExprResult Result = Actions.ActOnMemberMacroInvocation(
       getCurScope(), Base, OpLoc, OpKind, II, NameLoc, ExclaimLoc,
-      T.getOpenLocation(), Args, T.getCloseLocation(), ShapeUnknown,
+      T.getOpenLocation(), Args, EndLoc, ShapeUnknown,
       TemplateArgs ? &*TemplateArgs : nullptr);
   if (Result.isInvalid()) {
     Args.insert(Args.begin(), Base);
-    Result = Actions.CreateRecoveryExpr(Base->getBeginLoc(),
-                                        T.getCloseLocation(), Args);
+    Result = Actions.CreateRecoveryExpr(Base->getBeginLoc(), EndLoc, Args);
   }
   return Result;
 }
@@ -730,6 +759,7 @@ Parser::DeclGroupPtrTy Parser::ParseDeclMacroInvocation(AccessSpecifier AS,
   std::optional<TemplateArgumentListInfo> TemplateArgs;
   if (ParseMacroTemplateArguments(TemplateArgs))
     return nullptr;
+  bool HasTrailingBlock = hasTrailingMacroBlock(RawParams, ShapeUnknown);
   BalancedDelimiterTracker T(*this, Tok.getKind());
   T.consumeOpen();
 
@@ -740,21 +770,34 @@ Parser::DeclGroupPtrTy Parser::ParseDeclMacroInvocation(AccessSpecifier AS,
   }
 
   ExprVector Args;
-  if (ParseMacroArguments(RawParams, ShapeUnknown, T, Args)) {
-    TryConsumeToken(tok::semi);
+  if (ParseMacroArguments(macroParenRawParams(RawParams, HasTrailingBlock),
+                          ShapeUnknown, T, Args)) {
+    if (HasTrailingBlock && Tok.is(tok::l_brace))
+      skipBalancedMacroBrackets();
+    else
+      TryConsumeToken(tok::semi);
     return nullptr;
   }
   if (T.consumeClose())
     return nullptr;
-  // The ';' belongs to the invocation; it terminates the expansion (below).
-  SourceLocation SemiLoc =
-      Tok.is(tok::semi) ? Tok.getLocation() : T.getCloseLocation();
-  ExpectAndConsumeSemi(diag::err_expected_semi_declaration);
+  SourceLocation EndLoc = T.getCloseLocation();
+  SourceLocation SemiLoc;
+  if (HasTrailingBlock) {
+    ExprResult Block = ParseMacroTrailingBlock(EndLoc);
+    if (Block.isInvalid())
+      return nullptr;
+    Args.push_back(Block.get());
+    SemiLoc = EndLoc;
+  } else {
+    // The ';' belongs to the invocation; it terminates the expansion (below).
+    SemiLoc = Tok.is(tok::semi) ? Tok.getLocation() : EndLoc;
+    ExpectAndConsumeSemi(diag::err_expected_semi_declaration);
+  }
 
   TokenSequenceData Expansion;
   if (Actions.ActOnDeclMacroInvocation(
           getCurScope(), SS, II, NameLoc, ExclaimLoc, T.getOpenLocation(), Args,
-          T.getCloseLocation(), AS, Expansion, ShapeUnknown,
+          EndLoc, AS, Expansion, ShapeUnknown,
           TemplateArgs ? &*TemplateArgs : nullptr))
     return nullptr;
 
@@ -763,12 +806,12 @@ Parser::DeclGroupPtrTy Parser::ParseDeclMacroInvocation(AccessSpecifier AS,
   SmallVector<Token, 16> Toks(Expansion.begin(), Expansion.end());
   relocateExpansionTokens(PP.getSourceManager(), Toks,
                           SourceRange(SS.isEmpty() ? NameLoc : SS.getBeginLoc(),
-                                      T.getCloseLocation()));
+                                      EndLoc));
   Toks.push_back(makeInvocationTerminator(SemiLoc));
   Token Eof;
   Eof.startToken();
   Eof.setKind(tok::eof);
-  Eof.setLocation(T.getCloseLocation());
+  Eof.setLocation(EndLoc);
   Toks.push_back(Eof);
 
   Token SavedTok = Tok;
@@ -862,10 +905,9 @@ bool Parser::isStartOfStmtMacroInvocation() {
   bool WholeStatement = false;
   if (SkipMacroTemplateArguments() &&
       isMacroArgumentListOpener(Tok.getKind())) {
-    BalancedDelimiterTracker T(*this, Tok.getKind());
-    T.consumeOpen();
-    T.skipToEnd();
-    WholeStatement = Tok.is(tok::semi);
+    bool Braced = Tok.is(tok::l_brace);
+    if (skipBalancedMacroBrackets())
+      WholeStatement = Tok.is(tok::semi) || (!Braced && Tok.is(tok::l_brace));
   }
   TPA.Revert();
   return WholeStatement;
@@ -1006,6 +1048,7 @@ StmtResult Parser::ParseStmtMacroInvocation(ParsedStmtContext StmtCtx) {
   std::optional<TemplateArgumentListInfo> TemplateArgs;
   if (ParseMacroTemplateArguments(TemplateArgs))
     return StmtError();
+  bool HasTrailingBlock = hasTrailingMacroBlock(RawParams, ShapeUnknown);
   BalancedDelimiterTracker T(*this, Tok.getKind());
   T.consumeOpen();
 
@@ -1016,15 +1059,29 @@ StmtResult Parser::ParseStmtMacroInvocation(ParsedStmtContext StmtCtx) {
   }
 
   ExprVector Args;
-  if (ParseMacroArguments(RawParams, ShapeUnknown, T, Args)) {
-    TryConsumeToken(tok::semi);
+  if (ParseMacroArguments(macroParenRawParams(RawParams, HasTrailingBlock),
+                          ShapeUnknown, T, Args)) {
+    if (HasTrailingBlock && Tok.is(tok::l_brace))
+      skipBalancedMacroBrackets();
+    else
+      TryConsumeToken(tok::semi);
     return StmtError();
   }
   if (T.consumeClose())
     return StmtError();
-  // The ';' belongs to the invocation; it terminates the expansion (below).
-  // (isStartOfStmtMacroInvocation saw it.)
-  SourceLocation SemiLoc = ConsumeToken();
+  SourceLocation EndLoc = T.getCloseLocation();
+  SourceLocation SemiLoc;
+  if (HasTrailingBlock) {
+    ExprResult Block = ParseMacroTrailingBlock(EndLoc);
+    if (Block.isInvalid())
+      return StmtError();
+    Args.push_back(Block.get());
+    SemiLoc = EndLoc;
+  } else {
+    // The ';' belongs to the invocation; it terminates the expansion (below).
+    SemiLoc = Tok.is(tok::semi) ? Tok.getLocation() : EndLoc;
+    ExpectAndConsumeSemi(diag::err_expected_semi_after_expr);
+  }
 
   bool InCompound =
       (StmtCtx & ParsedStmtContext::Compound) == ParsedStmtContext::Compound;
@@ -1033,7 +1090,7 @@ StmtResult Parser::ParseStmtMacroInvocation(ParsedStmtContext StmtCtx) {
   StmtResult Result;
   if (Actions.ActOnStmtMacroInvocation(
           getCurScope(), SS, II, NameLoc, ExclaimLoc, T.getOpenLocation(), Args,
-          T.getCloseLocation(), SemiLoc, Expansion, Result, ShapeUnknown,
+          EndLoc, SemiLoc, Expansion, Result, ShapeUnknown,
           TemplateArgs ? &*TemplateArgs : nullptr))
     return StmtError();
   // Deferred to instantiation (or not a statement macro after all): a single
@@ -1055,13 +1112,13 @@ StmtResult Parser::ParseStmtMacroInvocation(ParsedStmtContext StmtCtx) {
   SmallVector<Token, 16> Toks(Expansion.begin(), Expansion.end());
   relocateExpansionTokens(PP.getSourceManager(), Toks,
                           SourceRange(SS.isEmpty() ? NameLoc : SS.getBeginLoc(),
-                                      T.getCloseLocation()));
+                                      EndLoc));
   // An expansion that is a do-expression is an expression statement, as the
   // expression macro it typically comes from intends. At the start of a
   // statement 'do' would begin a do-while, so parenthesize it. (Knowing where
   // the expansion ends makes this decidable: a do-while's body is followed by
   // 'while'.)
-  parenthesizeDoExpression(Toks, T.getCloseLocation());
+  parenthesizeDoExpression(Toks, EndLoc);
   Toks.push_back(makeInvocationTerminator(SemiLoc));
   Token Eof;
   Eof.startToken();
@@ -1239,6 +1296,86 @@ ExprResult Parser::ParseMacroRawArgument(tok::TokenKind Close, bool Greedy) {
   return Actions.ActOnCXXTokenSequenceReflection(
       getCurScope(), StartLoc, SourceRange(StartLoc, EndLoc), Tokens,
       /*AsValue=*/false);
+}
+
+bool Parser::skipBalancedMacroBrackets() {
+  SmallVector<tok::TokenKind, 4> Closers;
+  do {
+    if (Tok.is(tok::eof))
+      return false;
+    if (Tok.is(tok::l_paren))
+      Closers.push_back(tok::r_paren);
+    else if (Tok.is(tok::l_square))
+      Closers.push_back(tok::r_square);
+    else if (Tok.is(tok::l_brace))
+      Closers.push_back(tok::r_brace);
+    else if (Tok.isOneOf(tok::r_paren, tok::r_square, tok::r_brace)) {
+      if (Closers.empty() || Tok.isNot(Closers.back()))
+        return false;
+      Closers.pop_back();
+    }
+    ConsumeAnyToken();
+  } while (!Closers.empty());
+  return true;
+}
+
+bool Parser::hasTrailingMacroBlock(ArrayRef<MacroParamKind> RawParams,
+                                   bool ShapeUnknown) {
+  if (Tok.is(tok::l_brace))
+    return false;
+  if (!ShapeUnknown &&
+      (RawParams.empty() || RawParams.back() == MacroParamKind::Expression))
+    return false;
+  TentativeParsingAction TPA(*this);
+  bool Result = skipBalancedMacroBrackets() && Tok.is(tok::l_brace);
+  TPA.Revert();
+  return Result;
+}
+
+ExprResult Parser::ParseMacroTrailingBlock(SourceLocation &RBraceLoc) {
+  assert(Tok.is(tok::l_brace));
+  SmallVector<Token, 16> Tokens;
+  SourceLocation StartLoc = Tok.getLocation();
+  SourceLocation EndLoc = StartLoc;
+  SmallVector<tok::TokenKind, 4> Closers;
+  do {
+    if (Tok.is(tok::eof)) {
+      Diag(Tok, diag::err_expected) << Closers.back();
+      return ExprError();
+    }
+    if (Tok.is(tok::l_paren)) {
+      Closers.push_back(tok::r_paren);
+    } else if (Tok.is(tok::l_square)) {
+      Closers.push_back(tok::r_square);
+    } else if (Tok.is(tok::l_brace)) {
+      Closers.push_back(tok::r_brace);
+    } else if (Tok.isOneOf(tok::r_paren, tok::r_square, tok::r_brace)) {
+      if (Closers.empty() || Tok.isNot(Closers.back())) {
+        Diag(Tok, diag::err_expected) << Closers.back();
+        // Recover by skipping to the end of the outer '{ ... }' block.
+        unsigned BraceDepth = llvm::count(Closers, tok::r_brace);
+        while (BraceDepth > 0 && Tok.isNot(tok::eof)) {
+          if (Tok.is(tok::l_brace))
+            ++BraceDepth;
+          else if (Tok.is(tok::r_brace))
+            --BraceDepth;
+          ConsumeAnyToken();
+        }
+        return ExprError();
+      }
+      Closers.pop_back();
+    }
+    Tokens.push_back(Tok);
+    EndLoc = Tok.getLocation();
+    ConsumeAnyToken();
+  } while (!Closers.empty());
+  RBraceLoc = EndLoc;
+  ExprResult Raw = Actions.ActOnCXXTokenSequenceReflection(
+      getCurScope(), StartLoc, SourceRange(StartLoc, EndLoc), Tokens,
+      /*AsValue=*/false);
+  if (Raw.isInvalid())
+    return ExprError();
+  return Actions.BuildTokenSequenceValue(Raw.get());
 }
 
 bool Parser::ParseDeferredMacroArguments(ArrayRef<MacroParamKind> RawParams, bool Braced,
