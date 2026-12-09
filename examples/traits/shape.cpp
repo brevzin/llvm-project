@@ -36,7 +36,7 @@ struct Tri {
 };
 }  // namespace geo
 template <>
-struct traits::impl<Shape, geo::Tri> {
+struct Shape::impl<geo::Tri> {
     static auto area(geo::Tri const& t) -> double { return t.b * t.h / 2; }
     static auto name(geo::Tri const&) -> std::string { return "triangle"; }
 };
@@ -46,11 +46,11 @@ struct NonConstArea {
     auto name() const -> std::string { return "?"; }
 };
 
-static_assert(traits::models<Circle, Shape>);
-static_assert(traits::models<Square const&, Shape>);
-static_assert(traits::models<geo::Tri, Shape>);
-static_assert(!traits::models<NonConstArea, Shape>);
-static_assert(traits::models<Shape::dyn, Shape>);
+static_assert(Shape::models<Circle>);
+static_assert(Shape::models<Square const&>);
+static_assert(Shape::models<geo::Tri>);
+static_assert(!Shape::models<NonConstArea>);
+static_assert(Shape::models<Shape::dyn>);
 static_assert(std::same_as<decltype(Shape::area(Circle{1})), double>);
 
 int main() {

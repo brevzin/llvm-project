@@ -18,13 +18,13 @@ trait!(Display) {
 }
 
 template <>
-struct traits::impl<Display, int> {
+struct Display::impl<int> {
     static auto fmt(int i, std::string& out) -> void { out += std::to_string(i); }
 };
 
 // conditional conformance: a vector<T> is Display when T is
-template <traits::models<Display> T>
-struct traits::impl<Display, std::vector<T>> {
+template <Display::models T>
+struct Display::impl<std::vector<T>> {
     static auto fmt(std::vector<T> const& v, std::string& out) -> void {
         out += '[';
         for (bool first = true; auto const& e : v) {
@@ -37,8 +37,8 @@ struct traits::impl<Display, std::vector<T>> {
     }
 };
 
-template <traits::models<Display> T>
-struct traits::impl<Display, std::optional<T>> {
+template <Display::models T>
+struct Display::impl<std::optional<T>> {
     static auto fmt(std::optional<T> const& o, std::string& out) -> void {
         if (o) {
             out += "Some(";
@@ -58,8 +58,8 @@ struct Point {
     }
 };
 
-static_assert(traits::models<std::vector<std::vector<int>>, Display>);
-static_assert(not traits::models<std::vector<double>, Display>);  // double isn't Display
+static_assert(Display::models<std::vector<std::vector<int>>>);
+static_assert(not Display::models<std::vector<double>>);  // double isn't Display
 
 int main() {
     std::vector<std::optional<Point>> v = {Point{1, 2}, std::nullopt};

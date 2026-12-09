@@ -17,16 +17,15 @@ struct Evil {
 constexpr auto is_even = [](int i) { return Evil{i % 2 == 0}; };
 constexpr auto is_small = [](int i) { return i < 10; };
 
-using traits::models;
-static_assert(models<decltype(is_even), Predicate<int>>);
-static_assert(models<bool (*)(int), Predicate<int>>);
-static_assert(not models<int, Predicate<int>>);
-static_assert(not models<decltype(is_even), Predicate<std::vector<int>>>);
+static_assert(Predicate::models<decltype(is_even), int>);
+static_assert(Predicate::models<bool (*)(int), int>);
+static_assert(not Predicate::models<int, int>);
+static_assert(not Predicate::models<decltype(is_even), std::vector<int>>);
 
-template <models<Predicate<int>> P, models<Predicate<int>> Q>
+template <Predicate::models<int> P, Predicate::models<int> Q>
 constexpr auto count_both(std::vector<int> const& v, P p_, Q q_) -> int {
-    auto p = traits::as<Predicate<int>>(p_);
-    auto q = traits::as<Predicate<int>>(q_);
+    auto p = Predicate::as<int>(p_);
+    auto q = Predicate::as<int>(q_);
     int n = 0;
     for (int i : v) {
         if (p(i) && q(i)) {  // p(i) is a bool: the trait says so, whatever P says
@@ -38,15 +37,15 @@ constexpr auto count_both(std::vector<int> const& v, P p_, Q q_) -> int {
 static_assert(count_both({1, 2, 4, 11, 12}, is_even, is_small) == 2);
 
 // the CPO
-static_assert(Predicate<int>::call(is_even, 4));
-static_assert(std::same_as<decltype(Predicate<int>::call(is_even, 4)), bool>);
+static_assert(Predicate::call<int>(is_even, 4));
+static_assert(std::same_as<decltype(Predicate::call<int>(is_even, 4)), bool>);
 
 // explicit conformance for a type we don't own, via static operator()
 struct Threshold {
     int t;
 };
 template <>
-struct traits::impl<Predicate<int>, Threshold> {
+struct Predicate::impl<Threshold, int> {
     static constexpr auto operator()(Threshold const& th, int i) -> bool { return i > th.t; }
 };
 static_assert(count_both({1, 2, 4, 11, 12}, is_even, Threshold{3}) == 2);
@@ -57,7 +56,7 @@ static bool odd(int i) {
 }
 int main() {
     Threshold th{5};
-    std::vector<Predicate<int>::dyn> preds = {is_even, is_small, th};
+    std::vector<Predicate::dyn<int>> preds = {is_even, is_small, th};
     bool (*fp)(int) = odd;
     preds.push_back(fp);
     int hits = 0;

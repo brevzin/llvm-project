@@ -29,12 +29,13 @@
 // looked (named conformance: members of the same name are irrelevant).
 // Provided functions are used when neither has the function.
 //
-// From one declaration, the trait gives you:
-//   traits::models<T, Range>      the concept (T may be a reference)
-//   traits::check<Range, T>()     the same, failing with the reason why not
+// From one declaration, the trait gives you a namespace containing:
+//   Range::models<T>              the concept (T may be a reference)
+//   Range::check<T>()             the same, failing with the reason why not
+//   Range::impl<T>                explicit conformance point to specialize
 //   Range::begin(r)               a customization point object per function
 //   Range::iterator<R>            an alias template per associated type
-//   traits::as<Range>(r)          r viewed through the trait (static dispatch)
+//   Range::as(r)                  r viewed through the trait (static dispatch)
 //   Range::dyn                    a type-erased reference to anything that
 //                                 conforms, for traits without associated
 //                                 types (dynamic dispatch)
@@ -90,42 +91,13 @@ using std::meta::info;
 using std::meta::punctuator;
 using std::meta::token_sequence;
 
-// ---------------------------------------------------------------------------
-// Explicit conformance (a "concept map" / Rust impl block): specialize for a
-// cv-unqualified type. Provides static functions taking the object as their
-// first parameter (overload on const to give Trait<T> and Trait<T const>
-// different behavior or associated types), and optionally member typedefs
-// naming associated types.
-// ---------------------------------------------------------------------------
-template <class Trait, class T>
-struct impl;
-
 template <class T>
 using base_t = std::remove_cv_t<std::remove_reference_t<T>>;
-
-template <class Trait, class O>
-concept has_impl = requires { sizeof(impl<Trait, base_t<O>>); };
-
-template <class T, class Trait>
-concept models = Trait::template __satisfied<std::remove_reference_t<T>>;
-
-// as<Range>(r) -- view r through the trait: the static analog of dyn.
-template <class Trait, class T>
-    requires models<T, Trait>
-constexpr auto as(T& t) -> typename Trait::template ref<T> {
-    return {&t};
-}
 
 template <int I>
 struct _assoc;  // placeholder for the I-th associated type
 template <int I>
 struct _probe;  // distinct placeholder to detect which associated types are deducible
-
-namespace detail {
-template <class Trait, class T>
-consteval auto check() -> bool;
-}
-using detail::check;
 
 namespace detail {
 
@@ -396,13 +368,14 @@ consteval auto cat(Ts const&... parts) -> std::string {
 consteval auto resolve(info trait, info self, desc const& d) -> resolution {
     auto const& names = d.assoc;
     resolution res;
-    auto fail = [&](std::string msg) {
-        res.error = cat(display_string_of(trait), "<", display_string_of(self), ">: ", msg);
-        return res;
-    };
-
     size_t const N = names.size();
     std::vector<info> placeholders, probes, assoc(N);
+    auto fail = [&](std::string msg) {
+        res.assoc = assoc;
+        res.error =
+            cat(display_string_of(parent_of(trait)), "<", display_string_of(self), ">: ", msg);
+        return res;
+    };
     for (size_t i = 0; i < N; ++i) {
         auto idx = std::meta::reflect_constant(int(i));
         placeholders.push_back(substitute(^^_assoc, {idx}));
@@ -410,7 +383,7 @@ consteval auto resolve(info trait, info self, desc const& d) -> resolution {
     }
 
     info spec_tmpl = *member(trait, "__spec");
-    info impl_t = substitute(^^impl, {trait, remove_cv(self)});
+    info impl_t = substitute(*member(trait, "__impl"), {remove_cv(self)});
 
     // 1. Associated types named explicitly by an impl.
     if (is_complete_type(impl_t)) {
@@ -494,8 +467,9 @@ consteval auto resolve(info trait, info self, desc const& d) -> resolution {
             continue;
         }
         auto dflt = member(trait, "__assoc_default_", names[i]);
+        auto has_dflt = member(trait, "__has_assoc_default_", names[i]);
         std::vector<info> prev(assoc.begin(), assoc.begin() + i);
-        if (!dflt || !can_substitute(*dflt, prev)) {
+        if (!dflt || !has_dflt || !extract<bool>(substitute(*has_dflt, prev))) {
             return fail(cat("cannot determine associated type '", names[i], "'"));
         }
         assoc[i] = dealias(substitute(*dflt, prev));
@@ -550,12 +524,11 @@ template <size_t N>
 consteval auto resolve_cached(info trait, info self, desc const& d) -> cached_resolution<N> {
     resolution r = resolve(trait, self, d);
     cached_resolution<N> out;
+    for (size_t i = 0; i < r.assoc.size(); ++i) {
+        out.assoc[i] = r.assoc[i];
+    }
     if (!r.error.empty()) {
         out.error = std::define_static_string(r.error);
-        return out;
-    }
-    for (size_t i = 0; i < N; ++i) {
-        out.assoc[i] = r.assoc[i];
     }
     return out;
 }
@@ -565,13 +538,6 @@ consteval auto check_cached(char const* error) -> bool {
         std::consteval_error_str("trait-not-satisfied", error);
     }
     return true;
-}
-
-// static_assert(traits::check<Range, Foo>()) -- as models<Foo, Range>, but
-// with the reason for failure as the diagnostic.
-template <class Trait, class T>
-consteval auto check() -> bool {
-    return check_cached(Trait::template __resolved<T>.error);
 }
 
 // ------------------------------------------------------- the trait macro --
@@ -586,47 +552,106 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
 
     // A trait template: Name<head>.
     token_sequence base = name.subseq(0, 1), head;
+    std::meta::list_builder head_args(^^{ , });
     bool is_template = name.size() > 1;
     if (is_template) {
         if (name[1] != punctuator::less || !name.ends_with(punctuator::greater)) {
             std::consteval_error_str("trait", "expected 'Name' or 'Name<template-parameters>'");
         }
         head = name.subseq(2, name.size() - 3);
+        for (token_sequence t : head.balanced_split(punctuator::comma, {.angles = true})) {
+            token_sequence d = t.balanced_split_at(punctuator::equals, {.angles = true}).first;
+            bool pack = d.balanced_contains(punctuator::ellipsis, {.angles = true});
+            head_args += d.subseq(d.size() - 1) + (pack ? ^^{ ... } : ^^{});
+        }
     }
+
+    token_sequence trait_inst = is_template ? ^^{ __trait<$head_args> } : ^^{ __trait };
+    token_sequence impl_decl =
+        is_template ? ^^{ template <class T, $head> struct impl; } : ^^{ template <class T> struct impl; };
+    token_sequence impl_alias = is_template
+        ? ^^{ template <class T> using __impl = impl<T, $head_args>; }
+        : ^^{ template <class T> using __impl = impl<T>; };
 
     std::meta::list_builder assoc_params(^^{ , }), assoc_names(^^{ , }), req_texts(^^{ , });
     std::meta::list_builder deduce_params(^^{ , }), deduce_ret(^^{ , });
+    std::meta::list_builder pre_checks(^^{ && }), assoc_checks(^^{ && }), post_checks(^^{ && });
+    std::meta::list_builder assoc_lookup_args(^^{ , });
+    std::vector<std::string_view> assoc_id_names;
     token_sequence defaults, spec_members, dispatchers, cpos, aliases;
+    token_sequence ns_aliases, ns_cpos, assoc_helpers;
     token_sequence ref_assoc, ref_members, ref_defaults;
     token_sequence dyn_slots, dyn_inits, dyn_members;
     token_sequence reqs;
     int nreqs = 0;
     size_t nassoc = 0;
-    token_sequence prev_params;  // "class a, class b" for assoc declared so far
+    token_sequence prev_params, prev_args;  // "class a, class b" / "a, b" for assoc declared so far
+    std::meta::list_builder assoc_arg_names(^^{ , });
     std::vector<std::string_view> seen_fns;
 
     for (item const& it : items) {
         if (it.kind == item::assoc) {
             if (!it.dflt.empty()) {
+                auto dflt_id = std::meta::id("__assoc_default_", it.logical);
                 defaults += ^^{
                     template <$prev_params>
-                    using ${ std::meta::id("__assoc_default_", it.logical) } =
-                        ${ it.dflt };
+                    using $dflt_id = ${ it.dflt };
+                    template <$prev_params>
+                    static constexpr bool ${ std::meta::id("__has_assoc_default_", it.logical) } =
+                        requires { typename $dflt_id<$prev_args>; };
                 };
             }
             size_t index = nassoc++;
+            assoc_id_names.push_back(it.logical);
             ref_assoc += ^^{
                 using ${ it.name } = typename [: __resolved<S>.assoc[$index] :];
             };
             assoc_params += ^^{ class ${ it.name } };
+            assoc_arg_names += it.name;
             deduce_params += ^^{ class ${ it.name } = ::traits::_assoc<$index> };
             deduce_ret += ^^{ ^^${ it.name } };
             prev_params = assoc_params;
+            prev_args = assoc_arg_names;
             assoc_names += std::meta::str_lit(it.logical);
             aliases += ^^{
                 template <class R>
                 using ${ it.name } = typename ref<std::remove_reference_t<R>>::${ it.name };
             };
+            auto has_id = std::meta::id("has_associated_type_", it.logical);
+            auto get_id = std::meta::id("__assoc_", it.logical);
+            if (is_template) {
+                assoc_helpers += ^^{
+                    template <class S, $head>
+                    concept $has_id =
+                        ($trait_inst::template __resolved<S>.assoc[$index] != ::std::meta::info{});
+                    template <class S, $head>
+                        requires $has_id<S, $head_args>
+                    using $get_id =
+                        typename [: $trait_inst::template __resolved<S>.assoc[$index] :];
+                };
+                assoc_checks += ^^{ $has_id<S, $head_args> };
+                assoc_lookup_args += ^^{ $get_id<S, $head_args> };
+                ns_aliases += ^^{
+                    template <$head, class R>
+                    using ${ it.name } = typename $trait_inst::template ${ it.name }<R>;
+                };
+            }
+            else {
+                assoc_helpers += ^^{
+                    template <class S>
+                    concept $has_id =
+                        (__trait::template __resolved<S>.assoc[$index] != ::std::meta::info{});
+                    template <class S>
+                        requires $has_id<S>
+                    using $get_id = typename [: __trait::template __resolved<S>.assoc[$index] :];
+                };
+                assoc_checks += ^^{ $has_id<S> };
+                assoc_lookup_args += ^^{ $get_id<S> };
+                ns_aliases += ^^{
+                    template <class R>
+                    using ${ it.name } = typename __trait::template ${ it.name }<R>;
+                };
+            }
         }
     }
 
@@ -641,6 +666,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             static constexpr bool ${ std::meta::id("__requires_", nreqs++) } = ${ it.decl };
         };
         req_texts += std::meta::str_lit(std::meta::stringize(it.decl));
+        post_checks += ^^{ (${ it.decl }) };
     }
 
     // How many functions share each name (a dyn's slots need distinct names).
@@ -687,6 +713,65 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
                 static constexpr auto ${ std::meta::id("__deduce_", k) } =
                     $impl_id(::std::type_identity<Actual>{});
             };
+        }
+
+        // Build concept checks for this function (for native diagnostics).
+        bool params_use_assoc = false;
+        for (param const& p : it.params) {
+            for (std::string_view aname : assoc_id_names) {
+                for (auto tok : p.decl) {
+                    if (is_identifier(tok) && identifier_of(tok) == aname) {
+                        params_use_assoc = true;
+                    }
+                }
+            }
+        }
+        std::meta::list_builder req_params(^^{ , }), req_impl_args(^^{ , }), req_call_types(^^{ , });
+        req_params += ^^{ ${ object(^^{ S }) } self };
+        req_params += params;
+        req_impl_args += ^^{ static_cast<${ object(^^{ S }) }>(self) };
+        req_impl_args += args;
+        req_call_types += object(^^{ S });
+        for (param const& p : it.params) {
+            req_call_types += p.decl.subseq(0, p.decl.size() - 1) + (p.pack ? ^^{ ... } : ^^{});
+        }
+        token_sequence impl_t_expr = is_template
+            ? ^^{ impl<::traits::base_t<S>, $head_args> }
+            : ^^{ impl<::traits::base_t<S>> };
+        token_sequence mem_call = it.is_call
+            ? ^^{ static_cast<${ object(^^{ S }) }>(self)($args) }
+            : ^^{ static_cast<${ object(^^{ S }) }>(self).$f($args) };
+        if (!it.is_rvalue && !it.is_call) {
+            mem_call = ^^{ self.$f($args) };
+        }
+        else if (!it.is_rvalue && it.is_call) {
+            mem_call = ^^{ self($args) };
+        }
+        token_sequence impl_call = ^^{ $impl_t_expr::$f($req_impl_args) };
+        token_sequence has_impl_expr = ^^{ $trait_inst::template __has_impl<S> };
+        if (it.body.empty()) {
+            token_sequence exist_check = ^^{
+                (!$has_impl_expr || requires($req_params) { $impl_call; })
+                && ($has_impl_expr || requires($req_params) { $mem_call; })
+            };
+            if (params_use_assoc) {
+                post_checks += exist_check;
+            }
+            else {
+                pre_checks += exist_check;
+            }
+        }
+        if (it.ret != ^^{ void }) {
+            token_sequence result_t =
+                ^^{ typename $trait_inst::template ${ std::meta::id("__result_", it.logical) }<
+                    $req_call_types> };
+            token_sequence viable_e =
+                ^^{ $trait_inst::template ${ std::meta::id("__viable_", it.logical) }<
+                    $req_call_types> };
+            token_sequence conv_check = it.body.empty()
+                ? ^^{ ::std::convertible_to<$result_t, $ret> }
+                : ^^{ (!$viable_e || ::std::convertible_to<$result_t, $ret>) };
+            post_checks += conv_check;
         }
 
         std::meta::list_builder ref_args(^^{ , });
@@ -736,7 +821,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         seen_fns.push_back(it.logical);
 
         auto n = [&](std::string_view prefix) { return std::meta::id(prefix, it.logical); };
-        token_sequence impl_fn = ^^{ ::traits::impl<__self, ::traits::base_t<O>>::$f };
+        token_sequence impl_fn = ^^{ __impl<::traits::base_t<O>>::$f };
         token_sequence via_impl = ^^{ $impl_fn(static_cast<O&&>(o), static_cast<A&&>(a)...) };
         token_sequence via_member = ^^{ static_cast<O&&>(o).$f(static_cast<A&&>(a)...) };
         if (it.is_call) {
@@ -750,11 +835,11 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         // (exclusively), otherwise its member. __dispatch_f: that, or the default.
         dispatchers += ^^{
             template <class O, class... A>
-                requires (::traits::has_impl<__self, O>
+                requires (__has_impl<O>
                     ? requires(O&& o, A&&... a) { $via_impl; }
                     : requires(O&& o, A&&... a) { $via_member; })
             static constexpr auto ${ n("__custom_") }(O&& o, A&&... a) -> decltype(auto) {
-                if constexpr (::traits::has_impl<__self, O>) {
+                if constexpr (__has_impl<O>) {
                     return $via_impl;
                 }
                 else {
@@ -800,12 +885,25 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         cpos += ^^{
             static constexpr struct {
                 template <class R, class... A>
-                    requires ::traits::models<R, __self>
+                    requires __satisfied<std::remove_reference_t<R>>
                 constexpr auto operator()(R&& r, A&&... a) const -> decltype(auto) {
                     return $callee(static_cast<A&&>(a)...);
                 }
             } ${ std::meta::id(it.logical) }{};
         };
+        if (is_template) {
+            ns_cpos += ^^{
+                template <$head>
+                inline constexpr auto ${ std::meta::id(it.logical) } =
+                    $trait_inst::${ std::meta::id(it.logical) };
+            };
+        }
+        else {
+            ns_cpos += ^^{
+                inline constexpr auto ${ std::meta::id(it.logical) } =
+                    __trait::${ std::meta::id(it.logical) };
+            };
+        }
     }
 
     token_sequence spec_head = spec_head_of(assoc_params);
@@ -825,7 +923,8 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             __vtable const* __vt;
 
             template <class T>
-                requires(!std::same_as<std::remove_cvref_t<T>, dyn>) && ::traits::models<T, __self>
+                requires(!std::same_as<std::remove_cvref_t<T>, dyn>)
+                    && __satisfied<std::remove_reference_t<T>>
             constexpr dyn(T& t)
                 : __obj(const_cast<void*>(static_cast<void const*>(std::addressof(t))))
                 , __vt(&__vtable_for<T>) {}
@@ -834,48 +933,139 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         };
     };
 
-    return ^^{
-        $template_head
-        struct $base {
-            using __self = $base;
+    token_sequence pre_ts = pre_checks;
+    token_sequence post_ts = post_checks;
+    token_sequence pre_expr = pre_ts.empty() ? ^^{ true } : pre_ts;
+    token_sequence post_expr = post_ts.empty() ? ^^{ true } : post_ts;
+    token_sequence detail_concept, models_body;
+    if (nassoc > 0) {
+        if (is_template) {
+            detail_concept = ^^{
+                $assoc_helpers
+                template <class S, $head, $assoc_params>
+                concept __models_detail = $post_expr;
+            };
+            models_body = ^^{
+                $pre_expr && $assoc_checks && __models_detail<S, $head_args, $assoc_lookup_args>
+            };
+        }
+        else {
+            detail_concept = ^^{
+                $assoc_helpers
+                template <class S, $assoc_params>
+                concept __models_detail = $post_expr;
+            };
+            models_body = ^^{
+                $pre_expr && $assoc_checks && __models_detail<S, $assoc_lookup_args>
+            };
+        }
+    }
+    else {
+        models_body = ^^{ $pre_expr && $post_expr };
+    }
 
-            static consteval auto __desc() -> ::traits::detail::desc {
-                return { { $assoc_names }, { $req_texts } };
+    token_sequence ns_api = is_template
+        ? ^^{
+            $detail_concept
+            template <class S, $head>
+            concept __models = $models_body;
+
+            template <class T, $head>
+            concept models = __models<std::remove_reference_t<T>, $head_args>;
+
+            template <class T, $head>
+            consteval auto check() -> bool {
+                return ::traits::detail::check_cached(
+                    $trait_inst::template __resolved<std::remove_reference_t<T>>.error);
             }
 
-            template <$spec_head>
-            struct __spec { $spec_members };
+            template <$head, class T>
+                requires models<T, $head_args>
+            constexpr auto as(T& t) -> typename $trait_inst::template ref<T> {
+                return {&t};
+            }
 
-            $reqs
-
-            $defaults
-            $dispatchers
-
+            $ns_aliases
+            $ns_cpos
+            ${ nassoc == 0 ? ^^{ template <$head> using dyn = typename $trait_inst::dyn; } : ^^{} }
+        }
+        : ^^{
+            $detail_concept
             template <class S>
-            static constexpr auto __resolved =
-                ::traits::detail::resolve_cached<$nassoc>(dealias(^^__self), ^^S, __desc());
+            concept __models = $models_body;
 
-            // S viewed through the trait. Its associated types are those of
-            // S's conformance; its functions call the trait's dispatch, which
-            // finds S's impl, its member, or the default.
-            template <class S>
-            struct ref {
-                static_assert(::traits::detail::check_cached(__resolved<S>.error));
-                S* __p;
-                $ref_assoc
-                $ref_members
-                $ref_defaults
+            template <class T>
+            concept models = __models<std::remove_reference_t<T>>;
+
+            template <class T>
+            consteval auto check() -> bool {
+                return ::traits::detail::check_cached(
+                    __trait::template __resolved<std::remove_reference_t<T>>.error);
+            }
+
+            template <models T>
+            constexpr auto as(T& t) -> __trait::ref<T> {
+                return {&t};
+            }
+
+            $ns_aliases
+            $ns_cpos
+            ${ nassoc == 0 ? ^^{ using dyn = __trait::dyn; } : ^^{} }
+        };
+
+    return ^^{
+        namespace $base {
+            $impl_decl
+
+            $template_head
+            struct __trait {
+                using __self = __trait;
+
+                $impl_alias
+
+                template <class O>
+                static constexpr bool __has_impl = requires { sizeof(__impl<::traits::base_t<O>>); };
+
+                static consteval auto __desc() -> ::traits::detail::desc {
+                    return { { $assoc_names }, { $req_texts } };
+                }
+
+                template <$spec_head>
+                struct __spec { $spec_members };
+
+                $reqs
+
+                $defaults
+                $dispatchers
+
+                template <class S>
+                static constexpr auto __resolved =
+                    ::traits::detail::resolve_cached<$nassoc>(dealias(^^__self), ^^S, __desc());
+
+                // S viewed through the trait. Its associated types are those of
+                // S's conformance; its functions call the trait's dispatch, which
+                // finds S's impl, its member, or the default.
+                template <class S>
+                struct ref {
+                    static_assert(::traits::detail::check_cached(__resolved<S>.error));
+                    S* __p;
+                    $ref_assoc
+                    $ref_members
+                    $ref_defaults
+                };
+
+                template <class S>
+                static constexpr bool __satisfied = (__resolved<S>.error == nullptr);
+
+                $aliases
+
+                $cpos
+
+                ${ nassoc == 0 ? dyn : ^^{} }
             };
 
-            template <class S>
-            static constexpr bool __satisfied = (__resolved<S>.error == nullptr);
-
-            $aliases
-
-            $cpos
-
-            ${ nassoc == 0 ? dyn : ^^{} }
-        };
+            $ns_api
+        }
     };
 }
 

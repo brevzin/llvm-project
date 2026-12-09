@@ -22,11 +22,9 @@ trait!(Range) {
     }
 }
 
-using traits::models;
-
 // 1. structural conformance, and constness is part of Self
 using V = std::vector<int>;
-static_assert(models<V, Range> and models<V const, Range>);
+static_assert(Range::models<V> and Range::models<V const>);
 static_assert(std::same_as<Range::iterator<V>, V::iterator>);
 static_assert(std::same_as<Range::iterator<V&>, V::iterator>);
 static_assert(std::same_as<Range::iterator<V const&>, V::const_iterator>);
@@ -35,7 +33,7 @@ static_assert(std::same_as<Range::value_type<V const>, int>);
 // 2. explicit conformance for a type we can't add members to: one impl,
 //    overloaded on const, gives both Range<T[N]> and Range<T const[N]>
 template <class T, std::size_t N>
-struct traits::impl<Range, T[N]> {
+struct Range::impl<T[N]> {
     static constexpr auto begin(T (&a)[N]) -> T* { return a; }
     static constexpr auto end(T (&a)[N]) -> T* { return a + N; }
     static constexpr auto begin(T const (&a)[N]) -> T const* { return a; }
@@ -51,33 +49,33 @@ struct caching_view {
     auto begin() -> std::vector<int>::iterator { return cached = base->begin(); }
     auto end() -> std::vector<int>::iterator { return base->end(); }
 };
-static_assert(models<caching_view, Range>);
-static_assert(not models<caching_view const, Range>);
+static_assert(Range::models<caching_view>);
+static_assert(not Range::models<caching_view const>);
 
 // 4. named conformance trumps structure: Grid::begin() means something else
 struct Grid {
     std::vector<int> cells;
     auto begin() const -> int { return 0; }  // "the first row index"
 };
-static_assert(not models<Grid, Range>);  // structurally: int is not an iterator
+static_assert(not Range::models<Grid>);  // structurally: int is not an iterator
 
 struct Matrix {
     std::vector<int> cells;
     auto begin() const -> int { return 0; }  // "the first row index"
 };
 template <>
-struct traits::impl<Range, Matrix> {
+struct Range::impl<Matrix> {
     static auto begin(Matrix const& m) { return m.cells.begin(); }
     static auto end(Matrix const& m) { return m.cells.end(); }
     static auto empty(Matrix const& m) -> bool { return m.cells.empty(); }  // override default
 };
-static_assert(models<Matrix, Range>);
+static_assert(Range::models<Matrix>);
 
 // 5. generic code: a proxy that speaks only Range
-template <models<Range> R>
+template <Range::models R>
 constexpr auto sum(R&& r) -> Range::value_type<R> {
     Range::value_type<R> total{};
-    for (auto&& e : traits::as<Range>(r)) {  // range-for on the proxy
+    for (auto&& e : Range::as(r)) {  // range-for on the proxy
         total += e;
     }
     return total;
@@ -103,7 +101,7 @@ int main() {
     assert(Range::empty(l));
 }
 
-// Diagnostics, from traits::check<Range, T>() (or traits::as<Range>(t)):
+// Diagnostics, from Range::check<T>() (or Range::as(t)):
 //
 //   Range<const caching_view>: no viable 'begin' (needed to deduce 'iterator')
 //   Range<Grid>: requirement 'std::input_or_output_iterator<iterator>' not

@@ -24,7 +24,8 @@ struct Counter {
         return std::nullopt;
     }
 };
-static_assert(traits::models<Counter, Iterator>);
+static_assert(Iterator::models<Counter>);
+static_assert(Iterator::check<Counter>());
 static_assert(std::same_as<Iterator::Item<Counter>, int>);
 
 // 2. Member alias on Self alongside std::optional<int>
@@ -35,7 +36,7 @@ struct Implicit {
         return cur < 2 ? std::optional<int>(cur++) : std::nullopt;
     }
 };
-static_assert(traits::models<Implicit, Iterator>);
+static_assert(Iterator::models<Implicit>);
 static_assert(std::same_as<Iterator::Item<Implicit>, int>);
 
 // 3. Member alias on Self when next() returns something convertible to
@@ -50,38 +51,38 @@ struct Convertible {
     int cur = 0;
     auto next() -> MaybeInt { return {cur++, cur <= 2}; }
 };
-static_assert(traits::models<Convertible, Iterator>);
+static_assert(Iterator::models<Convertible>);
 static_assert(std::same_as<Iterator::Item<Convertible>, int>);
 
 struct MissingAlias {
     auto next() -> MaybeInt { return {0, false}; }
 };
-static_assert(not traits::models<MissingAlias, Iterator>);
+static_assert(not Iterator::models<MissingAlias>);
 
 // 4. Explicit impl (with and without explicit alias)
 struct Explicit {
     int cur = 0;
 };
 template <>
-struct traits::impl<Iterator, Explicit> {
+struct Iterator::impl<Explicit> {
     using Item = int;
     static auto next(Explicit& e) -> std::optional<int> {
         return e.cur < 2 ? std::optional<int>(e.cur++) : std::nullopt;
     }
 };
-static_assert(traits::models<Explicit, Iterator>);
+static_assert(Iterator::models<Explicit>);
 static_assert(std::same_as<Iterator::Item<Explicit>, int>);
 
 struct ExplicitDeduced {
     int cur = 0;
 };
 template <>
-struct traits::impl<Iterator, ExplicitDeduced> {
+struct Iterator::impl<ExplicitDeduced> {
     static auto next(ExplicitDeduced& e) -> std::optional<int> {
         return e.cur < 2 ? std::optional<int>(e.cur++) : std::nullopt;
     }
 };
-static_assert(traits::models<ExplicitDeduced, Iterator>);
+static_assert(Iterator::models<ExplicitDeduced>);
 static_assert(std::same_as<Iterator::Item<ExplicitDeduced>, int>);
 
 // Named conformance: when an impl exists, Self's own member aliases are ignored.
@@ -89,10 +90,10 @@ struct ImplIgnoresSelfAlias {
     using Item = int;
 };
 template <>
-struct traits::impl<Iterator, ImplIgnoresSelfAlias> {
+struct Iterator::impl<ImplIgnoresSelfAlias> {
     static auto next(ImplIgnoresSelfAlias&) -> MaybeInt { return {0, false}; }
 };
-static_assert(not traits::models<ImplIgnoresSelfAlias, Iterator>);
+static_assert(not Iterator::models<ImplIgnoresSelfAlias>);
 
 // 5. Multiple associated types and repeated placeholders
 trait!(PairProducer) {
@@ -103,7 +104,7 @@ trait!(PairProducer) {
 struct MyPair {
     auto get() const -> std::pair<int, double> { return {1, 2.5}; }
 };
-static_assert(traits::models<MyPair, PairProducer>);
+static_assert(PairProducer::models<MyPair>);
 static_assert(std::same_as<PairProducer::First<MyPair>, int>);
 static_assert(std::same_as<PairProducer::Second<MyPair>, double>);
 
@@ -117,9 +118,9 @@ struct GoodPair {
 struct BadPair {
     auto get() const -> std::pair<int, double> { return {1, 2.5}; }
 };
-static_assert(traits::models<GoodPair, SamePair>);
+static_assert(SamePair::models<GoodPair>);
 static_assert(std::same_as<SamePair::T<GoodPair>, int>);
-static_assert(not traits::models<BadPair, SamePair>);
+static_assert(not SamePair::models<BadPair>);
 
 // 6. Pointer / cv / array / function-pointer patterns
 trait!(Peekable) {
@@ -130,7 +131,7 @@ struct Box {
     int x = 42;
     auto peek() const -> int const* { return &x; }
 };
-static_assert(traits::models<Box, Peekable>);
+static_assert(Peekable::models<Box>);
 static_assert(std::same_as<Peekable::Item<Box>, int>);
 
 trait!(Triple) {
@@ -141,7 +142,7 @@ struct ThreeInts {
     int a[3] = {1, 2, 3};
     auto data() const -> int const (&)[3] { return a; }
 };
-static_assert(traits::models<ThreeInts, Triple>);
+static_assert(Triple::models<ThreeInts>);
 static_assert(std::same_as<Triple::Elem<ThreeInts>, int>);
 
 trait!(Endomorphism) {
@@ -152,7 +153,7 @@ struct Inc {
     static auto step(int x) -> int { return x + 1; }
     auto fn() const -> int (*)(int) { return step; }
 };
-static_assert(traits::models<Inc, Endomorphism>);
+static_assert(Endomorphism::models<Inc>);
 static_assert(std::same_as<Endomorphism::T<Inc>, int>);
 
 int main() {
