@@ -118,6 +118,8 @@ constexpr auto as(T& t) -> typename Trait::template ref<T> {
 
 template <int I>
 struct _assoc;  // placeholder for the I-th associated type
+template <int I>
+struct _probe;  // distinct placeholder to detect which associated types are deducible
 
 namespace detail {
 template <class Trait, class T>
@@ -400,14 +402,12 @@ consteval auto resolve(info trait, info self, desc const& d) -> resolution {
     };
 
     size_t const N = names.size();
-    std::vector<info> placeholders, assoc(N);
+    std::vector<info> placeholders, probes, assoc(N);
     for (size_t i = 0; i < N; ++i) {
-        placeholders.push_back(substitute(^^_assoc, {std::meta::reflect_constant(int(i))}));
+        auto idx = std::meta::reflect_constant(int(i));
+        placeholders.push_back(substitute(^^_assoc, {idx}));
+        probes.push_back(substitute(^^_probe, {idx}));
     }
-    // Which associated type a placeholder is (N if t isn't one).
-    auto placeholder_index = [&](info t) -> size_t {
-        return std::ranges::find(placeholders, dealias(t)) - placeholders.begin();
-    };
 
     info spec_tmpl = *member(trait, "__spec");
     info impl_t = substitute(^^impl, {trait, remove_cv(self)});
@@ -423,31 +423,72 @@ consteval auto resolve(info trait, info self, desc const& d) -> resolution {
     }
 
     // 2. Deduced from the return types of the required functions.
-    info shape = substitute(spec_tmpl, placeholders);
-    for (info m : functions_of(shape)) {
-        size_t idx = placeholder_index(return_type_of(m));
-        if (idx == N || assoc[idx] != info{}) {
-            continue;
-        }
+    if (N > 0) {
+        auto fns_a = functions_of(substitute(spec_tmpl, placeholders));
+        auto fns_p = functions_of(substitute(spec_tmpl, probes));
+        for (size_t k = 0; k < fns_a.size(); ++k) {
+            info m = fns_a[k];
+            info deducer = *member(trait, "__deduce_", k);
+            auto deducible = extract<std::vector<info>>(
+                substitute(deducer, {return_type_of(fns_p[k])}));
+            size_t first_unresolved = N;
+            for (size_t i = 0; i < deducible.size(); ++i) {
+                if (assoc[i] == info{} && deducible[i] != info{}
+                    && dealias(deducible[i]) == probes[i]) {
+                    first_unresolved = i;
+                    break;
+                }
+            }
+            if (first_unresolved == N) {
+                continue;
+            }
 
-        auto name = logical_name(m);
-        for (info p : parameters_of(m)) {
-            if (placeholder_index(remove_cvref(type_of(p))) != N) {
-                return fail(cat("cannot deduce '",
-                    names[idx],
-                    "' from '",
-                    name,
-                    "' since its parameters use associated types"));
+            auto name = logical_name(m);
+            auto pa = parameters_of(m);
+            auto pp = parameters_of(fns_p[k]);
+            for (size_t j = 0; j < pa.size(); ++j) {
+                if (dealias(type_of(pa[j])) != dealias(type_of(pp[j]))) {
+                    return fail(cat("cannot deduce '",
+                        names[first_unresolved],
+                        "' from '",
+                        name,
+                        "' since its parameters use associated types"));
+                }
+            }
+            auto args = call_types(self, m);
+            if (!viable(trait, name, args)) {
+                if (extract<bool>(*member(trait, "__has_default_", name))) {
+                    continue;
+                }
+                return fail(cat(
+                    "no viable '", name, "' (needed to deduce '", names[first_unresolved], "')"));
+            }
+            info actual = dealias(substitute(*member(trait, "__result_", name), args));
+            auto deduced = extract<std::vector<info>>(substitute(deducer, {actual}));
+            for (size_t i = 0; i < deduced.size(); ++i) {
+                if (assoc[i] == info{} && deduced[i] != info{}
+                    && dealias(deduced[i]) != placeholders[i]) {
+                    assoc[i] = dealias(deduced[i]);
+                }
             }
         }
-        auto args = call_types(self, m);
-        if (!viable(trait, name, args)) {
-            return fail(cat("no viable '", name, "' (needed to deduce '", names[idx], "')"));
-        }
-        assoc[idx] = dealias(substitute(*member(trait, "__result_", name), args));
     }
 
-    // 3. Defaults, in declaration order.
+    // 3. Associated types named on Self (structural conformance only).
+    if (!is_complete_type(impl_t) && is_class_type(remove_cv(self))) {
+        info base_self = remove_cv(self);
+        for (size_t i = 0; i < N; ++i) {
+            if (assoc[i] != info{}) {
+                continue;
+            }
+            auto m = lookup(base_self, names[i], std::meta::access_context::unchecked());
+            if (m && is_type(*m)) {
+                assoc[i] = dealias(*m);
+            }
+        }
+    }
+
+    // 4. Defaults, in declaration order.
     for (size_t i = 0; i < N; ++i) {
         if (assoc[i] != info{}) {
             continue;
@@ -460,7 +501,7 @@ consteval auto resolve(info trait, info self, desc const& d) -> resolution {
         assoc[i] = dealias(substitute(*dflt, prev));
     }
 
-    // 4. Requirements on the associated types.
+    // 5. Requirements on the associated types.
     for (size_t k = 0; k < d.reqs.size(); ++k) {
         if (!extract<bool>(substitute(*member(trait, "__requires_", k), assoc))) {
             std::string msg = cat("requirement '", d.reqs[k], "' not satisfied with");
@@ -471,7 +512,7 @@ consteval auto resolve(info trait, info self, desc const& d) -> resolution {
         }
     }
 
-    // 5. Every function, with its real signature, must be callable on Self and
+    // 6. Every function, with its real signature, must be callable on Self and
     //    its result convertible to the declared return type.
     res.spec = substitute(spec_tmpl, assoc);
     for (info m : functions_of(res.spec)) {
@@ -554,6 +595,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
     }
 
     std::meta::list_builder assoc_params(^^{ , }), assoc_names(^^{ , }), req_texts(^^{ , });
+    std::meta::list_builder deduce_params(^^{ , }), deduce_ret(^^{ , });
     token_sequence defaults, spec_members, dispatchers, cpos, aliases;
     token_sequence ref_assoc, ref_members, ref_defaults;
     token_sequence dyn_slots, dyn_inits, dyn_members;
@@ -577,6 +619,8 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
                 using ${ it.name } = typename [: __resolved<S>.assoc[$index] :];
             };
             assoc_params += ^^{ class ${ it.name } };
+            deduce_params += ^^{ class ${ it.name } = ::traits::_assoc<$index> };
+            deduce_ret += ^^{ ^^${ it.name } };
             prev_params = assoc_params;
             assoc_names += std::meta::str_lit(it.logical);
             aliases += ^^{
@@ -626,6 +670,24 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         auto dispatch = std::meta::id("__dispatch_", it.logical);
         auto f = it.name;
         auto ret = it.ret;
+
+        if (nassoc > 0) {
+            auto impl_id = std::meta::id("__deduce_impl_", k);
+            dispatchers += ^^{
+                template <$deduce_params>
+                static consteval auto $impl_id(::std::type_identity<$ret>)
+                    -> ::std::vector<::std::meta::info> {
+                    return { $deduce_ret };
+                }
+                static consteval auto $impl_id(...)
+                    -> ::std::vector<::std::meta::info> {
+                    return {};
+                }
+                template <class Actual>
+                static constexpr auto ${ std::meta::id("__deduce_", k) } =
+                    $impl_id(::std::type_identity<Actual>{});
+            };
+        }
 
         std::meta::list_builder ref_args(^^{ , });
         ref_args += ^^{ static_cast<${ object(^^{ S }) }>(*__p) };
