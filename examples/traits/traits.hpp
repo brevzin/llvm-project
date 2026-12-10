@@ -54,7 +54,8 @@
 //                             (and then only there), otherwise its member
 //   __dispatch_f(o, args...)  __custom_f if there is one, otherwise the
 //                             default (ref<S>::__default_f)
-//   f                         the customization point object: ref<S>{&r}.f(...)
+//   f                         the customization point object: constrained on
+//                             models, coerces signature, calls __dispatch_f
 //
 // and then:
 //
@@ -677,6 +678,40 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             items, [&](item const& it) { return it.kind == item::fn && it.logical == logical; });
     };
 
+    // Rewrite unqualified associated-type names A -> A<R> (or A<head_args..., R>)
+    // for use in namespace-level CPO signatures.
+    auto qualify_assoc = [&](token_sequence ts) -> token_sequence {
+        if (assoc_id_names.empty()) {
+            return ts;
+        }
+        token_sequence out;
+        for (size_t i = 0; i < ts.size(); ++i) {
+            bool qualified = i > 0
+                && (ts[i - 1] == punctuator::colon_colon || ts[i - 1] == ^^{ . }
+                    || ts[i - 1] == punctuator::arrow);
+            if (!qualified && is_identifier(ts[i])
+                && std::ranges::contains(assoc_id_names, identifier_of(ts[i]))) {
+                out += is_template ? ^^{ ${ ts[i] }<$head_args, R> } : ^^{ ${ ts[i] }<R> };
+            }
+            else {
+                out += ts.subseq(i, 1);
+            }
+        }
+        return out;
+    };
+
+    // Per-logical-name CPO operator() overloads (accumulated across overloads).
+    std::vector<std::pair<std::string_view, token_sequence>> cpo_ops;
+    auto add_cpo_op = [&](std::string_view logical, token_sequence op) {
+        for (auto& [name, ops] : cpo_ops) {
+            if (name == logical) {
+                ops += op;
+                return;
+            }
+        }
+        cpo_ops.emplace_back(logical, op);
+    };
+
     for (int k = 0; item const& it : items) {
         if (it.kind != item::fn) {
             continue;
@@ -775,6 +810,26 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
                 : ^^{ (!$viable_e || ::std::convertible_to<$result_t, $ret>) };
             post_checks += conv_check;
         }
+
+        // CPO operator() for this overload, calling __dispatch_<name> directly.
+        std::meta::list_builder cpo_params(^^{ , }), cpo_args(^^{ , });
+        cpo_params += ^^{ R&& r };
+        for (param const& p : it.params) {
+            cpo_params += qualify_assoc(p.decl.subseq(0, p.decl.size() - 1)) + p.name;
+        }
+        cpo_args += ^^{ static_cast<${ object(^^{ std::remove_reference_t<R> }) }>(r) };
+        cpo_args += args;
+        token_sequence cpo_ret = qualify_assoc(ret);
+        token_sequence cpo_head =
+            is_template ? ^^{ template <class R> requires models<R, $head_args> }
+                        : ^^{ template <models R> };
+        add_cpo_op(it.logical,
+            ^^{
+                $cpo_head
+                constexpr auto operator()($cpo_params) const -> $cpo_ret {
+                    return $trait_inst::$dispatch($cpo_args);
+                }
+            });
 
         std::meta::list_builder ref_args(^^{ , });
         ref_args += ^^{ static_cast<${ object(^^{ S }) }>(*__p) };
@@ -879,34 +934,25 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             };
         }
 
-        // Name::f(x, args...) -- a customization point object
-        token_sequence callee = ^^{ typename $trait_inst::template ref<std::remove_reference_t<R>>{&r} };
-        if (!it.is_call) {
-            callee += ^^{ .$f };
-        }
+    }
+
+    for (auto const& [logical, ops] : cpo_ops) {
         if (is_template) {
-            auto cpo_t = std::meta::id("__cpo_", it.logical);
+            auto cpo_t = std::meta::id("__cpo_", logical);
             ns_cpos += ^^{
                 template <$head>
                 struct $cpo_t {
-                    template <class R, class... A>
-                        requires models<R, $head_args>
-                    constexpr auto operator()(R&& r, A&&... a) const -> decltype(auto) {
-                        return $callee(static_cast<A&&>(a)...);
-                    }
+                    $ops
                 };
                 template <$head>
-                inline constexpr $cpo_t<$head_args> ${ std::meta::id(it.logical) }{};
+                inline constexpr $cpo_t<$head_args> ${ std::meta::id(logical) }{};
             };
         }
         else {
             ns_cpos += ^^{
                 inline constexpr struct {
-                    template <models R, class... A>
-                    constexpr auto operator()(R&& r, A&&... a) const -> decltype(auto) {
-                        return $callee(static_cast<A&&>(a)...);
-                    }
-                } ${ std::meta::id(it.logical) }{};
+                    $ops
+                } ${ std::meta::id(logical) }{};
             };
         }
     }
