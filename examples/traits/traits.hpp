@@ -383,7 +383,11 @@ consteval auto resolve(info trait, info self, desc const& d) -> resolution {
     }
 
     info spec_tmpl = *member(trait, "__spec");
-    info impl_t = substitute(*member(trait, "__impl"), {remove_cv(self)});
+    auto impl_tmpl = member(trait, "__impl");
+    if (!impl_tmpl) {
+        impl_tmpl = member(parent_of(trait), "impl");
+    }
+    info impl_t = substitute(*impl_tmpl, {remove_cv(self)});
 
     // 1. Associated types named explicitly by an impl.
     if (is_complete_type(impl_t)) {
@@ -569,16 +573,16 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
     token_sequence trait_inst = is_template ? ^^{ __trait<$head_args> } : ^^{ __trait };
     token_sequence impl_decl =
         is_template ? ^^{ template <class T, $head> struct impl; } : ^^{ template <class T> struct impl; };
-    token_sequence impl_alias = is_template
-        ? ^^{ template <class T> using __impl = impl<T, $head_args>; }
-        : ^^{ template <class T> using __impl = impl<T>; };
+    token_sequence impl_alias =
+        is_template ? ^^{ template <class T> using __impl = impl<T, $head_args>; } : ^^{};
+    token_sequence impl_name = is_template ? ^^{ __impl } : ^^{ impl };
 
     std::meta::list_builder assoc_params(^^{ , }), assoc_names(^^{ , }), req_texts(^^{ , });
     std::meta::list_builder deduce_params(^^{ , }), deduce_ret(^^{ , });
     std::meta::list_builder pre_checks(^^{ && }), assoc_checks(^^{ && }), post_checks(^^{ && });
     std::meta::list_builder assoc_lookup_args(^^{ , });
     std::vector<std::string_view> assoc_id_names;
-    token_sequence defaults, spec_members, dispatchers, cpos, aliases;
+    token_sequence defaults, spec_members, dispatchers;
     token_sequence ns_aliases, ns_cpos, assoc_helpers;
     token_sequence ref_assoc, ref_members, ref_defaults;
     token_sequence dyn_slots, dyn_inits, dyn_members;
@@ -613,10 +617,6 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             prev_params = assoc_params;
             prev_args = assoc_arg_names;
             assoc_names += std::meta::str_lit(it.logical);
-            aliases += ^^{
-                template <class R>
-                using ${ it.name } = typename ref<std::remove_reference_t<R>>::${ it.name };
-            };
             auto has_id = std::meta::id("has_associated_type_", it.logical);
             auto get_id = std::meta::id("__assoc_", it.logical);
             if (is_template) {
@@ -633,7 +633,8 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
                 assoc_lookup_args += ^^{ $get_id<S, $head_args> };
                 ns_aliases += ^^{
                     template <$head, class R>
-                    using ${ it.name } = typename $trait_inst::template ${ it.name }<R>;
+                    using ${ it.name } =
+                        typename $trait_inst::template ref<std::remove_reference_t<R>>::${ it.name };
                 };
             }
             else {
@@ -649,7 +650,8 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
                 assoc_lookup_args += ^^{ $get_id<S> };
                 ns_aliases += ^^{
                     template <class R>
-                    using ${ it.name } = typename __trait::template ${ it.name }<R>;
+                    using ${ it.name } =
+                        typename __trait::template ref<std::remove_reference_t<R>>::${ it.name };
                 };
             }
         }
@@ -779,7 +781,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         ref_args += args;
         ref_members += ^^{
             constexpr auto $f($params) const -> $ret {
-                return __self::$dispatch($ref_args);
+                return __trait::$dispatch($ref_args);
             }
         };
 
@@ -807,7 +809,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         vt_args += args;
         dyn_slots += ^^{ $ret (*$slot)($slot_params); };
         dyn_inits += ^^{
-            .$slot = +[]($slot_params) -> $ret { return __self::$dispatch($slot_args); },
+            .$slot = +[]($slot_params) -> $ret { return __trait::$dispatch($slot_args); },
         };
         dyn_members += ^^{
             constexpr auto $f($params) const -> $ret { return __vt->$slot($vt_args); }
@@ -821,7 +823,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         seen_fns.push_back(it.logical);
 
         auto n = [&](std::string_view prefix) { return std::meta::id(prefix, it.logical); };
-        token_sequence impl_fn = ^^{ __impl<::traits::base_t<O>>::$f };
+        token_sequence impl_fn = ^^{ $impl_name<::traits::base_t<O>>::$f };
         token_sequence via_impl = ^^{ $impl_fn(static_cast<O&&>(o), static_cast<A&&>(a)...) };
         token_sequence via_member = ^^{ static_cast<O&&>(o).$f(static_cast<A&&>(a)...) };
         if (it.is_call) {
@@ -878,30 +880,33 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         }
 
         // Name::f(x, args...) -- a customization point object
-        token_sequence callee = ^^{ ref<std::remove_reference_t<R>>{&r} };
+        token_sequence callee = ^^{ typename $trait_inst::template ref<std::remove_reference_t<R>>{&r} };
         if (!it.is_call) {
             callee += ^^{ .$f };
         }
-        cpos += ^^{
-            static constexpr struct {
-                template <class R, class... A>
-                    requires __satisfied<std::remove_reference_t<R>>
-                constexpr auto operator()(R&& r, A&&... a) const -> decltype(auto) {
-                    return $callee(static_cast<A&&>(a)...);
-                }
-            } ${ std::meta::id(it.logical) }{};
-        };
         if (is_template) {
+            auto cpo_t = std::meta::id("__cpo_", it.logical);
             ns_cpos += ^^{
                 template <$head>
-                inline constexpr auto ${ std::meta::id(it.logical) } =
-                    $trait_inst::${ std::meta::id(it.logical) };
+                struct $cpo_t {
+                    template <class R, class... A>
+                        requires models<R, $head_args>
+                    constexpr auto operator()(R&& r, A&&... a) const -> decltype(auto) {
+                        return $callee(static_cast<A&&>(a)...);
+                    }
+                };
+                template <$head>
+                inline constexpr $cpo_t<$head_args> ${ std::meta::id(it.logical) }{};
             };
         }
         else {
             ns_cpos += ^^{
-                inline constexpr auto ${ std::meta::id(it.logical) } =
-                    __trait::${ std::meta::id(it.logical) };
+                inline constexpr struct {
+                    template <models R, class... A>
+                    constexpr auto operator()(R&& r, A&&... a) const -> decltype(auto) {
+                        return $callee(static_cast<A&&>(a)...);
+                    }
+                } ${ std::meta::id(it.logical) }{};
             };
         }
     }
@@ -1019,12 +1024,11 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
 
             $template_head
             struct __trait {
-                using __self = __trait;
-
                 $impl_alias
 
                 template <class O>
-                static constexpr bool __has_impl = requires { sizeof(__impl<::traits::base_t<O>>); };
+                static constexpr bool __has_impl =
+                    requires { sizeof($impl_name<::traits::base_t<O>>); };
 
                 static consteval auto __desc() -> ::traits::detail::desc {
                     return { { $assoc_names }, { $req_texts } };
@@ -1040,7 +1044,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
 
                 template <class S>
                 static constexpr auto __resolved =
-                    ::traits::detail::resolve_cached<$nassoc>(dealias(^^__self), ^^S, __desc());
+                    ::traits::detail::resolve_cached<$nassoc>(dealias(^^__trait), ^^S, __desc());
 
                 // S viewed through the trait. Its associated types are those of
                 // S's conformance; its functions call the trait's dispatch, which
@@ -1056,10 +1060,6 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
 
                 template <class S>
                 static constexpr bool __satisfied = (__resolved<S>.error == nullptr);
-
-                $aliases
-
-                $cpos
 
                 ${ nassoc == 0 ? dyn : ^^{} }
             };
