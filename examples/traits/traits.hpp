@@ -107,6 +107,7 @@ namespace detail {
 // A function parameter, as written -- but always named (p0, p1, ... if it
 // wasn't), so that it can be passed on.
 struct param {
+    token_sequence type;  // 'std::string&', 'int'
     token_sequence decl;  // 'std::string& out', 'int p0'
     token_sequence name;  // 'out', 'p0'
     bool pack = false;    // 'Args... args'
@@ -184,10 +185,12 @@ consteval auto parse_params(token_sequence ts) -> std::vector<param> {
         token_sequence d = t.balanced_split_at(punctuator::equals, {.angles = true}).first;
         p.pack = d.balanced_contains(punctuator::ellipsis, {.angles = true});
         if (is_named(d)) {
+            p.type = d.subseq(0, d.size() - 1);
             p.name = d.subseq(d.size() - 1);
             p.decl = d;
         }
         else {
+            p.type = d;
             p.name = token_sequence{std::meta::id("p", k)};
             p.decl = d + p.name;
         }
@@ -208,8 +211,8 @@ consteval auto parse(token_sequence ts) -> std::vector<item> {
     size_t i = 0;
     while (i < ts.size()) {
         size_t semi = ts.balanced_find(punctuator::semicolon, i);
-        size_t lbrace0 = ts.balanced_find(punctuator::left_brace, i);
-        if (semi == ts.npos && lbrace0 == ts.npos) {
+        size_t lbrace = ts.balanced_find(punctuator::left_brace, i);
+        if (semi == ts.npos && lbrace == ts.npos) {
             std::consteval_error_str("trait", "missing ';' in trait body");
         }
 
@@ -232,7 +235,6 @@ consteval auto parse(token_sequence ts) -> std::vector<item> {
             i = semi + 1;
         }
         else {
-            size_t lbrace = ts.balanced_find(punctuator::left_brace, i);
             size_t end = semi;
             item it{.kind = item::fn};
             if (lbrace < semi) {
@@ -547,6 +549,14 @@ consteval auto check_cached(char const* error) -> bool {
 
 // ------------------------------------------------------- the trait macro --
 
+consteval auto comma_join(std::initializer_list<token_sequence> parts) -> token_sequence {
+    std::meta::list_builder b(^^{ , });
+    for (auto const& p : parts) {
+        b += p;
+    }
+    return b;
+}
+
 consteval auto spec_head_of(token_sequence assoc_params) -> token_sequence {
     return assoc_params.empty() ? ^^{ class... } : assoc_params;
 }
@@ -620,41 +630,25 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             assoc_names += std::meta::str_lit(it.logical);
             auto has_id = std::meta::id("has_associated_type_", it.logical);
             auto get_id = std::meta::id("__assoc_", it.logical);
-            if (is_template) {
-                assoc_helpers += ^^{
-                    template <class S, $head>
-                    concept $has_id =
-                        ($trait_inst::template __resolved<S>.assoc[$index] != ::std::meta::info{});
-                    template <class S, $head>
-                        requires $has_id<S, $head_args>
-                    using $get_id =
-                        typename [: $trait_inst::template __resolved<S>.assoc[$index] :];
-                };
-                assoc_checks += ^^{ $has_id<S, $head_args> };
-                assoc_lookup_args += ^^{ $get_id<S, $head_args> };
-                ns_aliases += ^^{
-                    template <$head, class R>
-                    using ${ it.name } =
-                        typename $trait_inst::template ref<std::remove_reference_t<R>>::${ it.name };
-                };
-            }
-            else {
-                assoc_helpers += ^^{
-                    template <class S>
-                    concept $has_id =
-                        (__trait::template __resolved<S>.assoc[$index] != ::std::meta::info{});
-                    template <class S>
-                        requires $has_id<S>
-                    using $get_id = typename [: __trait::template __resolved<S>.assoc[$index] :];
-                };
-                assoc_checks += ^^{ $has_id<S> };
-                assoc_lookup_args += ^^{ $get_id<S> };
-                ns_aliases += ^^{
-                    template <class R>
-                    using ${ it.name } =
-                        typename __trait::template ref<std::remove_reference_t<R>>::${ it.name };
-                };
-            }
+            token_sequence s_params = comma_join({^^{ class S }, head});
+            token_sequence s_args = comma_join({^^{ S }, head_args});
+            token_sequence r_params = comma_join({head, ^^{ class R }});
+            assoc_helpers += ^^{
+                template <$s_params>
+                concept $has_id =
+                    ($trait_inst::template __resolved<S>.assoc[$index] != ::std::meta::info{});
+                template <$s_params>
+                    requires $has_id<$s_args>
+                using $get_id =
+                    typename [: $trait_inst::template __resolved<S>.assoc[$index] :];
+            };
+            assoc_checks += ^^{ $has_id<$s_args> };
+            assoc_lookup_args += ^^{ $get_id<$s_args> };
+            ns_aliases += ^^{
+                template <$r_params>
+                using ${ it.name } =
+                    typename $trait_inst::template ref<std::remove_reference_t<R>>::${ it.name };
+            };
         }
     }
 
@@ -691,7 +685,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
                     || ts[i - 1] == punctuator::arrow);
             if (!qualified && is_identifier(ts[i])
                 && std::ranges::contains(assoc_id_names, identifier_of(ts[i]))) {
-                out += is_template ? ^^{ ${ ts[i] }<$head_args, R> } : ^^{ ${ ts[i] }<R> };
+                out += ^^{ ${ ts[i] }<${ comma_join({head_args, ^^{ R }}) }> };
             }
             else {
                 out += ts.subseq(i, 1);
@@ -770,11 +764,10 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         req_impl_args += args;
         req_call_types += object(^^{ S });
         for (param const& p : it.params) {
-            req_call_types += p.decl.subseq(0, p.decl.size() - 1) + (p.pack ? ^^{ ... } : ^^{});
+            req_call_types += p.type + (p.pack ? ^^{ ... } : ^^{});
         }
-        token_sequence impl_t_expr = is_template
-            ? ^^{ impl<::traits::base_t<S>, $head_args> }
-            : ^^{ impl<::traits::base_t<S>> };
+        token_sequence impl_t_expr =
+            ^^{ impl<${ comma_join({^^{ ::traits::base_t<S> }, head_args}) }> };
         token_sequence mem_call = it.is_call
             ? ^^{ static_cast<${ object(^^{ S }) }>(self)($args) }
             : ^^{ static_cast<${ object(^^{ S }) }>(self).$f($args) };
@@ -815,7 +808,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         std::meta::list_builder cpo_params(^^{ , }), cpo_args(^^{ , });
         cpo_params += ^^{ R&& r };
         for (param const& p : it.params) {
-            cpo_params += qualify_assoc(p.decl.subseq(0, p.decl.size() - 1)) + p.name;
+            cpo_params += qualify_assoc(p.type) + p.name;
         }
         cpo_args += ^^{ static_cast<${ object(^^{ std::remove_reference_t<R> }) }>(r) };
         cpo_args += args;
@@ -988,81 +981,49 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
     token_sequence post_ts = post_checks;
     token_sequence pre_expr = pre_ts.empty() ? ^^{ true } : pre_ts;
     token_sequence post_expr = post_ts.empty() ? ^^{ true } : post_ts;
+    token_sequence s_params = comma_join({^^{ class S }, head});
+    token_sequence t_params = comma_join({^^{ class T }, head});
     token_sequence detail_concept, models_body;
     if (nassoc > 0) {
-        if (is_template) {
-            detail_concept = ^^{
-                $assoc_helpers
-                template <class S, $head, $assoc_params>
-                concept __models_detail = $post_expr;
-            };
-            models_body = ^^{
-                $pre_expr && $assoc_checks && __models_detail<S, $head_args, $assoc_lookup_args>
-            };
-        }
-        else {
-            detail_concept = ^^{
-                $assoc_helpers
-                template <class S, $assoc_params>
-                concept __models_detail = $post_expr;
-            };
-            models_body = ^^{
-                $pre_expr && $assoc_checks && __models_detail<S, $assoc_lookup_args>
-            };
-        }
+        token_sequence detail_params = comma_join({^^{ class S }, head, assoc_params});
+        token_sequence detail_args = comma_join({^^{ S }, head_args, assoc_lookup_args});
+        detail_concept = ^^{
+            $assoc_helpers
+            template <$detail_params>
+            concept __models_detail = $post_expr;
+        };
+        models_body = ^^{ $pre_expr && $assoc_checks && __models_detail<$detail_args> };
     }
     else {
         models_body = ^^{ $pre_expr && $post_expr };
     }
 
-    token_sequence ns_api = is_template
-        ? ^^{
-            $detail_concept
-            template <class S, $head>
-            concept __models = $models_body;
+    token_sequence as_head = is_template
+        ? ^^{ template <$head, class T> requires models<T, $head_args> }
+        : ^^{ template <models T> };
+    token_sequence ns_api = ^^{
+        $detail_concept
+        template <$s_params>
+        concept __models = $models_body;
 
-            template <class T, $head>
-            concept models = __models<std::remove_reference_t<T>, $head_args>;
+        template <$t_params>
+        concept models = __models<${ comma_join({^^{ std::remove_reference_t<T> }, head_args}) }>;
 
-            template <class T, $head>
-            consteval auto check() -> bool {
-                return ::traits::detail::check_cached(
-                    $trait_inst::template __resolved<std::remove_reference_t<T>>.error);
-            }
-
-            template <$head, class T>
-                requires models<T, $head_args>
-            constexpr auto as(T& t) -> typename $trait_inst::template ref<T> {
-                return {&t};
-            }
-
-            $ns_aliases
-            $ns_cpos
-            ${ nassoc == 0 ? ^^{ template <$head> using dyn = typename $trait_inst::dyn; } : ^^{} }
+        template <$t_params>
+        consteval auto check() -> bool {
+            return ::traits::detail::check_cached(
+                $trait_inst::template __resolved<std::remove_reference_t<T>>.error);
         }
-        : ^^{
-            $detail_concept
-            template <class S>
-            concept __models = $models_body;
 
-            template <class T>
-            concept models = __models<std::remove_reference_t<T>>;
+        $as_head
+        constexpr auto as(T& t) -> typename $trait_inst::template ref<T> {
+            return {&t};
+        }
 
-            template <class T>
-            consteval auto check() -> bool {
-                return ::traits::detail::check_cached(
-                    __trait::template __resolved<std::remove_reference_t<T>>.error);
-            }
-
-            template <models T>
-            constexpr auto as(T& t) -> __trait::ref<T> {
-                return {&t};
-            }
-
-            $ns_aliases
-            $ns_cpos
-            ${ nassoc == 0 ? ^^{ using dyn = __trait::dyn; } : ^^{} }
-        };
+        $ns_aliases
+        $ns_cpos
+        ${ nassoc == 0 ? ^^{ $template_head using dyn = typename $trait_inst::dyn; } : ^^{} }
+    };
 
     return ^^{
         namespace $base {
