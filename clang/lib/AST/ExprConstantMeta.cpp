@@ -22,11 +22,13 @@
 #include "clang/AST/Expr.h"
 #include "clang/AST/Metafunction.h"
 #include "clang/AST/RecordLayout.h"
+#include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/AST/Reflection.h"
 #include "clang/Basic/DiagnosticMetafn.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Lex/Lexer.h"
 #include "clang/Lex/Preprocessor.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/raw_ostream.h"
@@ -832,6 +834,46 @@ static bool argument_list_for(APValue &Result, ASTContext &C,
                               DiagFn Diagnoser, bool AllowInjection,
                               QualType ResultTy, SourceRange Range,
                               ArrayRef<Expr *> Args, Decl *ContainingDecl);
+static bool parse_declaration(APValue &Result, ASTContext &C,
+                              MetaActions &Meta, EvalFn Evaluator,
+                              DiagFn Diagnoser, bool AllowInjection,
+                              QualType ResultTy, SourceRange Range,
+                              ArrayRef<Expr *> Args, Decl *ContainingDecl);
+static bool parse_template_head(APValue &Result, ASTContext &C,
+                                MetaActions &Meta, EvalFn Evaluator,
+                                DiagFn Diagnoser, bool AllowInjection,
+                                QualType ResultTy, SourceRange Range,
+                                ArrayRef<Expr *> Args, Decl *ContainingDecl);
+static bool parsed_consumed(APValue &Result, ASTContext &C,
+                            MetaActions &Meta, EvalFn Evaluator,
+                            DiagFn Diagnoser, bool AllowInjection,
+                            QualType ResultTy, SourceRange Range,
+                            ArrayRef<Expr *> Args, Decl *ContainingDecl);
+static bool parameter_list_for(APValue &Result, ASTContext &C,
+                               MetaActions &Meta, EvalFn Evaluator,
+                               DiagFn Diagnoser, bool AllowInjection,
+                               QualType ResultTy, SourceRange Range,
+                               ArrayRef<Expr *> Args, Decl *ContainingDecl);
+static bool parameter_types_for(APValue &Result, ASTContext &C,
+                                MetaActions &Meta, EvalFn Evaluator,
+                                DiagFn Diagnoser, bool AllowInjection,
+                                QualType ResultTy, SourceRange Range,
+                                ArrayRef<Expr *> Args, Decl *ContainingDecl);
+static bool return_type_for(APValue &Result, ASTContext &C,
+                            MetaActions &Meta, EvalFn Evaluator,
+                            DiagFn Diagnoser, bool AllowInjection,
+                            QualType ResultTy, SourceRange Range,
+                            ArrayRef<Expr *> Args, Decl *ContainingDecl);
+static bool respell(APValue &Result, ASTContext &C,
+                    MetaActions &Meta, EvalFn Evaluator,
+                    DiagFn Diagnoser, bool AllowInjection,
+                    QualType ResultTy, SourceRange Range,
+                    ArrayRef<Expr *> Args, Decl *ContainingDecl);
+static bool parameters_mention(APValue &Result, ASTContext &C,
+                               MetaActions &Meta, EvalFn Evaluator,
+                               DiagFn Diagnoser, bool AllowInjection,
+                               QualType ResultTy, SourceRange Range,
+                               ArrayRef<Expr *> Args, Decl *ContainingDecl);
 
 static bool expand_at_instantiation(APValue &Result, ASTContext &C,
                                     MetaActions &Meta, EvalFn Evaluator,
@@ -1190,6 +1232,14 @@ static constexpr Metafunction Metafunctions[] = {
     {Metafunction::MFRK_spliceFromArg, 3, 3, display_string_of},
     {Metafunction::MFRK_bool, 3, 3, is_convertible_type},
     {Metafunction::MFRK_metaInfo, 0, 0, injection_context},
+    {Metafunction::MFRK_metaInfo, 6, 6, parse_declaration},
+    {Metafunction::MFRK_metaInfo, 3, 3, parse_template_head},
+    {Metafunction::MFRK_sizeT, 1, 1, parsed_consumed},
+    {Metafunction::MFRK_tokenSequence, 2, 2, parameter_list_for},
+    {Metafunction::MFRK_tokenSequence, 1, 1, parameter_types_for},
+    {Metafunction::MFRK_tokenSequence, 1, 1, return_type_for},
+    {Metafunction::MFRK_metaInfo, 5, 5, respell},
+    {Metafunction::MFRK_bool, 3, 3, parameters_mention},
 };
 constexpr const unsigned NumMetafunctions = sizeof(Metafunctions) /
                                             sizeof(Metafunction);
@@ -3931,6 +3981,12 @@ bool operator_of(APValue &Result, ASTContext &C, MetaActions &Meta,
   } else if (RV.isReflectedDecl()) {
     if (auto *FD = dyn_cast<FunctionDecl>(RV.getReflectedDecl()))
       OperatorId = findOperatorOf(FD);
+  } else if (RV.isReflectedFunctionDeclSpec()) {
+    FunctionDeclSpec *FDS = RV.getReflectedFunctionDeclSpec();
+    if (FDS->NameOperator != OO_None)
+      OperatorId = getMetaIndexForOverloadedOperator(FDS->NameOperator);
+    else if (FunctionDecl *FD = FDS->Source->getAsFunction())
+      OperatorId = findOperatorOf(FD);
   } else if (RV.isReflectedExpression()) {
     OverloadedOperatorKind OO;
     Expr *LHS, *RHS;
@@ -5252,7 +5308,11 @@ bool template_argument_list_for(APValue &Result, ASTContext &C,
                     "argument list");
     if (I != 0)
       List += ", ";
-    List += FDS->TemplateParameterPrefix + std::to_string(I);
+    const NamedDecl *Param = TPL->getParam(I);
+    if (FDS->PreserveParamNames && Param->getIdentifier())
+      List += Param->getName().str();
+    else
+      List += FDS->TemplateParameterPrefix + std::to_string(I);
     if (IsPack)
       List += "...";
   }
@@ -5270,6 +5330,51 @@ bool template_argument_list_for(APValue &Result, ASTContext &C,
 // expression keeps its own value category, so 'Forward' doesn't apply).
 // Packs expand positionally, so (unlike a template argument list) a
 // nonterminal pack is fine here.
+static std::string paramNameFor(const FunctionDeclSpec *FDS,
+                                const ParmVarDecl *P, unsigned I) {
+  if (FDS->PreserveParamNames && P->getIdentifier())
+    return P->getName().str();
+  return FDS->ParameterPrefix + std::to_string(I);
+}
+
+template <typename Fn>
+static auto withRespells(ASTContext &C, const FunctionDeclSpec *FDS, Fn &&Body) {
+  SmallVector<std::pair<NamedDecl *, DeclarationName>, 4> SavedNames;
+  if (FDS->EnclosingTemplateParams && !FDS->Respells.empty()) {
+    for (NamedDecl *Param : *FDS->EnclosingTemplateParams) {
+      if (!Param->getIdentifier())
+        continue;
+      StringRef Name = Param->getName();
+      for (const auto &[From, To] : FDS->Respells) {
+        if (Name == From) {
+          SavedNames.emplace_back(Param, Param->getDeclName());
+          Param->setDeclName(&C.Idents.get(To));
+          break;
+        }
+      }
+    }
+  }
+  auto Restore = llvm::scope_exit([&] {
+    for (auto &[Param, OrigName] : SavedNames)
+      Param->setDeclName(OrigName);
+  });
+  return Body();
+}
+
+static std::string printTypeWithRespells(ASTContext &C,
+                                         const FunctionDeclSpec *FDS,
+                                         QualType QT, StringRef PlaceHolder) {
+  return withRespells(C, FDS, [&] {
+    PrintingPolicy Policy = C.getPrintingPolicy();
+    Policy.SuppressTagKeyword = true;
+    Policy.Bool = true;
+    std::string Out;
+    llvm::raw_string_ostream OS(Out);
+    QT.print(OS, Policy, PlaceHolder);
+    return Out;
+  });
+}
+
 static std::string buildArgumentList(const FunctionDeclSpec *FDS,
                                      const CXXMethodDecl *MD, bool Forward) {
   bool Interpolate = FDS->MarkMacro;
@@ -5277,7 +5382,7 @@ static std::string buildArgumentList(const FunctionDeclSpec *FDS,
   for (unsigned I = 0, N = MD->getNumParams(); I != N; ++I) {
     if (I)
       List += ", ";
-    std::string PName = FDS->ParameterPrefix + std::to_string(I);
+    std::string PName = paramNameFor(FDS, MD->getParamDecl(I), I);
     bool Pack = MD->getParamDecl(I)->isParameterPack();
     if (Interpolate) {
       List += "\\(" + PName + (Pack ? "...)" : ")");
@@ -5329,6 +5434,273 @@ bool argument_list_for(APValue &Result, ASTContext &C, MetaActions &Meta,
   appendLexedTokens(C, buildArgumentList(FDS, MD, Forward.getInt().getBoolValue()),
                     Range.getBegin(), Toks);
   return SetAndSucceed(Result, APValue(CreateTokenSequenceData(C, Toks)));
+}
+
+bool parse_declaration(APValue &Result, ASTContext &C, MetaActions &Meta,
+                       EvalFn Evaluator, DiagFn Diagnoser, bool AllowInjection,
+                       QualType ResultTy, SourceRange Range,
+                       ArrayRef<Expr *> Args, Decl *ContainingDecl) {
+  auto Refuse = [&](const char *Why) {
+    return Diagnoser(Range.getBegin(), diag::metafn_cannot_clone_declaration)
+        << Why << Range;
+  };
+
+  APValue TSVal, EncVal;
+  if (!Evaluator(TSVal, Args[0], true) || !TSVal.isTokenSequence())
+    return true;
+  if (!Evaluator(EncVal, Args[1], true) || !EncVal.isTokenSequence())
+    return true;
+
+  std::string TParamPrefix, ParamPrefix;
+  if (!readStringArguments(C, Evaluator, Range, Args[2], Args[3],
+                           TParamPrefix) ||
+      !readStringArguments(C, Evaluator, Range, Args[4], Args[5], ParamPrefix))
+    return true;
+
+  size_t Consumed = 0;
+  TemplateParameterList *EnclosingTPL = nullptr;
+  NamedDecl *Parsed = Meta.ParseMemberDeclaration(
+      TSVal.getTokenSequence(), EncVal.getTokenSequence(), Range.getBegin(),
+      Consumed, EnclosingTPL);
+  if (!Parsed)
+    return Refuse("failed to parse member function declaration");
+
+  FunctionDeclSpec *FDS = new (C) FunctionDeclSpec{
+      Parsed, std::nullopt, OO_None, std::move(TParamPrefix),
+      std::move(ParamPrefix)};
+  FDS->PreserveParamNames = true;
+  FDS->ConsumedTokens = Consumed;
+  FDS->EnclosingTemplateParams = EnclosingTPL;
+  return SetAndSucceed(Result, makeReflection(FDS));
+}
+
+bool parse_template_head(APValue &Result, ASTContext &C, MetaActions &Meta,
+                         EvalFn Evaluator, DiagFn Diagnoser,
+                         bool AllowInjection, QualType ResultTy,
+                         SourceRange Range, ArrayRef<Expr *> Args,
+                         Decl *ContainingDecl) {
+  auto Refuse = [&](const char *Why) {
+    return Diagnoser(Range.getBegin(), diag::metafn_cannot_clone_declaration)
+        << Why << Range;
+  };
+
+  APValue HeadVal;
+  if (!Evaluator(HeadVal, Args[0], true) || !HeadVal.isTokenSequence())
+    return true;
+  std::string TParamPrefix;
+  if (!readStringArguments(C, Evaluator, Range, Args[1], Args[2], TParamPrefix))
+    return true;
+
+  ClassTemplateDecl *CTD =
+      Meta.ParseTemplateHead(HeadVal.getTokenSequence(), Range.getBegin());
+  if (!CTD)
+    return Refuse("failed to parse template parameter list");
+
+  FunctionDeclSpec *FDS = new (C) FunctionDeclSpec{
+      CTD, std::nullopt, OO_None, std::move(TParamPrefix), "p"};
+  FDS->PreserveParamNames = true;
+  return SetAndSucceed(Result, makeReflection(FDS));
+}
+
+bool parsed_consumed(APValue &Result, ASTContext &C, MetaActions &Meta,
+                     EvalFn Evaluator, DiagFn Diagnoser, bool AllowInjection,
+                     QualType ResultTy, SourceRange Range,
+                     ArrayRef<Expr *> Args, Decl *ContainingDecl) {
+  APValue RV;
+  if (!Evaluator(RV, Args[0], true))
+    return true;
+  if (!RV.isReflectedFunctionDeclSpec())
+    return Diagnoser(Range.getBegin(), diag::metafn_cannot_clone_declaration)
+        << "operand is not a declaration description" << Range;
+  return SetAndSucceed(
+      Result, APValue(C.MakeIntValue(
+                  RV.getReflectedFunctionDeclSpec()->ConsumedTokens,
+                  C.getSizeType())));
+}
+
+bool parameter_list_for(APValue &Result, ASTContext &C, MetaActions &Meta,
+                        EvalFn Evaluator, DiagFn Diagnoser,
+                        bool AllowInjection, QualType ResultTy,
+                        SourceRange Range, ArrayRef<Expr *> Args,
+                        Decl *ContainingDecl) {
+  auto Refuse = [&](const char *Why) {
+    return Diagnoser(Range.getBegin(), diag::metafn_cannot_clone_declaration)
+        << Why << Range;
+  };
+
+  APValue RV, KeepDefaults;
+  if (!Evaluator(RV, Args[0], true) || !Evaluator(KeepDefaults, Args[1], true))
+    return true;
+  if (!RV.isReflectedFunctionDeclSpec())
+    return Refuse("operand is not a declaration description");
+  FunctionDeclSpec *FDS = RV.getReflectedFunctionDeclSpec();
+  if (isa<ClassTemplateDecl>(FDS->Source))
+    return Refuse("a class template head description has no function parameters");
+  auto *MD = cast<CXXMethodDecl>(FDS->Source->getAsFunction());
+
+  bool WithDefaults = KeepDefaults.getInt().getBoolValue();
+  std::string List = withRespells(C, FDS, [&] {
+    std::string Out;
+    PrintingPolicy Policy = C.getPrintingPolicy();
+    Policy.SuppressTagKeyword = true;
+    Policy.Bool = true;
+    for (unsigned I = 0, N = MD->getNumParams(); I != N; ++I) {
+      if (I)
+        Out += ", ";
+      const ParmVarDecl *P = MD->getParamDecl(I);
+      QualType OrigTy = P->getOriginalType();
+      std::string PName = paramNameFor(FDS, P, I);
+      llvm::raw_string_ostream OS(Out);
+      if (const auto *PET = OrigTy->getAs<PackExpansionType>())
+        PET->getPattern().print(OS, Policy, "..." + PName);
+      else
+        OrigTy.print(OS, Policy, PName);
+      if (WithDefaults && P->hasDefaultArg() && !P->hasUnparsedDefaultArg()) {
+        if (const Expr *Def = P->getDefaultArg()) {
+          OS << " = ";
+          Def->printPretty(OS, nullptr, Policy);
+        }
+      }
+    }
+    return Out;
+  });
+
+  SmallVector<Token, 32> Toks;
+  appendLexedTokens(C, List, Range.getBegin(), Toks);
+  return SetAndSucceed(Result, APValue(CreateTokenSequenceData(C, Toks)));
+}
+
+bool parameter_types_for(APValue &Result, ASTContext &C, MetaActions &Meta,
+                         EvalFn Evaluator, DiagFn Diagnoser,
+                         bool AllowInjection, QualType ResultTy,
+                         SourceRange Range, ArrayRef<Expr *> Args,
+                         Decl *ContainingDecl) {
+  auto Refuse = [&](const char *Why) {
+    return Diagnoser(Range.getBegin(), diag::metafn_cannot_clone_declaration)
+        << Why << Range;
+  };
+
+  APValue RV;
+  if (!Evaluator(RV, Args[0], true))
+    return true;
+  if (!RV.isReflectedFunctionDeclSpec())
+    return Refuse("operand is not a declaration description");
+  FunctionDeclSpec *FDS = RV.getReflectedFunctionDeclSpec();
+  if (isa<ClassTemplateDecl>(FDS->Source))
+    return Refuse("a class template head description has no function parameters");
+  auto *MD = cast<CXXMethodDecl>(FDS->Source->getAsFunction());
+
+  std::string List;
+  for (unsigned I = 0, N = MD->getNumParams(); I != N; ++I) {
+    if (I)
+      List += ", ";
+    const ParmVarDecl *P = MD->getParamDecl(I);
+    List += printTypeWithRespells(C, FDS, P->getOriginalType(), "");
+  }
+
+  SmallVector<Token, 32> Toks;
+  appendLexedTokens(C, List, Range.getBegin(), Toks);
+  return SetAndSucceed(Result, APValue(CreateTokenSequenceData(C, Toks)));
+}
+
+bool return_type_for(APValue &Result, ASTContext &C, MetaActions &Meta,
+                     EvalFn Evaluator, DiagFn Diagnoser, bool AllowInjection,
+                     QualType ResultTy, SourceRange Range,
+                     ArrayRef<Expr *> Args, Decl *ContainingDecl) {
+  auto Refuse = [&](const char *Why) {
+    return Diagnoser(Range.getBegin(), diag::metafn_cannot_clone_declaration)
+        << Why << Range;
+  };
+
+  APValue RV;
+  if (!Evaluator(RV, Args[0], true))
+    return true;
+  if (!RV.isReflectedFunctionDeclSpec())
+    return Refuse("operand is not a declaration description");
+  FunctionDeclSpec *FDS = RV.getReflectedFunctionDeclSpec();
+  if (isa<ClassTemplateDecl>(FDS->Source))
+    return Refuse("a class template head description has no return type");
+  auto *MD = cast<CXXMethodDecl>(FDS->Source->getAsFunction());
+
+  std::string RetStr = printTypeWithRespells(C, FDS, MD->getReturnType(), "");
+  SmallVector<Token, 16> Toks;
+  appendLexedTokens(C, RetStr, Range.getBegin(), Toks);
+  return SetAndSucceed(Result, APValue(CreateTokenSequenceData(C, Toks)));
+}
+
+bool respell(APValue &Result, ASTContext &C, MetaActions &Meta,
+             EvalFn Evaluator, DiagFn Diagnoser, bool AllowInjection,
+             QualType ResultTy, SourceRange Range, ArrayRef<Expr *> Args,
+             Decl *ContainingDecl) {
+  APValue RV;
+  if (!Evaluator(RV, Args[0], true))
+    return true;
+  if (!RV.isReflectedFunctionDeclSpec())
+    return Diagnoser(Range.getBegin(), diag::metafn_cannot_clone_declaration)
+        << "operand is not a declaration description" << Range;
+
+  std::string From, ToStr;
+  if (!readStringArguments(C, Evaluator, Range, Args[1], Args[2], From) ||
+      !readStringArguments(C, Evaluator, Range, Args[3], Args[4], ToStr))
+    return true;
+
+  FunctionDeclSpec *NewFDS =
+      new (C) FunctionDeclSpec(*RV.getReflectedFunctionDeclSpec());
+  NewFDS->Respells.emplace_back(std::move(From), std::move(ToStr));
+  return SetAndSucceed(Result, makeReflection(NewFDS));
+}
+
+bool parameters_mention(APValue &Result, ASTContext &C, MetaActions &Meta,
+                        EvalFn Evaluator, DiagFn Diagnoser,
+                        bool AllowInjection, QualType ResultTy,
+                        SourceRange Range, ArrayRef<Expr *> Args,
+                        Decl *ContainingDecl) {
+  APValue RV;
+  if (!Evaluator(RV, Args[0], true))
+    return true;
+  if (!RV.isReflectedFunctionDeclSpec())
+    return SetAndSucceed(Result, makeBool(C, false));
+  FunctionDeclSpec *FDS = RV.getReflectedFunctionDeclSpec();
+  if (isa<ClassTemplateDecl>(FDS->Source) || !FDS->EnclosingTemplateParams)
+    return SetAndSucceed(Result, makeBool(C, false));
+
+  std::string Name;
+  if (!readStringArguments(C, Evaluator, Range, Args[1], Args[2], Name))
+    return true;
+
+  NamedDecl *Target = nullptr;
+  for (NamedDecl *P : *FDS->EnclosingTemplateParams) {
+    if (P->getIdentifier() && P->getName() == Name) {
+      Target = P;
+      break;
+    }
+  }
+  if (!Target)
+    return SetAndSucceed(Result, makeBool(C, false));
+
+  struct Finder : RecursiveASTVisitor<Finder> {
+    NamedDecl *Target;
+    bool Found = false;
+    explicit Finder(NamedDecl *T) : Target(T) {}
+    bool VisitTemplateTypeParmType(TemplateTypeParmType *T) {
+      if (T->getDecl() == Target)
+        Found = true;
+      return !Found;
+    }
+    bool VisitDeclRefExpr(DeclRefExpr *E) {
+      if (E->getDecl() == Target)
+        Found = true;
+      return !Found;
+    }
+  } F(Target);
+
+  auto *MD = cast<CXXMethodDecl>(FDS->Source->getAsFunction());
+  for (const ParmVarDecl *P : MD->parameters()) {
+    F.TraverseType(P->getOriginalType());
+    if (F.Found)
+      break;
+  }
+  return SetAndSucceed(Result, makeBool(C, F.Found));
 }
 
 bool forwarding_call_for(APValue &Result, ASTContext &C, MetaActions &Meta,
@@ -6383,10 +6755,16 @@ bool is_const(APValue &Result, ASTContext &C, MetaActions &Meta,
   case ReflectionKind::Parameter:
   case ReflectionKind::BaseSpecifier:
   case ReflectionKind::DataMemberSpec:
-  case ReflectionKind::DeclarationSpec:
   case ReflectionKind::OverloadSet:
   case ReflectionKind::Annotation:
     return SetAndSucceed(Result, makeBool(C, false));
+  case ReflectionKind::DeclarationSpec: {
+    FunctionDeclSpec *FDS = RV.getReflectedFunctionDeclSpec();
+    bool result = FDS->MarkConst;
+    if (!result && !isa<ClassTemplateDecl>(FDS->Source))
+      result = isConstQualifiedType(FDS->Source->getAsFunction()->getType());
+    return SetAndSucceed(Result, makeBool(C, result));
+  }
   case ReflectionKind::Type: {
     bool result = isConstQualifiedType(RV.getReflectedType());
     return SetAndSucceed(Result, makeBool(C, result));
@@ -6423,10 +6801,16 @@ bool is_volatile(APValue &Result, ASTContext &C, MetaActions &Meta,
   case ReflectionKind::Parameter:
   case ReflectionKind::BaseSpecifier:
   case ReflectionKind::DataMemberSpec:
-  case ReflectionKind::DeclarationSpec:
   case ReflectionKind::OverloadSet:
   case ReflectionKind::Annotation:
     return SetAndSucceed(Result, makeBool(C, false));
+  case ReflectionKind::DeclarationSpec: {
+    FunctionDeclSpec *FDS = RV.getReflectedFunctionDeclSpec();
+    bool result = false;
+    if (!isa<ClassTemplateDecl>(FDS->Source))
+      result = isVolatileQualifiedType(FDS->Source->getAsFunction()->getType());
+    return SetAndSucceed(Result, makeBool(C, result));
+  }
   case ReflectionKind::Type: {
     bool result = isVolatileQualifiedType(RV.getReflectedType());
 
@@ -6486,6 +6870,12 @@ bool is_lvalue_reference_qualified(APValue &Result, ASTContext &C,
     if (const auto *FD = dyn_cast<FunctionDecl>(RV.getReflectedDecl()))
       if (auto FT = dyn_cast<FunctionProtoType>(FD->getType()))
         result = (FT->getRefQualifier() == RQ_LValue);
+  } else if (RV.isReflectedFunctionDeclSpec()) {
+    FunctionDeclSpec *FDS = RV.getReflectedFunctionDeclSpec();
+    if (!isa<ClassTemplateDecl>(FDS->Source))
+      if (auto FT = dyn_cast<FunctionProtoType>(
+              FDS->Source->getAsFunction()->getType()))
+        result = (FT->getRefQualifier() == RQ_LValue);
   }
   return SetAndSucceed(Result, makeBool(C, result));
 }
@@ -6510,6 +6900,12 @@ bool is_rvalue_reference_qualified(APValue &Result, ASTContext &C,
   } else if (RV.isReflectedDecl()) {
     if (const auto *FD = dyn_cast<FunctionDecl>(RV.getReflectedDecl()))
       if (auto FT = dyn_cast<FunctionProtoType>(FD->getType()))
+        result = (FT->getRefQualifier() == RQ_RValue);
+  } else if (RV.isReflectedFunctionDeclSpec()) {
+    FunctionDeclSpec *FDS = RV.getReflectedFunctionDeclSpec();
+    if (!isa<ClassTemplateDecl>(FDS->Source))
+      if (auto FT = dyn_cast<FunctionProtoType>(
+              FDS->Source->getAsFunction()->getType()))
         result = (FT->getRefQualifier() == RQ_RValue);
   }
   return SetAndSucceed(Result, makeBool(C, result));
@@ -7501,9 +7897,16 @@ bool is_operator_function(APValue &Result, ASTContext &C, MetaActions &Meta,
     return true;
 
   bool IsOperator = false;
-  if (RV.isReflectedDecl())
+  if (RV.isReflectedDecl()) {
     if (auto *FD = dyn_cast<FunctionDecl>(RV.getReflectedDecl()))
       IsOperator = (FD->getOverloadedOperator() != OO_None);
+  } else if (RV.isReflectedFunctionDeclSpec()) {
+    FunctionDeclSpec *FDS = RV.getReflectedFunctionDeclSpec();
+    if (FDS->NameOperator != OO_None)
+      IsOperator = true;
+    else if (FunctionDecl *FD = FDS->Source->getAsFunction())
+      IsOperator = (FD->getOverloadedOperator() != OO_None);
+  }
 
   return SetAndSucceed(Result, makeBool(C, IsOperator));
 }

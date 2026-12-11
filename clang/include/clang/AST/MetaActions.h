@@ -197,6 +197,14 @@ public:
   virtual CXXMethodDecl *FunctionTypePrototype(QualType FnTy,
                                                SourceLocation Loc) = 0;
 
+  virtual NamedDecl *ParseMemberDeclaration(
+      TokenSequenceData TSD, TokenSequenceData EnclosingTemplate,
+      SourceLocation Loc, size_t &Consumed,
+      TemplateParameterList *&EnclosingTPL) = 0;
+
+  virtual ClassTemplateDecl *ParseTemplateHead(TokenSequenceData Head,
+                                               SourceLocation Loc) = 0;
+
   // Qualified name lookup of \p Name in \p DC, as for 'DC::Name'
   // ([namespace.qual], [class.member.lookup]): the declarations found, as
   // found (a using-declaration's shadow, say). False, without diagnostics, if

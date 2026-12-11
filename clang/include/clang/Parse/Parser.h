@@ -8768,6 +8768,19 @@ private:
   static ExprResult SpeculativeExpressionCallback(void *P,
                                                   TokenSequenceData TSD,
                                                   SourceRange Invocation);
+  NamedDecl *ParseMemberDeclarationFromTokens(
+      TokenSequenceData TSD, TokenSequenceData EnclosingTemplate,
+      SourceLocation Loc, size_t &Consumed,
+      TemplateParameterList *&EnclosingTPL);
+  static NamedDecl *ParseMemberDeclarationCallback(
+      void *P, TokenSequenceData TSD, TokenSequenceData EnclosingTemplate,
+      SourceLocation Loc, size_t &Consumed,
+      TemplateParameterList *&EnclosingTPL);
+  ClassTemplateDecl *ParseTemplateHeadFromTokens(TokenSequenceData Head,
+                                                 SourceLocation Loc);
+  static ClassTemplateDecl *ParseTemplateHeadCallback(void *P,
+                                                      TokenSequenceData Head,
+                                                      SourceLocation Loc);
 
   /// Parse 'name!(args)' as an entry of a ctor-initializer, the optional
   /// nested-name-specifier \p SS having been parsed. The expansion is zero or

@@ -641,6 +641,14 @@ enum : unsigned {
   __metafn_display_string_of,
   __metafn_is_convertible_type,
   __metafn_injection_context,
+  __metafn_parse_declaration,
+  __metafn_parse_template_head,
+  __metafn_parsed_consumed,
+  __metafn_parameter_list_for,
+  __metafn_parameter_types_for,
+  __metafn_return_type_for,
+  __metafn_respell,
+  __metafn_parameters_mention,
 };
 
 consteval auto __workaround_expand_compiler_builtins(info type) -> info;
@@ -4292,6 +4300,71 @@ struct argument_list_options {
 consteval auto argument_list_for(info d, argument_list_options opts = {})
     -> token_sequence {
   return __metafunction(detail::__metafn_argument_list_for, d, opts.forward);
+}
+
+struct parse_options {
+  token_sequence enclosing_template = {};
+  clone_naming naming = {};
+};
+
+struct parse_result {
+  info decl;
+  token_sequence rest;
+};
+
+consteval auto parse_declaration(token_sequence ts, parse_options opts = {})
+    -> parse_result {
+  string_view tp = opts.naming.template_parameter_prefix;
+  string_view p = opts.naming.parameter_prefix;
+  info d = __metafunction(detail::__metafn_parse_declaration, ts,
+                          opts.enclosing_template, tp.size(), tp.data(),
+                          p.size(), p.data());
+  size_t consumed = __metafunction(detail::__metafn_parsed_consumed, d);
+  return {d, ts.subseq(consumed)};
+}
+
+consteval auto parse_template_head(token_sequence head,
+                                   clone_naming naming = {}) -> info {
+  string_view tp = naming.template_parameter_prefix;
+  return __metafunction(detail::__metafn_parse_template_head, head, tp.size(),
+                        tp.data());
+}
+
+struct parameter_list_options {
+  bool defaults = false;
+};
+
+consteval auto parameter_list_for(info d, parameter_list_options opts = {})
+    -> token_sequence {
+  return __metafunction(detail::__metafn_parameter_list_for, d, opts.defaults);
+}
+
+consteval auto parameter_types_for(info d) -> token_sequence {
+  return __metafunction(detail::__metafn_parameter_types_for, d);
+}
+
+consteval auto return_type_for(info d) -> token_sequence {
+  return __metafunction(detail::__metafn_return_type_for, d);
+}
+
+consteval auto respell(info d, string_view from, token_sequence to) -> info {
+  string_view to_str = stringize(to);
+  return __metafunction(detail::__metafn_respell, d, from.size(), from.data(),
+                        to_str.size(), to_str.data());
+}
+
+template <class R>
+  requires ranges::input_range<R>
+consteval auto respell(info d, R&& replacements) -> info {
+  for (auto const& [from, to] : replacements) {
+    d = respell(d, from, to);
+  }
+  return d;
+}
+
+consteval auto parameters_mention(info d, string_view name) -> bool {
+  return __metafunction(detail::__metafn_parameters_mention, d, name.size(),
+                        name.data());
 }
 
 // Returns tokens for a call forwarding the parameters of the description 'd'

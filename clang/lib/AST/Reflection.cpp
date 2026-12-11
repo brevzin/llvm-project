@@ -149,7 +149,9 @@ bool FunctionDeclSpec::operator==(FunctionDeclSpec const &Rhs) const {
           NameOperator == Rhs.NameOperator &&
           MarkOverride == Rhs.MarkOverride &&
           MarkNoexcept == Rhs.MarkNoexcept && MarkConst == Rhs.MarkConst &&
-          MarkMacro == Rhs.MarkMacro);
+          MarkMacro == Rhs.MarkMacro &&
+          PreserveParamNames == Rhs.PreserveParamNames &&
+          Respells == Rhs.Respells);
 }
 
 bool FunctionDeclSpec::operator!=(FunctionDeclSpec const &Rhs) const {

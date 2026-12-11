@@ -92,6 +92,8 @@ Parser::Parser(Preprocessor &pp, Sema &actions, bool skipFunctionBodies)
       &Parser::ExpressionMacroExpansionCallback);
   Actions.SetSpeculativeExpressionCallback(
       &Parser::SpeculativeExpressionCallback);
+  Actions.SetParseMemberDeclCallback(&Parser::ParseMemberDeclarationCallback);
+  Actions.SetParseTemplateHeadCallback(&Parser::ParseTemplateHeadCallback);
   Actions.SetMemInitMacroExpansionCallback(
       &Parser::MemInitMacroExpansionCallback);
   Actions.SetDeferredMacroArgumentsCallback(

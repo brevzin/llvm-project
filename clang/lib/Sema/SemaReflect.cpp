@@ -728,6 +728,23 @@ public:
     return R.get();
   }
 
+  NamedDecl *ParseMemberDeclaration(
+      TokenSequenceData TSD, TokenSequenceData EnclosingTemplate,
+      SourceLocation Loc, size_t &Consumed,
+      TemplateParameterList *&EnclosingTPL) override {
+    if (!S.CanParseMemberDecl())
+      return nullptr;
+    return S.ParseMemberDeclFromParserBridge(TSD, EnclosingTemplate, Loc,
+                                             Consumed, EnclosingTPL);
+  }
+
+  ClassTemplateDecl *ParseTemplateHead(TokenSequenceData Head,
+                                       SourceLocation Loc) override {
+    if (!S.CanParseTemplateHead())
+      return nullptr;
+    return S.ParseTemplateHeadFromParserBridge(Head, Loc);
+  }
+
   CXXRecordDecl *DefineAggregate(CXXRecordDecl *IncompleteDecl,
                                  ArrayRef<TagDataMemberSpec *> MemberSpecs,
                                  Decl *ContainingDecl,

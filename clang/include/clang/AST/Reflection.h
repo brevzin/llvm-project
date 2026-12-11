@@ -308,6 +308,23 @@ struct FunctionDeclSpec {
   /// (with an explicit object parameter 'self') instead of a function.
   bool MarkMacro = false;
 
+  /// Preserve written parameter names when rendering parameter/argument lists
+  /// (used by std::meta::parse_declaration; unnamed parameters still receive
+  /// ParameterPrefix + index).
+  bool PreserveParamNames = false;
+
+  /// Number of tokens consumed from the input token_sequence by
+  /// std::meta::parse_declaration.
+  size_t ConsumedTokens = 0;
+
+  /// Synthetic enclosing template parameter list created for
+  /// std::meta::parse_declaration (null if none).
+  TemplateParameterList *EnclosingTemplateParams = nullptr;
+
+  /// Scope-aware spelling overrides for enclosing template parameters
+  /// (std::meta::respell): maps parameter name -> replacement spelling.
+  SmallVector<std::pair<std::string, std::string>, 4> Respells;
+
   bool operator==(FunctionDeclSpec const &Rhs) const;
   bool operator!=(FunctionDeclSpec const &Rhs) const;
 };

@@ -1517,6 +1517,269 @@ ExprResult Parser::SpeculativeExpressionCallback(void *P,
       TSD, Invocation, /*Speculative=*/true);
 }
 
+NamedDecl *Parser::ParseMemberDeclarationCallback(
+    void *P, TokenSequenceData TSD, TokenSequenceData EnclosingTemplate,
+    SourceLocation Loc, size_t &Consumed,
+    TemplateParameterList *&EnclosingTPL) {
+  return static_cast<Parser *>(P)->ParseMemberDeclarationFromTokens(
+      TSD, EnclosingTemplate, Loc, Consumed, EnclosingTPL);
+}
+
+ClassTemplateDecl *Parser::ParseTemplateHeadCallback(void *P,
+                                                     TokenSequenceData Head,
+                                                     SourceLocation Loc) {
+  return static_cast<Parser *>(P)->ParseTemplateHeadFromTokens(Head, Loc);
+}
+
+ClassTemplateDecl *Parser::ParseTemplateHeadFromTokens(TokenSequenceData Head,
+                                                       SourceLocation Loc) {
+  MacroExpansionLookupScope LookupScope(*this);
+
+  SmallVector<Token, 16> Toks;
+  Token LAngle, RAngle, Eof;
+  LAngle.startToken();
+  LAngle.setKind(tok::less);
+  LAngle.setLocation(Loc);
+  RAngle.startToken();
+  RAngle.setKind(tok::greater);
+  RAngle.setLocation(Loc);
+  Eof.startToken();
+  Eof.setKind(tok::eof);
+  Eof.setLocation(Loc);
+  Toks.push_back(LAngle);
+  Toks.append(Head.begin(), Head.end());
+  Toks.push_back(RAngle);
+  Toks.push_back(Eof);
+
+  Token SavedTok = Tok;
+  PP.EnterTokenStream(Toks, /*DisableMacroExpansion=*/true,
+                      /*IsReinject=*/true);
+  ConsumeAnyToken();
+
+  MultiParseScope TemplateParmScopes(*this);
+  SmallVector<NamedDecl *, 4> Params;
+  SourceLocation LAngleLoc, RAngleLoc;
+  bool Invalid = ParseTemplateParameters(TemplateParmScopes, /*Depth=*/0,
+                                         Params, LAngleLoc, RAngleLoc);
+  if (!Invalid && Tok.isNot(tok::eof))
+    Invalid = true;
+  while (Tok.isNot(tok::eof))
+    ConsumeAnyToken();
+  Tok = SavedTok;
+
+  if (Invalid)
+    return nullptr;
+
+  TemplateParameterList *TPL = Actions.ActOnTemplateParameterList(
+      /*Depth=*/0, /*ExportLoc=*/SourceLocation(), Loc, LAngleLoc, Params,
+      RAngleLoc, nullptr);
+  if (!TPL)
+    return nullptr;
+
+  ASTContext &Ctx = Actions.Context;
+  auto *RD = CXXRecordDecl::Create(
+      Ctx, TagTypeKind::Struct, Ctx.getTranslationUnitDecl(), Loc, Loc,
+      &Ctx.Idents.get("__parsed_template_head"));
+  RD->setImplicit();
+  auto *CTD = ClassTemplateDecl::Create(
+      Ctx, Ctx.getTranslationUnitDecl(), Loc,
+      DeclarationName(&Ctx.Idents.get("__parsed_template_head")), TPL, RD);
+  CTD->setImplicit();
+  RD->setDescribedClassTemplate(CTD);
+  return CTD;
+}
+
+NamedDecl *Parser::ParseMemberDeclarationFromTokens(
+    TokenSequenceData TSD, TokenSequenceData EnclosingTemplate,
+    SourceLocation Loc, size_t &Consumed,
+    TemplateParameterList *&EnclosingTPL) {
+  Consumed = 0;
+  EnclosingTPL = nullptr;
+
+  MacroExpansionLookupScope LookupScope(*this);
+
+  MultiParseScope EnclosingScopes(*this);
+  if (!EnclosingTemplate.empty()) {
+    SmallVector<Token, 16> HeadToks;
+    Token LAngle, RAngle, Eof;
+    LAngle.startToken();
+    LAngle.setKind(tok::less);
+    LAngle.setLocation(Loc);
+    RAngle.startToken();
+    RAngle.setKind(tok::greater);
+    RAngle.setLocation(Loc);
+    Eof.startToken();
+    Eof.setKind(tok::eof);
+    Eof.setLocation(Loc);
+    HeadToks.push_back(LAngle);
+    HeadToks.append(EnclosingTemplate.begin(), EnclosingTemplate.end());
+    HeadToks.push_back(RAngle);
+    HeadToks.push_back(Eof);
+
+    Token SavedTok = Tok;
+    PP.EnterTokenStream(HeadToks, /*DisableMacroExpansion=*/true,
+                        /*IsReinject=*/true);
+    ConsumeAnyToken();
+
+    SmallVector<NamedDecl *, 4> Params;
+    SourceLocation LAngleLoc, RAngleLoc;
+    bool Invalid = ParseTemplateParameters(EnclosingScopes, /*Depth=*/0, Params,
+                                           LAngleLoc, RAngleLoc);
+    while (Tok.isNot(tok::eof))
+      ConsumeAnyToken();
+    Tok = SavedTok;
+    if (Invalid)
+      return nullptr;
+    EnclosingTPL = Actions.ActOnTemplateParameterList(
+        /*Depth=*/0, /*ExportLoc=*/SourceLocation(), Loc, LAngleLoc, Params,
+        RAngleLoc, nullptr);
+    if (!EnclosingTPL)
+      return nullptr;
+  }
+
+  ASTContext &Ctx = Actions.Context;
+  auto *RD = CXXRecordDecl::Create(
+      Ctx, TagTypeKind::Struct, Ctx.getTranslationUnitDecl(), Loc, Loc,
+      &Ctx.Idents.get("__parsed_member_scope"));
+  RD->setImplicit();
+  if (EnclosingTPL) {
+    auto *CTD = ClassTemplateDecl::Create(
+        Ctx, Ctx.getTranslationUnitDecl(), Loc,
+        DeclarationName(&Ctx.Idents.get("__parsed_member_scope")),
+        EnclosingTPL, RD);
+    CTD->setImplicit();
+    RD->setDescribedClassTemplate(CTD);
+  }
+  RD->startDefinition();
+
+  ParseScope ClassScope(this, Scope::ClassScope | Scope::DeclScope);
+  getCurScope()->setEntity(RD);
+  Sema::ContextRAII SavedCtx(Actions, RD);
+
+  SmallVector<Token, 32> Toks(TSD.begin(), TSD.end());
+  Token Eof;
+  Eof.startToken();
+  Eof.setKind(tok::eof);
+  Eof.setLocation(Loc);
+  Toks.push_back(Eof);
+
+  Token SavedTok = Tok;
+  PP.EnterTokenStream(Toks, /*DisableMacroExpansion=*/true,
+                      /*IsReinject=*/true);
+  ConsumeAnyToken();
+
+  TemplateParameterLists TemplateParamLists;
+  MultiParseScope InnerTemplateScopes(*this);
+  bool Failed = false;
+  if (Tok.is(tok::kw_template)) {
+    SourceLocation TemplateLoc = ConsumeToken();
+    SmallVector<NamedDecl *, 4> InnerParams;
+    SourceLocation LAngleLoc, RAngleLoc;
+    unsigned Depth = EnclosingTPL ? 1 : 0;
+    if (ParseTemplateParameters(InnerTemplateScopes, Depth, InnerParams,
+                                LAngleLoc, RAngleLoc)) {
+      Failed = true;
+    } else {
+      ExprResult Req;
+      if (Tok.is(tok::kw_requires)) {
+        ConsumeToken();
+        Req = ParseConstraintLogicalOrExpression(/*IsTrailingRequiresClause=*/false);
+      }
+      if (TemplateParameterList *InnerTPL = Actions.ActOnTemplateParameterList(
+              Depth, /*ExportLoc=*/SourceLocation(), TemplateLoc, LAngleLoc,
+              InnerParams, RAngleLoc, Req.get()))
+        TemplateParamLists.push_back(InnerTPL);
+      else
+        Failed = true;
+    }
+  }
+
+  SmallVector<std::pair<ParmVarDecl *, std::unique_ptr<CachedTokens>>, 4>
+      DeferredDefaultArgs;
+  Decl *ThisDecl = nullptr;
+  if (!Failed) {
+    ParsingDeclSpec DS(*this);
+    ParsedTemplateInfo TemplateInfo;
+    if (!TemplateParamLists.empty()) {
+      TemplateInfo.Kind = ParsedTemplateKind::Template;
+      TemplateInfo.TemplateParams = &TemplateParamLists;
+    }
+    ParseDeclarationSpecifiers(DS, TemplateInfo);
+
+    ParsedAttributes Attrs(AttrFactory);
+    ParsingDeclarator D(*this, DS, Attrs, DeclaratorContext::Member);
+    ParseDeclarator(D);
+
+    if (Tok.is(tok::kw_requires))
+      ParseTrailingRequiresClauseWithScope(D);
+
+    if (!D.isInvalidType()) {
+      VirtSpecifiers VS;
+      ThisDecl = Actions.ActOnCXXMemberDeclarator(
+          getCurScope(), AS_public, D, TemplateParamLists,
+          /*BitfieldSize=*/nullptr, VS, ICIS_NoInit);
+      if (ThisDecl && D.isFunctionDeclarator()) {
+        DeclaratorChunk::FunctionTypeInfo &FTI = D.getFunctionTypeInfo();
+        for (unsigned I = 0; I < FTI.NumParams; ++I) {
+          if (FTI.Params[I].DefaultArgTokens) {
+            DeferredDefaultArgs.emplace_back(
+                cast<ParmVarDecl>(FTI.Params[I].Param),
+                std::move(FTI.Params[I].DefaultArgTokens));
+          }
+        }
+      }
+    }
+  }
+
+  size_t Remaining = 0;
+  while (Tok.isNot(tok::eof)) {
+    ++Remaining;
+    ConsumeAnyToken();
+  }
+  Consumed = Remaining <= TSD.size() ? TSD.size() - Remaining : TSD.size();
+  Tok = SavedTok;
+
+  // Parse any deferred default arguments captured in class scope.
+  for (auto &[Param, DefToks] : DeferredDefaultArgs) {
+    if (!Param->hasUnparsedDefaultArg())
+      continue;
+    Token SavedDefTok = Tok;
+    Token DefEof;
+    DefEof.startToken();
+    DefEof.setKind(tok::eof);
+    DefEof.setLocation(Loc);
+    DefToks->push_back(DefEof);
+    PP.EnterTokenStream(*DefToks, /*DisableMacroExpansion=*/true,
+                        /*IsReinject=*/true);
+    ConsumeAnyToken();
+
+    SourceLocation EqualLoc = Loc;
+    if (Tok.is(tok::equal))
+      EqualLoc = ConsumeToken();
+
+    EnterExpressionEvaluationContext Eval(
+        Actions,
+        Sema::ExpressionEvaluationContext::PotentiallyEvaluatedIfUsed, Param);
+    ExprResult DefArgResult =
+        Tok.is(tok::l_brace) ? ParseBraceInitializer()
+                             : ParseAssignmentExpression();
+    if (DefArgResult.isInvalid())
+      Actions.ActOnParamDefaultArgumentError(Param, EqualLoc, nullptr);
+    else
+      Actions.ActOnParamDefaultArgument(Param, EqualLoc, DefArgResult.get());
+
+    while (Tok.isNot(tok::eof))
+      ConsumeAnyToken();
+    Tok = SavedDefTok;
+  }
+
+  RD->completeDefinition();
+  auto *ND = dyn_cast_or_null<NamedDecl>(ThisDecl);
+  if (!ND || (!isa<CXXMethodDecl>(ND) && !isa<FunctionTemplateDecl>(ND)))
+    return nullptr;
+  return ND;
+}
+
 /// Locate a macro expansion's tokens as expanded at \p Invocation (the
 /// macro name through the closing bracket), spelled where the macro wrote
 /// them. A diagnostic inside the expansion then points at the invocation,

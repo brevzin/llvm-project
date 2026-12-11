@@ -1395,6 +1395,13 @@ public:
                                           SourceLocation Loc, DeclContext *Ctx,
                                           ArrayRef<NamedDecl *> TemplateParams,
                                           SmallVectorImpl<Expr *> &Args);
+    typedef NamedDecl *ParseMemberDeclCB(void *P, TokenSequenceData TSD,
+                                         TokenSequenceData EnclosingTemplate,
+                                         SourceLocation Loc, size_t &Consumed,
+                                         TemplateParameterList *&EnclosingTPL);
+    typedef ClassTemplateDecl *ParseTemplateHeadCB(void *P,
+                                                   TokenSequenceData Head,
+                                                   SourceLocation Loc);
 
     void setParser(void *P) { OpaqueParser = P; }
 
@@ -1481,6 +1488,33 @@ public:
       return SpeculativeExpressionCallback(OpaqueParser, TSD, Invocation);
     }
 
+    void setParseMemberDeclCallback(ParseMemberDeclCB *CB) {
+      ParseMemberDeclCallback = CB;
+    }
+    bool canParseMemberDecl() const {
+      return ParseMemberDeclCallback && OpaqueParser;
+    }
+    NamedDecl *parseMemberDecl(TokenSequenceData TSD,
+                               TokenSequenceData EnclosingTemplate,
+                               SourceLocation Loc, size_t &Consumed,
+                               TemplateParameterList *&EnclosingTPL) const {
+      assert(ParseMemberDeclCallback && OpaqueParser);
+      return ParseMemberDeclCallback(OpaqueParser, TSD, EnclosingTemplate, Loc,
+                                     Consumed, EnclosingTPL);
+    }
+
+    void setParseTemplateHeadCallback(ParseTemplateHeadCB *CB) {
+      ParseTemplateHeadCallback = CB;
+    }
+    bool canParseTemplateHead() const {
+      return ParseTemplateHeadCallback && OpaqueParser;
+    }
+    ClassTemplateDecl *parseTemplateHead(TokenSequenceData Head,
+                                         SourceLocation Loc) const {
+      assert(ParseTemplateHeadCallback && OpaqueParser);
+      return ParseTemplateHeadCallback(OpaqueParser, Head, Loc);
+    }
+
     bool hasLateTemplateParser() const { return LateTemplateParser; }
 
     void parseLateTemplate(LateParsedTemplate &LPT) const {
@@ -1523,6 +1557,8 @@ public:
     DeferredInjectedDefsCB *DeferredInjectedDefsCallback = nullptr;
     ExpressionMacroExpansionCB *ExpressionMacroExpansionCallback = nullptr;
     ExpressionMacroExpansionCB *SpeculativeExpressionCallback = nullptr;
+    ParseMemberDeclCB *ParseMemberDeclCallback = nullptr;
+    ParseTemplateHeadCB *ParseTemplateHeadCallback = nullptr;
     MemInitMacroExpansionCB *MemInitMacroExpansionCallback = nullptr;
     DeferredMacroArgumentsCB *DeferredMacroArgumentsCallback = nullptr;
     void *OpaqueParser = nullptr;
@@ -1578,6 +1614,27 @@ public:
   ExprResult ParseSpeculativeExpressionFromParserBridge(TokenSequenceData TSD,
                                                         SourceRange Invocation) {
     return ParserBridge.parseSpeculativeExpression(TSD, Invocation);
+  }
+  void SetParseMemberDeclCallback(SemaParserBridge::ParseMemberDeclCB *CB) {
+    ParserBridge.setParseMemberDeclCallback(CB);
+  }
+  bool CanParseMemberDecl() const { return ParserBridge.canParseMemberDecl(); }
+  NamedDecl *ParseMemberDeclFromParserBridge(
+      TokenSequenceData TSD, TokenSequenceData EnclosingTemplate,
+      SourceLocation Loc, size_t &Consumed,
+      TemplateParameterList *&EnclosingTPL) {
+    return ParserBridge.parseMemberDecl(TSD, EnclosingTemplate, Loc, Consumed,
+                                        EnclosingTPL);
+  }
+  void SetParseTemplateHeadCallback(SemaParserBridge::ParseTemplateHeadCB *CB) {
+    ParserBridge.setParseTemplateHeadCallback(CB);
+  }
+  bool CanParseTemplateHead() const {
+    return ParserBridge.canParseTemplateHead();
+  }
+  ClassTemplateDecl *ParseTemplateHeadFromParserBridge(TokenSequenceData Head,
+                                                       SourceLocation Loc) {
+    return ParserBridge.parseTemplateHead(Head, Loc);
   }
   bool HasLateTemplateParser() const {
     return ParserBridge.hasLateTemplateParser();
