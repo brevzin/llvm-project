@@ -12,7 +12,7 @@ trait!(Display) {
     auto fmt(std::string & out) const->void;
     auto to_string() const -> std::string {
         std::string s;
-        self.fmt(s);
+        fmt(s);
         return s;
     }
 }

@@ -12,7 +12,7 @@
 //       auto begin() -> iterator;                // required
 //       auto end() -> sentinel;
 //       auto empty() -> bool {                   // provided (overridable)
-//           return self.begin() == self.end();
+//           return begin() == end();
 //       }
 //   }
 //
@@ -63,7 +63,7 @@
 //   ref<S>    S seen through the trait: one member per trait function, with
 //             the declared signature (the coercion), calling __dispatch_f on
 //             S with the function's qualifiers added; the defaults, as
-//             __default_f members ('self' is the ref); and the associated
+//             __default_f members; and the associated
 //             types, as `typename [: assoc(..., ^^S, ..., i) :]`.
 //   dyn       a vtable with a slot per function, filled per type with a call
 //             to __dispatch_f.
@@ -705,9 +705,8 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         };
 
         if (!it.body.empty()) {
-            token_sequence default_params = comma_join({^^{ this auto&& self }, params});
             ref_defaults += ^^{
-                constexpr auto ${ std::meta::id("__default_", it.logical) }($default_params)
+                constexpr auto ${ std::meta::id("__default_", it.logical) }($params) const
                     -> $ret ${ it.body }
             };
         }

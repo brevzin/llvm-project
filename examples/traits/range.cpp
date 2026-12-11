@@ -18,7 +18,7 @@ trait!(Range) {
     auto begin() -> iterator;
     auto end() -> sentinel;
     auto empty() -> bool {
-        return self.begin() == self.end();
+        return begin() == end();
     }
 }
 
