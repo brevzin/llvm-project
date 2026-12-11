@@ -45,17 +45,18 @@
 //
 // Reading the expansion
 // ---------------------
-// trait!(Range) {...} expands to an ordinary struct Range, all of it written
-// out by the macro -- nothing is added later -- so `-fdump-macro-expansions`
-// and `-Xclang -ast-print` show the whole implementation. For each function f
-// declared in the trait:
+// trait!(Range) {...} expands to a namespace Range containing struct __trait,
+// all of it written out by the macro -- nothing is added later -- so
+// `-fdump-macro-expansions` and `-Xclang -ast-print` show the whole
+// implementation. For each function f declared in the trait:
 //
 //   __custom_f(o, args...)    the type's own f: its impl's, if it has an impl
 //                             (and then only there), otherwise its member
-//   __dispatch_f(o, args...)  __custom_f if there is one, otherwise the
-//                             default (ref<S>::__default_f)
+//   __dispatch_f(o, args...)  (only if f has a default) __custom_f if viable,
+//                             otherwise the default (ref<S>::__default_f)
 //   f                         the customization point object: constrained on
-//                             models, coerces signature, calls __dispatch_f
+//                             models, coerces signature, calls __custom_f /
+//                             __dispatch_f
 //
 // and then:
 //
@@ -341,10 +342,13 @@ consteval auto call_types(info self, info m) -> std::vector<info> {
     return types;
 }
 
-// Is `name(args...)` dispatchable? (can_substitute on the __result_ alias is
-// not SFINAE-friendly, so ask a requires-expression first.)
+// Is `name(args...)` dispatchable?
 consteval auto viable(info trait, std::string_view name, std::span<info const> args) -> bool {
-    return extract<bool>(substitute(*member(trait, "__viable_", name), args));
+    return can_substitute(*member(trait, "__result_", name), args);
+}
+
+consteval auto has_default(info trait, std::string_view name) -> bool {
+    return member(trait, "__dispatch_", name).has_value();
 }
 
 // What the generated code tells the library about a trait: the names of its
@@ -437,7 +441,7 @@ consteval auto resolve(info trait, info self, desc const& d) -> resolution {
             }
             auto args = call_types(self, m);
             if (!viable(trait, name, args)) {
-                if (extract<bool>(*member(trait, "__has_default_", name))) {
+                if (has_default(trait, name)) {
                     continue;
                 }
                 return fail(cat(
@@ -474,9 +478,8 @@ consteval auto resolve(info trait, info self, desc const& d) -> resolution {
             continue;
         }
         auto dflt = member(trait, "__assoc_default_", names[i]);
-        auto has_dflt = member(trait, "__has_assoc_default_", names[i]);
         std::vector<info> prev(assoc.begin(), assoc.begin() + i);
-        if (!dflt || !has_dflt || !extract<bool>(substitute(*has_dflt, prev))) {
+        if (!dflt || !can_substitute(*dflt, prev)) {
             return fail(cat("cannot determine associated type '", names[i], "'"));
         }
         assoc[i] = dealias(substitute(*dflt, prev));
@@ -500,7 +503,7 @@ consteval auto resolve(info trait, info self, desc const& d) -> resolution {
         auto name = logical_name(m);
         auto args = call_types(self, m);
         if (!viable(trait, name, args)) {
-            if (extract<bool>(*member(trait, "__has_default_", name))) {
+            if (has_default(trait, name)) {
                 continue;  // the default body will be used
             }
             return fail(cat("no viable '", name, "' for ", display_string_of(args[0])));
@@ -600,20 +603,15 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
     token_sequence reqs;
     int nreqs = 0;
     size_t nassoc = 0;
-    token_sequence prev_params, prev_args;  // "class a, class b" / "a, b" for assoc declared so far
-    std::meta::list_builder assoc_arg_names(^^{ , });
+    token_sequence prev_params;  // "class a, class b" for assoc declared so far
     std::vector<std::string_view> seen_fns;
 
     for (item const& it : items) {
         if (it.kind == item::assoc) {
             if (!it.dflt.empty()) {
-                auto dflt_id = std::meta::id("__assoc_default_", it.logical);
                 defaults += ^^{
                     template <$prev_params>
-                    using $dflt_id = ${ it.dflt };
-                    template <$prev_params>
-                    static constexpr bool ${ std::meta::id("__has_assoc_default_", it.logical) } =
-                        requires { typename $dflt_id<$prev_args>; };
+                    using ${ std::meta::id("__assoc_default_", it.logical) } = ${ it.dflt };
                 };
             }
             size_t index = nassoc++;
@@ -622,11 +620,9 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
                 using ${ it.name } = typename [: __resolved<S>.assoc[$index] :];
             };
             assoc_params += ^^{ class ${ it.name } };
-            assoc_arg_names += it.name;
             deduce_params += ^^{ class ${ it.name } = ::traits::_assoc<$index> };
             deduce_ret += ^^{ ^^${ it.name } };
             prev_params = assoc_params;
-            prev_args = assoc_arg_names;
             assoc_names += std::meta::str_lit(it.logical);
             auto has_id = std::meta::id("has_associated_type_", it.logical);
             auto get_id = std::meta::id("__assoc_", it.logical);
@@ -670,6 +666,11 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
     auto count = [&](std::string_view logical) {
         return std::ranges::count_if(
             items, [&](item const& it) { return it.kind == item::fn && it.logical == logical; });
+    };
+    auto fn_has_default = [&](std::string_view logical) {
+        return std::ranges::any_of(items, [&](item const& it) {
+            return it.kind == item::fn && it.logical == logical && !it.body.empty();
+        });
     };
 
     // Rewrite unqualified associated-type names A -> A<R> (or A<head_args..., R>)
@@ -724,7 +725,8 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             return self + (it.is_const ? ^^{ const } : ^^{})
                  + (it.is_volatile ? ^^{ volatile } : ^^{}) + (it.is_rvalue ? ^^{ && } : ^^{ & });
         };
-        auto dispatch = std::meta::id("__dispatch_", it.logical);
+        auto dispatch =
+            std::meta::id(fn_has_default(it.logical) ? "__dispatch_" : "__custom_", it.logical);
         auto f = it.name;
         auto ret = it.ret;
 
@@ -795,12 +797,9 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             token_sequence result_t =
                 ^^{ typename $trait_inst::template ${ std::meta::id("__result_", it.logical) }<
                     $req_call_types> };
-            token_sequence viable_e =
-                ^^{ $trait_inst::template ${ std::meta::id("__viable_", it.logical) }<
-                    $req_call_types> };
             token_sequence conv_check = it.body.empty()
                 ? ^^{ ::std::convertible_to<$result_t, $ret> }
-                : ^^{ (!$viable_e || ::std::convertible_to<$result_t, $ret>) };
+                : ^^{ (!requires { $result_t; } || ::std::convertible_to<$result_t, $ret>) };
             post_checks += conv_check;
         }
 
@@ -899,25 +898,14 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             template <class O, class... A>
             using ${ n("__result_") } =
                 decltype(${ n("__custom_") }(std::declval<O>(), std::declval<A>()...));
-            template <class O, class... A>
-            static constexpr bool ${ n("__viable_") } =
-                requires { ${ n("__custom_") }(std::declval<O>(), std::declval<A>()...); };
-            static constexpr bool ${ n("__has_default_") } = ${ !it.body.empty() };
         };
-        if (it.body.empty()) {
-            dispatchers += ^^{
-                template <class O, class... A>
-                    requires ${ n("__viable_") }<O, A...>
-                static constexpr auto ${ n("__dispatch_") }(O&& o, A&&... a) -> decltype(auto) {
-                    return ${ n("__custom_") }(static_cast<O&&>(o), static_cast<A&&>(a)...);
-                }
-            };
-        }
-        else {
+        if (fn_has_default(it.logical)) {
             dispatchers += ^^{
                 template <class O, class... A>
                 static constexpr auto ${ n("__dispatch_") }(O&& o, A&&... a) -> decltype(auto) {
-                    if constexpr (${ n("__viable_") }<O, A...>) {
+                    if constexpr (requires {
+                            ${ n("__custom_") }(static_cast<O&&>(o), static_cast<A&&>(a)...);
+                        }) {
                         return ${ n("__custom_") }(static_cast<O&&>(o), static_cast<A&&>(a)...);
                     }
                     else {
