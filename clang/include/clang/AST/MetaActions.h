@@ -86,14 +86,18 @@ public:
   // assumed to be valid for the specialization, as a precondition.
   virtual QualType Substitute(TypeAliasTemplateDecl *TD,
                               ArrayRef<TemplateArgument> TArgs,
+                              bool SuppressDiagnostics,
                               SourceLocation InstantiateLoc) = 0;
   virtual FunctionDecl *Substitute(FunctionTemplateDecl *TD,
                                    ArrayRef<TemplateArgument> TArgs,
+                                   bool SuppressDiagnostics,
                                    SourceLocation InstantiationLoc) = 0;
   virtual VarDecl *Substitute(VarTemplateDecl *TD,
                               ArrayRef<TemplateArgument> TArgs,
+                              bool SuppressDiagnostics,
                               SourceLocation InstantiateLoc) = 0;
   virtual Expr *Substitute(ConceptDecl *TD, ArrayRef<TemplateArgument> TArgs,
+                           bool SuppressDiagnostics,
                            SourceLocation InstantiateLoc) = 0;
 
                           // ========================

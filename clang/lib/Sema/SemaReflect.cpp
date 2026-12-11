@@ -470,38 +470,56 @@ public:
 
   QualType Substitute(TypeAliasTemplateDecl *TD,
                       ArrayRef<TemplateArgument> TArgs,
+                      bool SuppressDiagnostics,
                       SourceLocation InstantiateLoc) override {
     TemplateArgumentListInfo TAListInfo;
     populateTemplateArgumentListInfo(TAListInfo, TArgs, InstantiateLoc);
 
+    std::optional<Sema::SFINAETrap> Trap;
+    if (SuppressDiagnostics)
+      Trap.emplace(S, /*AccessCheckingSFINAE=*/true);
+
     // TODO(P2996): Calling 'substitute' should substitute without
     // instantiation. Should a lighter weight call be used?
     TemplateName TName(TD);
-    return S.CheckTemplateIdType(ElaboratedTypeKeyword::None, TName,
-                                 InstantiateLoc, TAListInfo, /*Scope=*/nullptr,
-                                 /*ForNestedNameSpecifier=*/false);
+    QualType QT = S.CheckTemplateIdType(
+        ElaboratedTypeKeyword::None, TName, InstantiateLoc, TAListInfo,
+        /*Scope=*/nullptr, /*ForNestedNameSpecifier=*/false);
+    if (Trap && Trap->hasErrorOccurred())
+      return QualType();
+    return QT;
   }
 
   FunctionDecl *Substitute(FunctionTemplateDecl *TD,
                            ArrayRef<TemplateArgument> TArgs,
+                           bool SuppressDiagnostics,
                            SourceLocation InstantiateLoc) override {
     void *InsertPos;
     FunctionDecl *Spec = TD->findSpecialization(TArgs, InsertPos);
     if (!Spec) {
       auto *TArgsCopy = TemplateArgumentList::CreateCopy(S.Context, TArgs);
 
+      std::optional<Sema::SFINAETrap> Trap;
+      if (SuppressDiagnostics)
+        Trap.emplace(S, /*AccessCheckingSFINAE=*/true);
+
       // TODO(P2996): Calling 'substitute' should substitute without
       // instantiation. Should a lighter weight call be used?
       Spec = S.InstantiateFunctionDeclaration(TD, TArgsCopy, InstantiateLoc);
+      if (!Spec || (Trap && Trap->hasErrorOccurred()))
+        return nullptr;
 
       // Only instantiate the body if the signature has an undeduced type.
       if (Spec->getType()->isUndeducedType())
         S.InstantiateFunctionDefinition(InstantiateLoc, Spec);
     }
+    if (Spec && Spec->isInvalidDecl())
+      return nullptr;
     return Spec;
   }
 
   VarDecl *Substitute(VarTemplateDecl *TD, ArrayRef<TemplateArgument> TArgs,
+                      bool SuppressDiagnostics,
                       SourceLocation InstantiateLoc) override {
     void *InsertPos;
     VarDecl *Spec = TD->findSpecialization(TArgs, InsertPos);
@@ -509,20 +527,27 @@ public:
       TemplateArgumentListInfo TAListInfo;
       populateTemplateArgumentListInfo(TAListInfo, TArgs, InstantiateLoc);
 
+      std::optional<Sema::SFINAETrap> Trap;
+      if (SuppressDiagnostics)
+        Trap.emplace(S, /*AccessCheckingSFINAE=*/true);
+
       DeclResult Result = S.CheckVarTemplateId(TD, InstantiateLoc,
                                                InstantiateLoc, TAListInfo,
                                                /*SetWrittenArgs=*/false);
-      if (Result.isInvalid())
+      if (Result.isInvalid() || (Trap && Trap->hasErrorOccurred()))
         return nullptr;
       Spec = cast<VarTemplateSpecializationDecl>(Result.get());
 
       if (!Spec->getTemplateSpecializationKind())
         Spec->setTemplateSpecializationKind(TSK_ImplicitInstantiation);
     }
+    if (Spec && Spec->isInvalidDecl())
+      return nullptr;
     return Spec;
   }
 
   Expr *Substitute(ConceptDecl *TD, ArrayRef<TemplateArgument> TArgs,
+                   bool SuppressDiagnostics,
                    SourceLocation InstantiateLoc) override {
     TemplateArgumentListInfo TAListInfo;
     populateTemplateArgumentListInfo(TAListInfo, TArgs, InstantiateLoc);
@@ -530,8 +555,14 @@ public:
     CXXScopeSpec SS;
     DeclarationNameInfo DNI(TD->getDeclName(), InstantiateLoc);
 
+    std::optional<Sema::SFINAETrap> Trap;
+    if (SuppressDiagnostics)
+      Trap.emplace(S, /*AccessCheckingSFINAE=*/true);
+
     ExprResult Result = S.CheckConceptTemplateId(SS, InstantiateLoc, DNI, TD,
                                                  TD, &TAListInfo);
+    if (Result.isInvalid() || (Trap && Trap->hasErrorOccurred()))
+      return nullptr;
     return Result.get();
   }
 
