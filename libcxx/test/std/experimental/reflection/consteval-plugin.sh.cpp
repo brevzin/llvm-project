@@ -49,6 +49,7 @@ consteval auto member_types_are(info cls, info a, info b) -> bool;
 consteval auto decays_to(info t, info d) -> bool;
 consteval auto is_small(info t) -> bool;
 consteval auto text_of(info t) -> std::string_view;
+consteval auto token_range(info t) -> bool;
 consteval auto type_of_type(info t) -> info;
 consteval auto static_name(info r) -> const char*;
 consteval auto getters(info cls) -> void;
@@ -88,6 +89,12 @@ consteval auto is_small(info t) -> bool {
 
 consteval auto text_of(info t) -> std::string_view {
   return stringize(^^{ static \(t)* p = nullptr; });
+}
+
+consteval auto token_range(info t) -> bool {
+  auto tokens = ^^{ $t * p };
+  return tokens.data() == tokens.begin() && tokens.data() + 3 == tokens.end() &&
+         tokens[1] == ^^{ * } && tokens.find(std::meta::token{}) == tokens.npos;
 }
 
 consteval auto type_of_type(info t) -> info { return type_of(t); }
@@ -131,6 +138,7 @@ static_assert(decays_to(^^const int[3], ^^const int*));
 static_assert(is_small(^^int) && !is_small(^^Point));
 
 static_assert(text_of(^^Point) == "static Point* p = nullptr;");
+static_assert(token_range(^^Point));
 
 struct Getters {
   consteval { getters(^^Point); }

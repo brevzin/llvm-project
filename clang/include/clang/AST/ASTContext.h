@@ -237,6 +237,7 @@ class ASTContext : public RefCountedBase<ASTContext> {
   mutable SmallVector<Type *, 0> Types;
   mutable llvm::FoldingSet<ExtQuals> ExtQualNodes;
   mutable llvm::FoldingSet<OverloadSetData> OverloadSets;
+  TokenSequenceStorage *TokenStorage = nullptr;
   /// The implicit object parameters synthesized for reflection, keyed by the
   /// first declaration of their function.
   llvm::DenseMap<const CXXMethodDecl *, ParmVarDecl *> ImplicitObjectParams;
@@ -1426,6 +1427,9 @@ public:
   /// be canonical, deduplicated, and in declaration order (see
   /// makeOverloadSetReflection, which is the way to build one).
   const OverloadSetData *getOverloadSet(ArrayRef<NamedDecl *> Decls) const;
+
+  /// Lazily allocated side tables for token sequences owned by this AST.
+  TokenSequenceStorage &getTokenSequenceStorage();
 
   /// The implicit object parameter ([over.match.funcs]) of the implicit
   /// object member function \p MD, synthesized on first use so that it can be

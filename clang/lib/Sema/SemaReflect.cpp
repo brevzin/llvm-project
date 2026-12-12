@@ -29,6 +29,7 @@
 #include "clang/Sema/Sema.h"
 #include "clang/Sema/Template.h"
 #include "clang/Sema/TemplateDeduction.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
@@ -1291,25 +1292,36 @@ static bool isMemberNameToken(ArrayRef<Token> Tokens, unsigned I) {
 /// under the name it has at this point (an out-of-line member may rename its
 /// class's parameters), and a member name that merely shares a parameter's
 /// spelling is left alone.
-static void collectTokenSequenceParamBindings(
-    Sema &SemaRef, Scope *S, ArrayRef<Token> Tokens,
+static void bindTokenSequenceIdentifiers(
+    Sema &SemaRef, Scope *S, ArrayRef<Token> Tokens, bool AsValue,
     SmallVectorImpl<TokenSequenceParamBinding> &Bindings) {
-  if (!S || !S->getTemplateParamParent())
+  if (!S || (!AsValue && !S->getTemplateParamParent()))
     return;
 
+  // All tokens see the same scope. A literal may just be data, so neither
+  // ambiguous lookup nor a missing declaration here is an error.
+  llvm::SmallDenseMap<IdentifierInfo *, NamedDecl *, 8> Names;
   for (unsigned I = 0, N = Tokens.size(); I != N; ++I) {
     const Token &T = Tokens[I];
     if (!T.is(tok::identifier) || isMemberNameToken(Tokens, I))
       continue;
-    LookupResult R(SemaRef, T.getIdentifierInfo(), T.getLocation(),
-                   Sema::LookupOrdinaryName);
-    R.suppressDiagnostics();
-    if (!SemaRef.LookupName(R, S, /*AllowBuiltinCreation=*/false) ||
-        !R.isSingleResult())
-      continue;
-    NamedDecl *Found = R.getFoundDecl();
-    if (Found->isTemplateParameter())
-      Bindings.push_back({I, Found});
+    IdentifierInfo *II = T.getIdentifierInfo();
+    auto [It, Inserted] = Names.try_emplace(II, nullptr);
+    if (Inserted) {
+      LookupResult R(SemaRef, II, T.getLocation(), Sema::LookupOrdinaryName);
+      R.suppressDiagnostics();
+      if (SemaRef.LookupName(R, S, /*AllowBuiltinCreation=*/false) &&
+          R.isSingleResult()) {
+        It->second = R.getFoundDecl();
+        // Suppress unused-variable warnings for locals that the literal
+        // may reference when injected back into this scope.
+        if (AsValue)
+          if (auto *VD = dyn_cast<VarDecl>(It->second))
+            VD->setReferenced();
+      }
+    }
+    if (It->second && It->second->isTemplateParameter())
+      Bindings.push_back({I, It->second});
   }
 }
 
@@ -1330,7 +1342,7 @@ ExprResult Sema::ActOnCXXTokenSequenceReflection(Scope *S, SourceLocation OpLoc,
   }
   TokenSequenceData TSD = CreateTokenSequenceData(Context, Tokens);
   SmallVector<TokenSequenceParamBinding, 4> Bindings;
-  collectTokenSequenceParamBindings(*this, S, Tokens, Bindings);
+  bindTokenSequenceIdentifiers(*this, S, Tokens, AsValue, Bindings);
   return CXXTokenSequenceExpr::Create(Context, OpLoc, OperandRange, TSD,
                                       Bindings, T);
 }

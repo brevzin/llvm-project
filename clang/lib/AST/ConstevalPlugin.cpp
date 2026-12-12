@@ -713,6 +713,9 @@ struct ActiveHostState {
   // Handle i (i >= 1) indexes into slot (i - 1).
   std::vector<APValue> Reflections;
   std::vector<TokenSequenceData> TokenSeqs;
+  // begin() and end() must address the same native array, even when the
+  // plugin calls the materialization metafunction separately for each.
+  llvm::DenseMap<const ValueDecl *, uint8_t *> TokenArrays;
   std::vector<CharBuffer> CharBuffers;
   /// The reflections already found for the plugin's reflect-expressions,
   /// by description.
@@ -1553,8 +1556,8 @@ bool callMetafn(ActiveHostState &H, unsigned MetaFnID, const ConstevalArg *Args,
       TokenSequenceData TSD;
       if (!H.lookupTokenSeq(A.Val, TSD))
         return false;
-      ArgExprs.push_back(
-          makeConstArgExpr(C, Loc, APValue(TSD), C.TokenSequenceTy));
+      QualType Ty = A.Kind == CEK_MetaToken ? C.MetaTokenTy : C.TokenSequenceTy;
+      ArgExprs.push_back(makeConstArgExpr(C, Loc, APValue(TSD), Ty));
       break;
     }
     case CEK_CharPtr: {
@@ -1662,21 +1665,25 @@ bool callMetafn(ActiveHostState &H, unsigned MetaFnID, const ConstevalArg *Args,
     if (!ResVal.isNullPointer()) {
       const ValueDecl *VD =
           ResVal.getLValueBase().dyn_cast<const ValueDecl *>();
-      const TokenSequenceData *TSD = getMaterializedTokens(VD);
-      if (!TSD)
+      TokenSequenceData TSD = getMaterializedTokens(VD);
+      if (TSD.empty())
         return H.fail("a metafunction returned a pointer to tokens that "
                       "cannot be given to the plugin");
-      size_t Stride = C.getTypeSizeInChars(C.MetaTokenTy).getQuantity();
-      uint8_t *Arr = H.ScratchAlloc.Allocate<uint8_t>(TSD->size() * Stride);
-      std::memset(Arr, 0, TSD->size() * Stride);
-      for (size_t I = 0; I < TSD->size(); ++I) {
-        uint64_t Handle =
-            H.internTokenSeq(TokenSequenceData(TSD->data() + I, 1));
-        std::memcpy(Arr + I * Stride, &Handle,
-                    std::min(Stride, sizeof(Handle)));
+      uint8_t *&Arr = H.TokenArrays[VD];
+      if (!Arr) {
+        size_t Stride = C.getTypeSizeInChars(C.MetaTokenTy).getQuantity();
+        llvm::Align Align(C.getTypeAlignInChars(C.MetaTokenTy).getQuantity());
+        Arr = static_cast<uint8_t *>(
+            H.ScratchAlloc.Allocate(TSD.size() * Stride, Align));
+        std::memset(Arr, 0, TSD.size() * Stride);
+        for (size_t I = 0; I < TSD.size(); ++I) {
+          uint64_t Handle = H.internTokenSeq(TSD.subseq(I, 1));
+          std::memcpy(Arr + I * Stride, &Handle,
+                      std::min(Stride, sizeof(Handle)));
+        }
       }
       Out->Val = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(Arr));
-      Out->Len = TSD->size();
+      Out->Len = TSD.size();
     }
   } else {
     return H.fail("a metafunction returned a value of type '" +

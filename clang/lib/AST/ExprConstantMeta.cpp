@@ -3484,9 +3484,8 @@ bool tokens_subseq(APValue &Result, ASTContext &C, MetaActions &Meta,
   if (Pos > TSD.size())
     return DiagnoseReflectionKind(Diagnoser, Range,
                                   "a position within the token sequence");
-  uint64_t N = std::min<uint64_t>(NV.getInt().getZExtValue(), TSD.size() - Pos);
-  return SetAndSucceed(
-      Result, APValue(TokenSequenceData(N ? TSD.data() + Pos : nullptr, N)));
+  return SetAndSucceed(Result,
+                       APValue(TSD.subseq(Pos, NV.getInt().getZExtValue())));
 }
 
 // tokens_equal(tokens, tokens): token by token (a token is one token).
@@ -3499,29 +3498,8 @@ bool tokens_equal(APValue &Result, ASTContext &C, MetaActions &Meta,
     return true;
   if (!A.isTokenSequence() || !B.isTokenSequence())
     return DiagnoseReflectionKind(Diagnoser, Range, "a token sequence");
-  llvm::FoldingSetNodeID AID, BID;
-  A.Profile(AID);
-  B.Profile(BID);
-  return SetAndSucceed(Result, makeBool(C, AID == BID));
-}
-
-// Whether two tokens are the same token, as tokens_equal compares them.
-static bool sameToken(const Token &A, const Token &B) {
-  if (A.getKind() != B.getKind())
-    return false;
-  if (A.isAnnotation()) {
-    llvm::FoldingSetNodeID AID, BID;
-    APValue(TokenSequenceData(&A, 1)).Profile(AID);
-    APValue(TokenSequenceData(&B, 1)).Profile(BID);
-    return AID == BID;
-  }
-  if (const IdentifierInfo *II = A.getIdentifierInfo())
-    return B.getIdentifierInfo() &&
-           II->getName() == B.getIdentifierInfo()->getName();
-  if (A.isLiteral() && A.getLiteralData() && B.getLiteralData())
-    return StringRef(A.getLiteralData(), A.getLength()) ==
-           StringRef(B.getLiteralData(), B.getLength());
-  return true;
+  bool Equal = equalTokenSequences(A.getTokenSequence(), B.getTokenSequence());
+  return SetAndSucceed(Result, makeBool(C, Equal));
 }
 
 // tokens_find(tokens, needle, pos, mode): the position of the first occurrence
@@ -3550,8 +3528,7 @@ bool tokens_find(APValue &Result, ASTContext &C, MetaActions &Meta,
   bool Balanced = Mode != 0;
   bool Angles = Mode == 2;
 
-  // The needle: a single token kind (a punctuator, or a one-token sequence
-  // that is one), a single token, or a sequence.
+  // A punctuator or a sequence (a token is a one-token sequence).
   std::optional<tok::TokenKind> Kind;
   ArrayRef<Token> Seq;
   if (Needle.isInt()) {
@@ -3562,8 +3539,10 @@ bool tokens_find(APValue &Result, ASTContext &C, MetaActions &Meta,
     Kind = K;
   } else if (Needle.isTokenSequence()) {
     Seq = Needle.getTokenSequence();
-    if (Seq.size() == 1 && getMetaIndexForPunctuator(Seq[0].getKind()) != ~0u)
-      Kind = Seq[0].getKind();
+    // A lone punctuator searches by kind (including alternative spellings).
+    // Longer sequences compare by content, just like operator==.
+    if (Seq.size() == 1 && tok::getPunctuatorSpelling(Seq.front().getKind()))
+      Kind = Seq.front().getKind();
   } else {
     return DiagnoseReflectionKind(Diagnoser, Range,
                                   "a token, token sequence, or punctuator");
@@ -3575,18 +3554,17 @@ bool tokens_find(APValue &Result, ASTContext &C, MetaActions &Meta,
   uint64_t NPos = ~uint64_t(0);
   if (Pos > Toks.size())
     return Found(NPos);
-  if (!Kind && Seq.empty())
-    return Found(Pos);
+  if (!Kind && Seq.empty()) {
+    // A default-constructed token stands for no token, not a zero-width
+    // separator. split(token) advances by one on every successful match.
+    return Found(Args[1]->getType()->isMetaTokenType() ? NPos : Pos);
+  }
 
   auto MatchesAt = [&](uint64_t I) {
     if (Kind)
       return Toks[I].is(*Kind);
-    if (Seq.size() > Toks.size() - I)
-      return false;
-    for (uint64_t J = 0; J != Seq.size(); ++J)
-      if (!sameToken(Toks[I + J], Seq[J]))
-        return false;
-    return true;
+    return Seq.size() <= Toks.size() - I &&
+           equalTokenSequences(Toks.slice(I, Seq.size()), Seq);
   };
 
   SmallVector<tok::TokenKind, 16> Stack;
@@ -3598,42 +3576,37 @@ bool tokens_find(APValue &Result, ASTContext &C, MetaActions &Meta,
     tok::TokenKind TK = Toks[I].getKind();
     switch (TK) {
     case tok::l_paren:
+      Stack.push_back(tok::r_paren);
+      break;
     case tok::l_square:
+      Stack.push_back(tok::r_square);
+      break;
     case tok::l_brace:
+      Stack.push_back(tok::r_brace);
+      break;
     case tok::l_splice:
-      Stack.push_back(TK);
+      Stack.push_back(tok::r_splice);
       break;
     case tok::r_paren:
     case tok::r_square:
     case tok::r_brace:
     case tok::r_splice:
-      while (!Stack.empty() && Stack.back() == tok::less)
-        Stack.pop_back();
-      if (Stack.empty())
+      if (Stack.empty() || Stack.pop_back_val() != TK)
         return Found(NPos);
-      Stack.pop_back();
       break;
     case tok::less:
-      if (Angles && (Stack.empty() || Stack.back() == tok::less))
-        Stack.push_back(tok::less);
+      if (Angles && (Stack.empty() || Stack.back() == tok::greater))
+        Stack.push_back(tok::greater);
       break;
     case tok::greater:
-      if (Angles) {
-        if (Stack.empty())
-          return Found(NPos);
-        if (Stack.back() == tok::less)
-          Stack.pop_back();
-      }
-      break;
     case tok::greatergreater:
       if (Angles) {
-        for (int Cnt = 0; Cnt < 2; ++Cnt) {
+        for (int N = TK == tok::greatergreater ? 2 : 1; N; --N) {
           if (Stack.empty())
             return Found(NPos);
-          if (Stack.back() == tok::less)
-            Stack.pop_back();
-          else
+          if (Stack.back() != tok::greater)
             break;
+          Stack.pop_back();
         }
       }
       break;

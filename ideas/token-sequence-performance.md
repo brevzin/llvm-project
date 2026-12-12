@@ -17,9 +17,9 @@ The short version:
 - The **full implementation** of the vector model shows **no measurable
   difference** on every reflection test and example we have (−0.8% in total), and
   is even faster when scanning large bodies.
-- The current model's real cost is elsewhere: building a sequence with `+=` in a
-  loop uses **quadratic memory**, and iterating a `token_sequence` costs about
-  25 µs per token.
+- The original handle model used **quadratic memory** for repeated `+=`.
+  Stage 7 fixed that with append-only storage. Stage 8 addresses a different
+  quadratic cost: indexing a series of successively shorter slices.
 
 ## Contents
 
@@ -33,8 +33,11 @@ The short version:
 8. [Stage 4: native fill and join](#stage-4-native-fill-and-join)
 9. [Memory: the current model's quadratic growth](#memory-the-current-models-quadratic-growth)
 10. [Stage 5: the full implementation](#stage-5-the-full-implementation)
-11. [Conclusions](#conclusions)
-12. [Reproducing](#reproducing)
+11. [Stage 6: a token-literal view type](#stage-6-a-token-literal-view-type-token_view)
+12. [Stage 7: a compiler-owned token_sequence](#stage-7-a-compiler-owned-token_sequence)
+13. [Stage 8: reading successive slices](#stage-8-reading-successive-slices)
+14. [Conclusions](#conclusions)
+15. [Reproducing](#reproducing)
 
 ## Method
 
@@ -845,6 +848,45 @@ member-call intercept, and the object is a single field.
 
 Tests and examples (90 cases): 2.0% faster than the original model.
 
+## Stage 8: reading successive slices
+
+`trait!` consumes a sequence from the front. Slicing is cheap, but the
+first `front()`, `operator[]` or `data()` on each distinct slice used to
+create a separate array of `APValue`s. This loop built N(N+1)/2 elements:
+
+```cpp
+#include <meta>
+consteval bool benchmark() {
+  std::meta::token_sequence ts;
+  for (int i = 0; i < N; ++i)
+    ts += ^^{ a };
+  for (; !ts.empty(); ts.remove_prefix(1))
+    if (ts.front() != ^^{ a }) return false;
+  return true;
+}
+static_assert(benchmark());
+```
+
+Each slice still has its own array identity and bounds, so dereferencing
+`slice.end()` fails even when the original array has more elements. But the
+array's constant value is just the compiler's immutable token view. The
+evaluator reads one token at a time, without allocating the other elements.
+This costs constant storage per distinct materialized slice, not per token
+in each slice. A `span` into that storage also converts back without copying.
+
+| N | `EvaluateAsRValue` before (`052f18f06b2a`) | after |
+|---:|---:|---:|
+| 2,048 | 153 ms | 38 ms |
+| 4,096 | — | 77 ms |
+| 8,192 | — | 157 ms |
+
+Single runs, `-std=c++29 -freflection -stdlib=libc++ -DN=2048 -c -ftime-trace`,
+using the event for the `static_assert`, **not** total compilation time.
+Separately, `/usr/bin/time -f '%M'` with `-fsyntax-only` at N=2,048 reported
+287,924 → 139,992 KiB peak RSS. Building the sequence without scanning it
+used 139,016 → 138,780 KiB. These are stress-test numbers, not a prediction
+for the end-to-end cost of compiling `trait!`.
+
 ## Conclusions
 
 1. **Compile time is not a reason to reject `vector<token>`.** With a dedicated
@@ -857,7 +899,7 @@ Tests and examples (90 cases): 2.0% faster than the original model.
    - make `push_back` (or the whole append path) native;
    - avoid allocating for literals without interpolations, for example by
      caching or by a copy-on-write representation for them.
-4. **The current model has real costs of its own:**
+4. **The original handle model had real costs of its own:**
    - quadratic memory for `+=` in a loop, fixable with an arena append or a
      builder;
    - about 25 µs per token for iteration, fixable by exposing a sequence's tokens

@@ -436,6 +436,7 @@ template <reflection_range R1 = initializer_list<info>,
 
 #include <source_location>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -750,6 +751,8 @@ public:
     *this = subseq(__n);
   }
   consteval auto remove_suffix(size_type __n) -> void {
+    if (__n > size())
+      std::__throw_out_of_range("token_sequence::remove_suffix");
     *this = subseq(0, size() - __n);
   }
 

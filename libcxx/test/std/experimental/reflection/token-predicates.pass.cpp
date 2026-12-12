@@ -43,6 +43,13 @@ static_assert(!is_punctuator(ts[0]) && !is_punctuator(ts[1]) &&
 // An alternative token is the punctuator it stands for, not a keyword.
 static_assert(is_punctuator((^^{ and })[0]) && !is_keyword((^^{ and })[0]));
 
+// An interpolated operator keyword must have the same identifier and
+// spelling as the keyword produced by the lexer.
+using std::meta::operators;
+static_assert(^^{ ${operators::op_co_await} } == ^^{ co_await });
+static_assert(^^{ ${operators::op_template} } == ^^{ template });
+static_assert(stringize(^^{ ${operators::op_template} }) == "template");
+
 // No token is of any kind.
 static_assert(!is_identifier(token()) && !is_keyword(token()) &&
               !is_literal(token()) && !is_punctuator(token()));
@@ -98,5 +105,22 @@ consteval auto count_braces(token_sequence body) -> int {
   return n;
 }
 static_assert(count_braces(^^{ if (a) { b; } else { { c; } } }) == 6);
+
+// Tokenize performs the same identifier normalization as a source file.
+static_assert(std::meta::tokenize("fo\\\no") == ^^{ foo });
+static_assert(std::meta::tokenize("\\u03B1") == ^^{ α });
+static_assert(std::meta::tokenize("ret\\\nurn 42;") == ^^{ return 42; });
+consteval {
+  std::meta::queue_injection(std::meta::tokenize(
+      "constexpr int generated() { ret\\\nurn 0x2a + 1; }"));
+}
+static_assert(generated() == 43);
+
+// Lookup at capture time must not diagnose ambiguities in raw data.
+namespace a { int x; }
+namespace b { int x; }
+using namespace a;
+using namespace b;
+static_assert(stringize(^^{ x }) == "x");
 
 int main() {}

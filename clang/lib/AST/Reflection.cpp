@@ -18,17 +18,31 @@
 
 namespace clang {
 
-namespace {
-struct MaterializedTokens {
+// Both keys and values point into the owning ASTContext. In particular, a
+// token address in a later compilation must never inherit spare capacity.
+struct TokenSequenceStorage {
+  struct GrowableBuffer {
+    size_t Used;
+    size_t Capacity;
+  };
+  llvm::DenseMap<const Token *, GrowableBuffer> Buffers;
   llvm::DenseMap<std::pair<const Token *, size_t>, UnnamedGlobalConstantDecl *>
       StorageFor;
-  llvm::DenseMap<const Decl *, TokenSequenceData> TokensOf;
 };
-MaterializedTokens &materializedTokens() {
-  static MaterializedTokens M;
-  return M;
+
+TokenSequenceStorage &ASTContext::getTokenSequenceStorage() {
+  if (!TokenStorage) {
+    TokenStorage = new (*this) TokenSequenceStorage;
+    addDestruction(TokenStorage);
+  }
+  return *TokenStorage;
 }
-} // namespace
+
+TokenSequenceData TokenSequenceData::subseq(size_t Pos, uint64_t Count) const {
+  assert(Pos <= size());
+  size_t N = std::min<uint64_t>(Count, size() - Pos);
+  return {N ? data() + Pos : nullptr, N};
+}
 
 APValue MaterializeTokens(ASTContext &C, TokenSequenceData TSD,
                           QualType PtrTy) {
@@ -37,48 +51,37 @@ APValue MaterializeTokens(ASTContext &C, TokenSequenceData TSD,
     return APValue(static_cast<const Expr *>(nullptr),
                    CharUnits::fromQuantity(C.getTargetNullPointerValue(PtrTy)),
                    APValue::NoLValuePath(), /*IsNullPtr=*/true);
-  MaterializedTokens &M = materializedTokens();
-  UnnamedGlobalConstantDecl *&Storage = M.StorageFor[{TSD.data(), N}];
+  auto &Storage = C.getTokenSequenceStorage().StorageFor[{TSD.data(), N}];
   if (!Storage) {
     // Its own storage: tokens that compare equal may still differ (e.g.
     // interpolated constants of different types), so equal arrays are not
     // shared -- but the same array (the same storage) always is.
-    // Each token refers to its slot in the token array (immutable, and
-    // living as long as the compilation): no storage of its own.
-    APValue Elems(APValue::UninitArray(), N, N);
-    for (size_t I = 0; I != N; ++I)
-      Elems.getArrayInitializedElt(I) =
-          APValue(TokenSequenceData(TSD.data() + I, 1));
+    // Keep the array compact. findSubobject reads a single token on demand;
+    // building an APValue per element here would make reading the front of
+    // each successive suffix quadratic.
     QualType ArrTy = C.getConstantArrayType(
         C.MetaTokenTy.withConst(), llvm::APInt(64, N), nullptr,
         ArraySizeModifier::Normal, /*IndexTypeQuals=*/0);
-    Storage = C.createUniqueUnnamedGlobalConstantDecl(ArrTy, Elems);
-    M.TokensOf[Storage] = TSD;
+    Storage = C.createUniqueUnnamedGlobalConstantDecl(ArrTy, APValue(TSD));
   }
   APValue::LValuePathEntry Path[] = {APValue::LValuePathEntry::ArrayIndex(0)};
   return APValue(APValue::LValueBase(Storage), CharUnits::Zero(), Path,
                  /*OnePastTheEnd=*/false);
 }
 
-namespace {
-// The buffers made by AppendTokenSequenceData, by their first token: how
-// many tokens are in use, and how many fit.
-struct GrowableBuffer {
-  size_t Used;
-  size_t Capacity;
-};
-llvm::DenseMap<const Token *, GrowableBuffer> &growableBuffers() {
-  static llvm::DenseMap<const Token *, GrowableBuffer> Buffers;
-  return Buffers;
+TokenSequenceData getMaterializedTokens(const Decl *Storage) {
+  if (auto *D = dyn_cast_or_null<UnnamedGlobalConstantDecl>(Storage))
+    if (D->getValue().isTokenSequence())
+      return D->getValue().getTokenSequence();
+  return {};
 }
-} // namespace
 
 TokenSequenceData AppendTokenSequenceData(ASTContext &Ctx,
                                           TokenSequenceData LHS,
                                           ArrayRef<Token> RHS) {
   if (RHS.empty())
     return LHS;
-  auto &Buffers = growableBuffers();
+  auto &Buffers = Ctx.getTokenSequenceStorage().Buffers;
   size_t N = LHS.size() + RHS.size();
   if (!LHS.empty()) {
     auto It = Buffers.find(LHS.data());
@@ -99,12 +102,6 @@ TokenSequenceData AppendTokenSequenceData(ASTContext &Ctx,
   return TokenSequenceData(Stored, N);
 }
 
-const TokenSequenceData *getMaterializedTokens(const Decl *Storage) {
-  MaterializedTokens &M = materializedTokens();
-  auto It = M.TokensOf.find(Storage);
-  return It == M.TokensOf.end() ? nullptr : &It->second;
-}
-
 TokenSequenceData CreateTokenSequenceData(ASTContext &Ctx,
                                           ArrayRef<Token> Tokens) {
   Token *StoredTokens = nullptr;
@@ -116,19 +113,33 @@ TokenSequenceData CreateTokenSequenceData(ASTContext &Ctx,
   return TokenSequenceData(StoredTokens, Tokens.size());
 }
 
-TokenSequenceData CreateTokenSequenceData(ASTContext &Ctx,
-                                          ArrayRef<Token> Tokens1,
-                                          ArrayRef<Token> Tokens2) {
-
-  Token *StoredTokens = nullptr;
-  size_t Size = Tokens1.size() + Tokens2.size();
-  if (Size != 0) {
-    StoredTokens = new (Ctx) Token[Size];
-    Token *Next = std::copy(Tokens1.begin(), Tokens1.end(), StoredTokens);
-    std::copy(Tokens2.begin(), Tokens2.end(), Next);
+static bool sameToken(const Token &A, const Token &B) {
+  if (A.getKind() != B.getKind())
+    return false;
+  if (A.isAnnotation()) {
+    if (A.getAnnotationValue() == B.getAnnotationValue())
+      return true;
+    // Value interpolations compare structurally, not by AST node identity.
+    llvm::FoldingSetNodeID AID, BID;
+    APValue(TokenSequenceData(&A, 1)).Profile(AID);
+    APValue(TokenSequenceData(&B, 1)).Profile(BID);
+    return AID == BID;
   }
+  if (A.isLiteral()) {
+    if (!A.getLiteralData() || !B.getLiteralData())
+      return A.getLiteralData() == B.getLiteralData();
+    return StringRef(A.getLiteralData(), A.getLength()) ==
+           StringRef(B.getLiteralData(), B.getLength());
+  }
+  // Identifier spellings are interned, including alternative operators:
+  // 'and' carries an IdentifierInfo, '&&' does not.
+  return A.getIdentifierInfo() == B.getIdentifierInfo();
+}
 
-  return TokenSequenceData(StoredTokens, Size);
+bool equalTokenSequences(ArrayRef<Token> LHS, ArrayRef<Token> RHS) {
+  return LHS.size() == RHS.size() &&
+         (LHS.data() == RHS.data() ||
+          std::equal(LHS.begin(), LHS.end(), RHS.begin(), sameToken));
 }
 
 bool TagDataMemberSpec::operator==(TagDataMemberSpec const &Rhs) const {

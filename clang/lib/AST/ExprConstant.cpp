@@ -65,6 +65,7 @@
 #include "clang/Basic/DiagnosticSema.h"
 #include "clang/Basic/TargetBuiltins.h"
 #include "clang/Lex/Lexer.h"
+#include "clang/Lex/LiteralSupport.h"
 #include "clang/Lex/Token.h"
 #include "clang/Basic/TargetInfo.h"
 #include "llvm/ADT/APFixedPoint.h"
@@ -4670,6 +4671,14 @@ findSubobject(EvalInfo &Info, const Expr *E, const CompleteObject &Obj,
 
       ObjType = AT->getElementType();
 
+      // MaterializeTokens backs a const token[N] with the immutable token
+      // sequence itself. The bounds and lifetime checks above still apply.
+      if (O->isTokenSequence()) {
+        assert(ObjType->isMetaTokenType() && I + 1 == N);
+        APValue Element(O->getTokenSequence().subseq(Index, 1));
+        return handler.found(Element, ObjType, Obj.Base);
+      }
+
       if (O->getArrayInitializedElts() > Index)
         O = &O->getArrayInitializedElt(Index);
       else if (!isRead(handler.AccessKind)) {
@@ -5644,8 +5653,8 @@ struct CompoundAssignSubobjectHandler {
       return false;
     }
 
-    TokenSequenceData NewTSD =
-        CreateTokenSequenceData(Info.Ctx, Subobj.getTokenSequence(), RHS.getTokenSequence());
+    TokenSequenceData NewTSD = AppendTokenSequenceData(
+        Info.Ctx, Subobj.getTokenSequence(), RHS.getTokenSequence());
     Subobj = APValue(NewTSD);
     return true;
   }
@@ -10406,18 +10415,20 @@ static bool ReadTokenArray(EvalInfo &Info, const Expr *E, LValue Ptr,
     Out = CreateEmptyTokenSequenceData(Info.Ctx);
     return true;
   }
-  if (const auto *D = Ptr.Base.dyn_cast<const ValueDecl *>())
-    if (const TokenSequenceData *TSD = getMaterializedTokens(D)) {
-      ArrayRef<APValue::LValuePathEntry> Path = Ptr.Designator.Entries;
-      uint64_t Idx = Path.size() == 1 ? Path[0].getAsArrayIndex() : 0;
-      if (Path.size() <= 1 && Idx + N <= TSD->size()) {
-        Out = (Idx == 0 && N == TSD->size())
-                  ? *TSD
-                  : CreateTokenSequenceData(Info.Ctx, TSD->slice(Idx, N));
+  if (Ptr.Designator.Invalid)
+    return false;
+  if (const auto *D = Ptr.Base.dyn_cast<const ValueDecl *>()) {
+    TokenSequenceData TSD = getMaterializedTokens(D);
+    ArrayRef<APValue::LValuePathEntry> Path = Ptr.Designator.Entries;
+    if (!TSD.empty() && Path.size() == 1) {
+      uint64_t Idx = Path.front().getAsArrayIndex();
+      if (Idx <= TSD.size() && N <= TSD.size() - Idx) {
+        Out = TSD.subseq(Idx, N);
         return true;
       }
     }
-  // Elements of a heap allocation (a token_sequence's buffer): copied out of
+  }
+  // Elements of a heap allocation (e.g. a vector<token>): copied out of
   // the allocation's array in one pass, rather than read one by one through
   // the full lvalue machinery.
   if (auto DA = Ptr.Base.dyn_cast<DynamicAllocLValue>()) {
@@ -10426,7 +10437,8 @@ static bool ReadTokenArray(EvalInfo &Info, const Expr *E, LValue Ptr,
         Alloc && Path.size() == 1 && (*Alloc)->Value.isArray()) {
       const APValue &Arr = (*Alloc)->Value;
       uint64_t Idx = Path[0].getAsArrayIndex();
-      if (Idx + N <= Arr.getArrayInitializedElts()) {
+      if (Idx <= Arr.getArrayInitializedElts() &&
+          N <= Arr.getArrayInitializedElts() - Idx) {
         SmallVector<Token, 64> Toks;
         Toks.reserve(N);
         bool AllTokens = true;
@@ -10463,8 +10475,7 @@ static bool ReadTokenArray(EvalInfo &Info, const Expr *E, LValue Ptr,
 }
 
 /// A std::meta::token_sequence's tokens, given its value.
-static bool ReadTokenSequenceObject(EvalInfo &Info, const Expr *E,
-                                    const APValue &Obj, QualType ElemTy,
+static bool ReadTokenSequenceObject(const APValue &Obj,
                                     TokenSequenceData &Out) {
   // One field: the token array the compiler gave it.
   if (!Obj.isStruct() || Obj.getStructNumFields() != 1 ||
@@ -10474,41 +10485,25 @@ static bool ReadTokenSequenceObject(EvalInfo &Info, const Expr *E,
   return true;
 }
 
-/// The tokens of an operand of a std::meta token operator: a token or a
-/// token_sequence.
-static bool ReadTokenOperand(EvalInfo &Info, const Expr *Arg,
+/// Read a bound argument only after both operands have been evaluated. For
+/// example, in s == (s = other) both references denote the updated s.
+static bool ReadTokenOperand(EvalInfo &Info, const Expr *Arg, APValue &V,
                              TokenSequenceData &Out) {
-  QualType T = Arg->getType().getNonReferenceType();
-  APValue V;
   if (Arg->isGLValue()) {
     LValue LV;
-    if (!EvaluateLValue(Arg, LV, Info) ||
-        !handleLValueToRValueConversion(Info, Arg, T, LV, V))
+    LV.setFrom(Info.Ctx, V);
+    if (!handleLValueToRValueConversion(Info, Arg, Arg->getType(), LV, V))
       return false;
-  } else if (T->isRecordType()) {
-    // A prvalue view or sequence: evaluated into a temporary.
-    LValue LV;
-    APValue &Tmp = Info.CurrentCall->createTemporary(
-        Arg, T, ScopeKind::FullExpression, LV);
-    if (!EvaluateInPlace(Tmp, Info, LV, Arg))
-      return false;
-    V = Tmp;
-  } else if (!Evaluate(V, Info, Arg)) {
-    return false;
   }
-  QualType ElemTy = Info.Ctx.MetaTokenTy.withConst();
-  if (V.isTokenSequence()) {
-    Out = V.getTokenSequence();
-    return true;
-  }
-  if (T->isStdMetaTokenSequenceType())
-    return ReadTokenSequenceObject(Info, Arg, V, ElemTy, Out);
-  return false;
+  if (!V.isTokenSequence())
+    return ReadTokenSequenceObject(V, Out);
+  Out = V.getTokenSequence();
+  return true;
 }
 
 /// A std::meta::token_sequence of class type \p T holding \p TSD.
-static bool MakeTokenSequenceValue(EvalInfo &Info, QualType T,
-                                   TokenSequenceData TSD, APValue &Out) {
+static bool MakeTokenSequenceValue(QualType T, TokenSequenceData TSD,
+                                   APValue &Out) {
   const CXXRecordDecl *RD = T->getAsCXXRecordDecl();
   if (!RD || RD->getNumBases() ||
       std::distance(RD->field_begin(), RD->field_end()) != 1 ||
@@ -10543,62 +10538,48 @@ static bool TryNativeTokenOperator(EvalInfo &Info, const CallExpr *E,
   };
   if (!IsTokenish(L->getType()) || !IsTokenish(R->getType()))
     return true;
-  switch (OCE->getOperator()) {
-  case OO_PlusEqual: {
+  if (OCE->getOperator() == OO_PlusEqual) {
     QualType LT = L->getType().getNonReferenceType();
     if (!L->isGLValue() || !LT->isStdMetaTokenSequenceType())
       return true;
     // The right operand first, as for any compound assignment.
-    TokenSequenceData Toks;
-    if (!ReadTokenOperand(Info, R, Toks))
-      return false;
     LValue Obj;
-    APValue Cur, New;
-    TokenSequenceData Old;
-    if (!EvaluateLValue(L, Obj, Info) ||
+    APValue RHS, Cur, New;
+    TokenSequenceData Toks, Old;
+    if (!Evaluate(RHS, Info, R) || !EvaluateLValue(L, Obj, Info) ||
+        !ReadTokenOperand(Info, R, RHS, Toks) ||
         !handleLValueToRValueConversion(Info, L, LT, Obj, Cur) ||
-        !ReadTokenSequenceObject(Info, L, Cur, Info.Ctx.MetaTokenTy.withConst(),
-                                 Old) ||
+        !ReadTokenSequenceObject(Cur, Old) ||
         !MakeTokenSequenceValue(
-            Info, LT, AppendTokenSequenceData(Info.Ctx, Old, Toks), New) ||
+            LT, AppendTokenSequenceData(Info.Ctx, Old, Toks), New) ||
         !handleAssignment(Info, E, Obj, LT, New))
       return false;
     Obj.moveInto(Result);
     Done = true;
     return true;
   }
-  case OO_Plus: {
-    QualType RT = E->getType();
-    if (!RT->isStdMetaTokenSequenceType())
-      return true;
-    TokenSequenceData A, B;
-    if (!ReadTokenOperand(Info, L, A) || !ReadTokenOperand(Info, R, B) ||
-        !MakeTokenSequenceValue(
-            Info, RT, AppendTokenSequenceData(Info.Ctx, A, B), Result))
-      return false;
-    Done = true;
+  bool Add = OCE->getOperator() == OO_Plus &&
+             E->getType()->isStdMetaTokenSequenceType();
+  if (!Add && OCE->getOperator() != OO_EqualEqual)
     return true;
-  }
-  case OO_EqualEqual: {
-    TokenSequenceData A, B;
-    if (!ReadTokenOperand(Info, L, A) || !ReadTokenOperand(Info, R, B))
-      return false;
-    llvm::FoldingSetNodeID AID, BID;
-    APValue(A).Profile(AID);
-    APValue(B).Profile(BID);
-    Result = APValue(Info.Ctx.MakeIntValue(AID == BID, E->getType()));
-    Done = true;
-    return true;
-  }
-  default:
-    return true;
-  }
+
+  APValue LHS, RHS;
+  TokenSequenceData A, B;
+  if (!Evaluate(LHS, Info, L) || !Evaluate(RHS, Info, R) ||
+      !ReadTokenOperand(Info, L, LHS, A) || !ReadTokenOperand(Info, R, RHS, B))
+    return false;
+  Done = true;
+  if (Add)
+    return MakeTokenSequenceValue(
+        E->getType(), AppendTokenSequenceData(Info.Ctx, A, B), Result);
+  Result =
+      APValue(Info.Ctx.MakeIntValue(equalTokenSequences(A, B), E->getType()));
+  return true;
 }
 
 /// std::meta::token_sequence's accessors -- size, empty, data, begin, end,
 /// operator[], and subseq -- natively: the same results as the functions,
-/// without interpreting them. \p Done stays false (before anything is
-/// evaluated) for any other function, or an object not of the expected shape.
+/// without interpreting them. \p Done stays false for any other function.
 static bool TryNativeTokenSequenceMember(EvalInfo &Info, const CallExpr *E,
                                          const FunctionDecl *FD,
                                          const LValue &This,
@@ -10626,34 +10607,28 @@ static bool TryNativeTokenSequenceMember(EvalInfo &Info, const CallExpr *E,
   }
   if (Kind == Other)
     return true;
-  APValue Obj;
-  if (!handleLValueToRValueConversion(Info, E, ClassTy, This, Obj))
-    return false;
-  if (!Obj.isStruct() || Obj.getStructNumFields() != 1 ||
-      !Obj.getStructField(0).isTokenSequence())
-    return true;
-  TokenSequenceData TSD = Obj.getStructField(0).getTokenSequence();
 
-  auto ReadSize = [&](const Expr *A, uint64_t &V) {
-    APValue X;
-    if (!Evaluate(X, Info, A))
-      return false;
-    if (A->isGLValue()) {
-      LValue LV;
-      LV.setFrom(Info.Ctx, X);
-      if (!handleLValueToRValueConversion(Info, A, A->getType(), LV, X))
-        return false;
-    }
-    if (!X.isInt())
-      return false;
-    V = X.getInt().getZExtValue();
+  // This is already bound, but the arguments may still change its value.
+  unsigned NumArgs = Kind == Subseq ? 2 : Kind == Subscript ? 1 : 0;
+  if (Args.size() != NumArgs)
     return true;
-  };
-  QualType ElemTy = Info.Ctx.MetaTokenTy.withConst();
-  QualType PtrTy = Info.Ctx.getPointerType(ElemTy);
+  uint64_t Sizes[2] = {};
+  for (unsigned I = 0; I != NumArgs; ++I) {
+    APSInt V;
+    if (!EvaluateInteger(Args[I], V, Info))
+      return false;
+    Sizes[I] = V.getZExtValue();
+  }
+  APValue Obj;
+  TokenSequenceData TSD;
+  if (!handleLValueToRValueConversion(Info, E, ClassTy, This, Obj) ||
+      !ReadTokenSequenceObject(Obj, TSD))
+    return false;
+
   // A pointer to element I of the tokens' array (made once per array).
   auto ElementPtr = [&](uint64_t I, APValue &Out) {
-    Out = MaterializeTokens(Info.Ctx, TSD, PtrTy);
+    QualType ElemTy = Info.Ctx.MetaTokenTy.withConst();
+    Out = MaterializeTokens(Info.Ctx, TSD, Info.Ctx.getPointerType(ElemTy));
     if (I == 0)
       return true;
     LValue P;
@@ -10680,33 +10655,23 @@ static bool TryNativeTokenSequenceMember(EvalInfo &Info, const CallExpr *E,
     if (!ElementPtr(TSD.size(), Result))
       return false;
     break;
-  case Subscript: {
-    uint64_t I;
-    if (Args.size() != 1 || !ReadSize(Args[0], I))
-      return false;
-    if (I >= TSD.size()) {
+  case Subscript:
+    if (Sizes[0] >= TSD.size()) {
       Info.FFDiag(E, diag::note_constexpr_access_past_end) << AK_Read;
       return false;
     }
-    if (!ElementPtr(I, Result))
+    if (!ElementPtr(Sizes[0], Result))
       return false;
     break;
-  }
-  case Subseq: {
-    uint64_t Pos, N;
-    if (Args.size() != 2 || !ReadSize(Args[0], Pos) || !ReadSize(Args[1], N))
-      return false;
-    if (Pos > TSD.size()) {
+  case Subseq:
+    if (Sizes[0] > TSD.size()) {
       Info.FFDiag(E, diag::note_constexpr_access_past_end) << AK_Read;
       return false;
     }
-    N = std::min<uint64_t>(N, TSD.size() - Pos);
-    if (!MakeTokenSequenceValue(
-            Info, E->getType(),
-            TokenSequenceData(N ? TSD.data() + Pos : nullptr, N), Result))
+    if (!MakeTokenSequenceValue(E->getType(), TSD.subseq(Sizes[0], Sizes[1]),
+                                Result))
       return false;
     break;
-  }
   case Other:
     llvm_unreachable("handled above");
   }
@@ -10814,18 +10779,8 @@ bool ExprEvaluatorBase<Derived>::VisitCXXMetafunctionExpr(
     // The arguments are as written (often lvalues, e.g. a parameter); read
     // their values. (Not via Evaluator above: it insists on a constant
     // expression, which a pointer into a transient allocation is not.)
-    auto ReadArg = [&](const Expr *Arg, APValue &V) {
-      if (!::Evaluate(V, Info, Arg))
-        return false;
-      if (Arg->isGLValue()) {
-        LValue LV;
-        LV.setFrom(Info.Ctx, V);
-        return handleLValueToRValueConversion(Info, Arg, Arg->getType(), LV, V);
-      }
-      return true;
-    };
     APValue PtrVal;
-    if (!ReadArg(Args[0], PtrVal))
+    if (!EvaluateOperandAsRValue(Info, Args[0], PtrVal))
       return false;
     LValue Ptr;
     Ptr.setFrom(Info.Ctx, PtrVal);
@@ -10834,7 +10789,7 @@ bool ExprEvaluatorBase<Derived>::VisitCXXMetafunctionExpr(
     if (Metafn->getTokenArrayOp() == Metafunction::TokenArrayOp::Join) {
       // tokens_join(const token_sequence* p, size_t n): their concatenation.
       APValue NVal;
-      if (!ReadArg(Args[1], NVal))
+      if (!EvaluateOperandAsRValue(Info, Args[1], NVal))
         return false;
       TokenSequenceData Joined;
       if (!ReadTokenArray(Info, E, Ptr, ElemTy, NVal.getInt().getZExtValue(),
@@ -10846,7 +10801,7 @@ bool ExprEvaluatorBase<Derived>::VisitCXXMetafunctionExpr(
     // tokens_fill(token_sequence* p, token_sequence ts): write each token of
     // ts, as a single-token sequence, to p[0], p[1], ...; the count written.
     APValue TS;
-    if (!ReadArg(Args[1], TS) || !TS.isTokenSequence())
+    if (!EvaluateOperandAsRValue(Info, Args[1], TS) || !TS.isTokenSequence())
       return false;
     TokenSequenceData TSD = TS.getTokenSequence();
     for (size_t I = 0; I != TSD.size(); ++I) {
@@ -10868,18 +10823,9 @@ bool ExprEvaluatorBase<Derived>::VisitCXXMetafunctionExpr(
   // capacity) gives the count; with a non-null 'dst', it also writes the
   // reflections there (and 'capacity' must be that count).
   if (Metafn && Metafn->isMemberGather()) {
-    auto ReadArg = [&](const Expr *Arg, APValue &V) {
-      if (!::Evaluate(V, Info, Arg))
-        return false;
-      if (Arg->isGLValue()) {
-        LValue LV;
-        LV.setFrom(Info.Ctx, V);
-        return handleLValueToRValueConversion(Info, Arg, Arg->getType(), LV, V);
-      }
-      return true;
-    };
     APValue PtrVal, CapVal;
-    if (!ReadArg(Args[0], PtrVal) || !ReadArg(Args[5], CapVal))
+    if (!EvaluateOperandAsRValue(Info, Args[0], PtrVal) ||
+        !EvaluateOperandAsRValue(Info, Args[5], CapVal))
       return false;
     APValue Gathered;
     if (E->getImpl()(Gathered, Evaluator, Diagnoser, AllowInjection,
@@ -13092,8 +13038,7 @@ bool RecordExprEvaluator::VisitCXXTokenSequenceExpr(
   APValue TS;
   if (!EvaluateTokenLiteral(Info, E, TS) || !TS.isTokenSequence())
     return false;
-  if (!MakeTokenSequenceValue(Info, E->getType(), TS.getTokenSequence(),
-                              Result))
+  if (!MakeTokenSequenceValue(E->getType(), TS.getTokenSequence(), Result))
     return Error(E);
   return true;
 }
@@ -13109,8 +13054,7 @@ bool RecordExprEvaluator::VisitCastExpr(const CastExpr *E) {
     if (!Evaluate(TS, Info, E->getSubExpr()))
       return false;
     if (!TS.isTokenSequence() ||
-        !MakeTokenSequenceValue(Info, E->getType(), TS.getTokenSequence(),
-                                Result))
+        !MakeTokenSequenceValue(E->getType(), TS.getTokenSequence(), Result))
       return Error(E);
     return true;
   }
@@ -20900,13 +20844,16 @@ EvaluateComparisonBinaryOperator(EvalInfo &Info, const BinaryOperator *E,
       ((LHSTy->isTokenSequenceType() || LHSTy->isMetaTokenType()) &&
        (RHSTy->isTokenSequenceType() || RHSTy->isMetaTokenType()))) {
     APValue LHSValue, RHSValue;
+    if (!Evaluate(LHSValue, Info, E->getLHS()) ||
+        !Evaluate(RHSValue, Info, E->getRHS()))
+      return false;
+    if (LHSValue.isTokenSequence() && RHSValue.isTokenSequence()) {
+      bool Equal = equalTokenSequences(LHSValue.getTokenSequence(),
+                                       RHSValue.getTokenSequence());
+      return Success(Equal ? CmpResult::Equal : CmpResult::Unequal, E);
+    }
     llvm::FoldingSetNodeID LID, RID;
-    if (!Evaluate(LHSValue, Info, E->getLHS()))
-      return false;
     LHSValue.Profile(LID);
-
-    if (!Evaluate(RHSValue, Info, E->getRHS()))
-      return false;
     RHSValue.Profile(RID);
 
     if (LID == RID)
@@ -23197,36 +23144,10 @@ bool Expr::isConstexprErroneous(ArrayRef<PartialDiagnosticAt> Notes) {
   });
 }
 
-/// Evaluate \p SubExpr to an APValue rvalue. Sema is responsible for
-/// inserting any user-defined conversion to std::meta::info or
-/// std::meta::token_sequence at AST construction time, so this helper
-/// simply evaluates and applies lvalue-to-rvalue conversion if needed.
-// Evaluate an operand to its rvalue as a *subexpression* of the current
-// evaluation. (The file-level EvaluateAsRValue is a top-level entry point: it
-// ends with CheckMemoryLeaks, so calling it mid-evaluation reports every live
-// allocation -- e.g. a std::vector in the enclosing consteval function -- as a
-// leak.) All token-sequence and interpolation operands go through here.
-static bool EvaluateOperandAsRValue(EvalInfo &Info, const Expr *SubExpr,
+/// Evaluate a subexpression without the top-level EvaluateAsRValue leak
+/// check: the enclosing evaluation may still have live allocations.
+static bool EvaluateOperandAsRValue(EvalInfo &Info, const Expr *E,
                                     APValue &Result) {
-  if (!::Evaluate(Result, Info, SubExpr))
-    return false;
-  if (SubExpr->isGLValue()) {
-    LValue LV;
-    LV.setFrom(Info.Ctx, Result);
-    if (!handleLValueToRValueConversion(Info, SubExpr, SubExpr->getType(),
-                                        LV, Result))
-      return false;
-  }
-  return true;
-}
-
-/// Extract a string from an argument expression, appending to Result.
-/// Evaluate 'E', a subexpression of the expression being evaluated, as an
-/// rvalue. (Not the top-level EvaluateAsRValue: that also checks that the
-/// result is a constant expression and that no allocation is still live,
-/// which holds only once the whole evaluation is done.)
-static bool EvaluateSubexpressionAsRValue(EvalInfo &Info, const Expr *E,
-                                          APValue &Result) {
   if (!::Evaluate(Result, Info, E))
     return false;
   if (!E->isGLValue())
@@ -23236,7 +23157,7 @@ static bool EvaluateSubexpressionAsRValue(EvalInfo &Info, const Expr *E,
   return handleLValueToRValueConversion(Info, E, E->getType(), LV, Result);
 }
 
-/// Handles four cases:
+/// Extract a string from an argument expression, appending to Result.
 /// 1. User-defined string types with size()/data() (when SizeCall is provided)
 /// 2. String literals and pointers/arrays to char
 /// 3. Char types (appended as single character)
@@ -23273,7 +23194,7 @@ static bool ExtractStringFromArg(EvalInfo &Info, Expr *Arg,
   if (Arg->getType()->isCharType()) {
     // Char argument: append as single character.
     APValue Val;
-    if (!EvaluateSubexpressionAsRValue(Info, Arg, Val))
+    if (!EvaluateOperandAsRValue(Info, Arg, Val))
       return false;
     Result.push_back(static_cast<char>(Val.getInt().getExtValue()));
     return true;
@@ -23282,7 +23203,7 @@ static bool ExtractStringFromArg(EvalInfo &Info, Expr *Arg,
   if (Arg->getType()->isIntegralOrEnumerationType()) {
     // Integer argument: convert to decimal string.
     APValue Val;
-    if (!EvaluateSubexpressionAsRValue(Info, Arg, Val))
+    if (!EvaluateOperandAsRValue(Info, Arg, Val))
       return false;
     Val.getInt().toString(Result, 10);
     return true;
@@ -23313,7 +23234,7 @@ static bool ExtractStringFromArg(EvalInfo &Info, Expr *Arg,
       if (!EvaluateLValue(Arg, LV, Info))
         return false;
       LV.moveInto(Val);
-    } else if (!EvaluateSubexpressionAsRValue(Info, Arg, Val)) {
+    } else if (!EvaluateOperandAsRValue(Info, Arg, Val)) {
       return false;
     }
 
@@ -24163,7 +24084,8 @@ bool clang::InterpolateValueTokens(ASTContext &C, const Token &SrcTok,
       tok::TokenKind Kind = tokenKindForOverloadedOperator(OO);
       if (Kind == tok::unknown) {
         DiagID = diag::note_constexpr_macro_operator_not_token;
-        DiagArg = getOperatorSpelling(OO);
+        DiagArg = OO == OO_None ? toString(Val.getInt(), 10)
+                                : getOperatorSpelling(OO);
         return false;
       }
       Token Tok;
@@ -24171,6 +24093,8 @@ bool clang::InterpolateValueTokens(ASTContext &C, const Token &SrcTok,
       Tok.setKind(Kind);
       Tok.setLocation(SrcTok.getLocation());
       Tok.setLength(strlen(getOperatorSpelling(OO)));
+      if (const char *Keyword = tok::getKeywordSpelling(Kind))
+        Tok.setIdentifierInfo(&C.Idents.get(Keyword));
       if (SrcTok.hasLeadingSpace())
         Tok.setFlag(Token::LeadingSpace);
       NewTokens.push_back(Tok);
@@ -24297,43 +24221,21 @@ bool ReflectionEvaluator::VisitCXXTokenInterpolationListExpr(
 
 bool ReflectionEvaluator::VisitCXXTokenSequenceExpr(
     const CXXTokenSequenceExpr *E) {
-  APValue Refl(E->getValue());
+  if (!E->getNumInterpolationExprs())
+    return Success(E->getValue(), E);
 
-  // Resolve any interpolation expressions in the token sequence.
-  {
-    TokenSequenceData TSD = Refl.getTokenSequence();
-    bool HasInterpolations = false;
-    for (const Token &Tok : TSD) {
-      if (Tok.is(tok::annot_token_seq_expr)) {
-        HasInterpolations = true;
-        break;
-      }
-    }
-
-    if (HasInterpolations) {
-      // Build a new token array with interpolations resolved.
-      // Use a SmallVector since token sequence interpolation can change the
-      // number of tokens.
-      SmallVector<Token, 32> NewTokens;
-      NewTokens.reserve(TSD.size());
-      for (const Token &SrcTok : TSD) {
-        if (SrcTok.is(tok::annot_token_seq_expr)) {
-          if (!interpolateTokens(
-                  Info, SrcTok,
-                  static_cast<Expr *>(SrcTok.getAnnotationValue()), NewTokens))
-            return false;
-        } else {
-          NewTokens.push_back(SrcTok);
-        }
-      }
-
-      TokenSequenceData NewTSD =
-          CreateTokenSequenceData(Info.Ctx, NewTokens);
-      return Success(APValue(NewTSD), E);
-    }
+  TokenSequenceData TSD = E->getTokenSequence();
+  SmallVector<Token, 32> NewTokens;
+  NewTokens.reserve(TSD.size());
+  for (const Token &Tok : TSD) {
+    if (Tok.isNot(tok::annot_token_seq_expr))
+      NewTokens.push_back(Tok);
+    else if (!interpolateTokens(Info, Tok,
+                                static_cast<Expr *>(Tok.getAnnotationValue()),
+                                NewTokens))
+      return false;
   }
-
-  return Success(Refl, E);
+  return Success(APValue(CreateTokenSequenceData(Info.Ctx, NewTokens)), E);
 }
 
 static bool EvaluateTokenLiteral(EvalInfo &Info, const CXXTokenSequenceExpr *E,
@@ -24356,8 +24258,7 @@ bool ReflectionEvaluator::VisitCastExpr(const CastExpr *E) {
     return false;
   }
   TokenSequenceData TSD;
-  if (!ReadTokenSequenceObject(Info, E, Obj, Info.Ctx.MetaTokenTy.withConst(),
-                               TSD))
+  if (!ReadTokenSequenceObject(Obj, TSD))
     return Error(E);
   return Success(APValue(TSD), E);
 }
@@ -24416,75 +24317,52 @@ bool ReflectionEvaluator::VisitCXXBuiltinTokenizeExpr(
       return false;
   }
 
-  // Lex the string content into tokens.
-  // We use a raw lexer since we don't have a Preprocessor available here.
-  // The Lexer requires null-terminated input, so ensure the buffer is
-  // null-terminated.
-  Content.push_back('\0');
-  SmallVector<Token, 16> Tokens;
+  if (Content.empty())
+    return Success(APValue(TokenSequenceData()), E);
 
-  // Create a synthetic file buffer for the tokenized content. This ensures
-  // that AdvanceToTokenCharacter can correctly read the token's character
-  // data when reporting errors (e.g., invalid suffix on integer literal).
-  // Without this, the token locations would point to real source code that
-  // doesn't match the synthetic token content, causing inconsistent error
-  // caret positions.
+  // The source manager owns the nul-terminated spelling buffer, including
+  // the literal data. Use one expansion for the entire tokenize() call so
+  // diagnostics can recover both the call site and each token's spelling.
   SourceManager &SM = Info.Ctx.getSourceManager();
   std::unique_ptr<llvm::MemoryBuffer> Buffer =
       llvm::MemoryBuffer::getMemBufferCopy(Content, "<tokenize>");
   FileID FID = SM.createFileID(std::move(Buffer));
   SourceLocation BufStartLoc = SM.getLocForStartOfFile(FID);
 
+  SourceLocation Expansion = SM.createExpansionLoc(
+      BufStartLoc, E->getLParenLoc(), E->getLParenLoc(), Content.size());
   const char *BufStart = SM.getCharacterData(BufStartLoc);
-  const char *BufEnd = BufStart + Content.size() - 1;  // -1 for null terminator
+  Lexer RawLex(BufStartLoc, Info.Ctx.getLangOpts(), BufStart, BufStart,
+               BufStart + Content.size());
 
-  // The expansion location is the tokenize(...) call site. Errors will show
-  // "in expansion of tokenize at <source location>" while also showing the
-  // actual tokenized content.
-  SourceLocation ExpansionLoc = E->getLParenLoc();
-
-  Lexer RawLex(BufStartLoc, Info.Ctx.getLangOpts(),
-               BufStart, BufStart, BufEnd);
-
+  SmallVector<Token, 16> Tokens;
   Token Tok;
   while (true) {
     RawLex.LexFromRawLexer(Tok);
     if (Tok.is(tok::eof))
       break;
 
-    // Handle raw identifiers - we need to convert them to proper identifiers
-    // or keywords.
     if (Tok.is(tok::raw_identifier)) {
-      // Look up the identifier to see if it's a keyword.
-      IdentifierInfo &II = Info.Ctx.Idents.get(
-          StringRef(Tok.getRawIdentifier()));
+      // As in Preprocessor::LookUpIdentifierInfo, fold escaped newlines
+      // and expand universal character names before keyword lookup.
+      StringRef Name = Tok.getRawIdentifier();
+      std::string Cleaned;
+      SmallString<64> Expanded;
+      if (Tok.needsCleaning()) {
+        Cleaned = Lexer::getSpelling(Tok, SM, Info.Ctx.getLangOpts());
+        Name = Cleaned;
+      }
+      if (Tok.hasUCN()) {
+        expandUCNs(Expanded, Name);
+        Name = Expanded;
+      }
+      IdentifierInfo &II = Info.Ctx.Idents.get(Name);
       Tok.setKind(II.getTokenID());
       Tok.setIdentifierInfo(&II);
     }
 
-    // For literals, we need to store the literal data in ASTContext.
-    // The token's location already points into the synthetic buffer we
-    // created above, so AdvanceToTokenCharacter will work correctly.
-    // We allocate Len+1 bytes and null-terminate to ensure that
-    // NumericLiteralParser's check of *ThisTokEnd finds a non-pp-number
-    // character (the parser checks one byte past the token to verify
-    // the boundary).
-    if (Tok.isLiteral() && Tok.getLiteralData()) {
-      unsigned Len = Tok.getLength();
-      char *StoredData = new (Info.Ctx) char[Len + 1];
-      std::memcpy(StoredData, Tok.getLiteralData(), Len);
-      StoredData[Len] = '\0';
-      Tok.setLiteralData(StoredData);
-    }
-
-    // Create an expansion location that points back to the tokenize call.
-    // This makes errors show both the actual tokenized content (from the
-    // synthetic buffer) and the source location of the tokenize() call.
-    SourceLocation SpellingLoc = Tok.getLocation();
-    SourceLocation TokExpLoc = SM.createExpansionLoc(
-        SpellingLoc, ExpansionLoc, ExpansionLoc, Tok.getLength());
-    Tok.setLocation(TokExpLoc);
-
+    Tok.setLocation(
+        Expansion.getLocWithOffset(SM.getFileOffset(Tok.getLocation())));
     Tokens.push_back(Tok);
   }
 
@@ -24513,8 +24391,8 @@ bool ReflectionEvaluator::VisitBinaryOperator(const BinaryOperator *E) {
     return false;
   }
 
-  TokenSequenceData NewTSD =
-    CreateTokenSequenceData(Info.Ctx, LHSVal.getTokenSequence(), RHSVal.getTokenSequence());
+  TokenSequenceData NewTSD = AppendTokenSequenceData(
+      Info.Ctx, LHSVal.getTokenSequence(), RHSVal.getTokenSequence());
   return Success(APValue(NewTSD), E);
 }
 bool ReflectionEvaluator::VisitArraySubscriptExpr(
@@ -24541,8 +24419,7 @@ bool ReflectionEvaluator::VisitArraySubscriptExpr(
     return false;
   }
 
-  Token Toks[] = {TSD[Index.getZExtValue()]};
-  return Success(APValue(CreateTokenSequenceData(Info.Ctx, Toks)), E);
+  return Success(APValue(TSD.subseq(Index.getZExtValue(), 1)), E);
 }
 } // end anonymous namespace
 

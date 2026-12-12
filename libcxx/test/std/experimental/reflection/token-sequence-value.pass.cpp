@@ -93,6 +93,20 @@ consteval bool values() {
 }
 static_assert(values());
 
+// Native operations must read the object after evaluating the arguments,
+// even when another argument modifies the same sequence.
+static_assert([]() consteval {
+  token_sequence s = ^^{ a };
+  if (s[(s = ^^{ b }, 0)] != ^^{ b })
+    return false;
+  if (s.subseq(0, (s = ^^{ c d }, 2)) != ^^{ c d })
+    return false;
+  if (!(s == (s = ^^{ e })))
+    return false;
+  (s = ^^{ f }) += s;
+  return s == ^^{ f f };
+}());
+
 // Building one token at a time keeps every earlier copy intact.
 consteval bool snapshots() {
   token_sequence s;
@@ -124,6 +138,20 @@ consteval bool slice_then_append() {
   return head == ^^{ a b x } && s == ^^{ a b c };
 }
 static_assert(slice_then_append());
+
+// Iterators into a slice retain its original bounds and contents as the
+// sequence changes. Reconstructing a sequence from a subspan is a view.
+static_assert([]() consteval {
+  token_sequence s = ^^{ a b c d };
+  auto mid = s.subseq(1, 2);
+  auto first = mid.data();
+  auto last = mid.end();
+  token_sequence copy(std::span<const token>(first, last));
+  mid += ^^{ e };
+  s.remove_prefix(2);
+  return last - first == 2 && *first == ^^{ b } && first[1] == ^^{ c } &&
+         copy == ^^{ b c } && mid == ^^{ b c e } && s == ^^{ c d };
+}());
 
 // Splitting at top-level commas, by slicing.
 consteval auto split(token_sequence s) -> std::vector<token_sequence> {

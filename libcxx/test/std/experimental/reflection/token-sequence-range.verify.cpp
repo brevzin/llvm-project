@@ -27,6 +27,18 @@ constexpr std::meta::token negative = ts[-1];
 constexpr std::meta::token from_empty = (^^{ })[0];
 // expected-error@-1 {{constexpr variable 'from_empty' must be initialized by a constant expression}}
 
+// A slice's end is past the end even if the original sequence had more tokens.
+constexpr auto prefix = ts.subseq(0, 2);
+constexpr auto past_slice = *prefix.end();
+// expected-error@-1 {{constexpr variable 'past_slice' must be initialized by a constant expression}}
+
+constexpr auto too_many = []() consteval {
+  auto s = ts;
+  s.remove_suffix(s.size() + 1);
+  return s;
+}();
+// expected-error@-5 {{constexpr variable 'too_many' must be initialized by a constant expression}}
+
 // A token_sequence is a value: its elements are read-only. (Build a new
 // sequence with +=, +, and subseq.)
 consteval bool assign() {

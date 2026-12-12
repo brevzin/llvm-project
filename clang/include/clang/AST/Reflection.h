@@ -37,6 +37,7 @@ class ValueDecl;
 
 struct TagDataMemberSpec;
 struct FunctionDeclSpec;
+struct TokenSequenceStorage;
 
 /// \brief The kind of construct reflected.
 enum class ReflectionKind {
@@ -165,10 +166,15 @@ struct TokenSequenceData : public ArrayRef<Token> {
   TokenSequenceData() = default;
   TokenSequenceData(const Token *Data, size_t Length)
       : ArrayRef<Token>(Data, Length) {}
+
+  /// A view of at most Count tokens starting at Pos (which may equal size()).
+  TokenSequenceData subseq(size_t Pos, uint64_t Count) const;
 };
 
-/// Allocate token sequence storage in the ASTContext. Empty sequences are
-/// represented with an empty array.
+/// Token equality for operator== and subsequence search. Ignores whitespace
+/// and source locations, but not literal spellings or annotation values.
+bool equalTokenSequences(ArrayRef<Token> LHS, ArrayRef<Token> RHS);
+
 /// std::meta::operators enumerates the overloadable operators in a fixed
 /// order, with 0 meaning "no operator". These convert between that order and
 /// OverloadedOperatorKind.
@@ -191,12 +197,9 @@ OverloadedOperatorKind getOverloadedOperatorForTokenKind(tok::TokenKind Kind);
 /// deduced type's own sugar is kept when the placeholder is at the top level.
 QualType stripDeducedTypeSugar(const ASTContext &C, QualType T);
 
+/// Copy tokens into ASTContext storage.
 TokenSequenceData CreateTokenSequenceData(ASTContext &Ctx,
                                           ArrayRef<Token> Tokens);
-
-TokenSequenceData CreateTokenSequenceData(ASTContext &Ctx,
-                                          ArrayRef<Token> Tokens1,
-                                          ArrayRef<Token> Tokens2);
 
 /// \p LHS followed by \p RHS, for std::meta::token_sequence's += and +.
 /// Token arrays are immutable: an array is a view of a prefix of a buffer
@@ -222,8 +225,8 @@ inline TokenSequenceData CreateEmptyTokenSequenceData(ASTContext &Ctx) {
 /// getMaterializedTokens).
 APValue MaterializeTokens(ASTContext &C, TokenSequenceData TSD, QualType PtrTy);
 
-/// The tokens of an array made by MaterializeTokens, or null.
-const TokenSequenceData *getMaterializedTokens(const Decl *Storage);
+/// The tokens of an array made by MaterializeTokens, or an empty view.
+TokenSequenceData getMaterializedTokens(const Decl *Storage);
 
 /// Whether a type is one of the std::meta enumerations whose values
 /// interpolate into a token sequence as the token they name.

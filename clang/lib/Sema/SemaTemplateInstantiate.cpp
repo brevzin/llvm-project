@@ -2749,9 +2749,7 @@ TemplateInstantiator::TransformCXXTokenSequenceExpr(CXXTokenSequenceExpr *E) {
   // Interpolated expressions always need transforming: they may reference
   // local declarations of the template, which have been instantiated to new
   // declarations.
-  bool HasInterpolations = llvm::any_of(
-      TSD, [](const Token &Tok) { return Tok.is(tok::annot_token_seq_expr); });
-  if (Bindings.empty() && !HasInterpolations)
+  if (Bindings.empty() && !E->getNumInterpolationExprs())
     return RecordConsteval.RecordAndReturn(
         inherited::TransformCXXTokenSequenceExpr(E));
 

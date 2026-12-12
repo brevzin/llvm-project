@@ -2015,6 +2015,8 @@ CXXTokenSequenceExpr::CXXTokenSequenceExpr(EmptyShell Empty,
 }
 
 void CXXTokenSequenceExpr::initializeInterpolationExprs() {
+  if (!NumInterpolationExprs)
+    return;
   unsigned I = 0;
   for (const Token &Tok : TokSeq) {
     if (!Tok.is(tok::annot_token_seq_expr))

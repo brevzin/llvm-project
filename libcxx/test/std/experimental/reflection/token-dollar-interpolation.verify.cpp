@@ -17,6 +17,9 @@
 
 using namespace std::meta;
 
+constexpr auto invalid_op = ^^{ ${operators{}} };
+// expected-error@-1 {{constexpr variable 'invalid_op' must be initialized by a constant expression}}
+
 consteval token_sequence keyword() {
   return ^^{ $this }; // expected-error {{'$' interpolates a name, not the keyword 'this'; write '${this}'}}
 }

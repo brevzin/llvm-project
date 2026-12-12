@@ -64,12 +64,23 @@ static_assert(ts.find(token_sequence(), 3) == 3);
 static_assert(ts.find(token_sequence(), 7) == 7);
 static_assert(ts.find(token_sequence(), 8) == npos);
 
+// A value-initialized token represents no token, not an empty sequence.
+static_assert(ts.find(token{}) == npos);
+static_assert(ts.balanced_find(token{}) == npos);
+static_assert(ts.split_at(token{}).first == ts);
+static_assert(ts.split(token{}) == std::vector<token_sequence>{ts});
+
 // A digraph or alternative token is the same punctuator as its primary
 // spelling.
 static_assert((^^{ x <% y %> }).find(punctuator::left_brace) == 1);
 static_assert((^^{ x <% y %> }).find((^^{ { } })[1]) == 3);
 static_assert((^^{ a and b }).find(punctuator::ampersand_ampersand) == 1);
 static_assert((^^{ a && b }).find(^^{ and }) == 1);
+
+// A longer sequence matches by spelling, in either direction.
+static_assert((^^{ a && b }).find(^^{ and b }) == npos);
+static_assert((^^{ a and b }).find(^^{ && b }) == npos);
+static_assert((^^{ a and b }).find(^^{ and b }) == 1);
 
 // Annotation tokens (interpolated values) compare as tokens_equal does.
 constexpr int one = 1;
@@ -94,6 +105,11 @@ static_assert(nested.balanced_find(^^{ c }) == npos);
 static_assert(nested.balanced_find(punctuator::comma, 2) == 3);
 static_assert(nested.balanced_find(punctuator::comma, 4) == npos);
 static_assert(nested.balanced_find(^^{ h }, 2) == npos);
+
+// A mismatched closer also ends a balanced search. A macro can assemble
+// incomplete groups from separately captured tokens.
+static_assert(std::meta::tokenize("( ] ,").balanced_find(punctuator::comma) == npos);
+static_assert(std::meta::tokenize("[ ( ] ) ,").balanced_find(punctuator::comma) == npos);
 
 // Just after an opener, its closer.
 static_assert(nested.balanced_find(punctuator::right_paren, 2) == 5);
