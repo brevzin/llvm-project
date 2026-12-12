@@ -102,6 +102,8 @@ public:
   // initializing them.
   enum class TrivialAutoVarInitKind { Uninitialized, Zero, Pattern };
 
+  enum class MacroExpansionDumpKind { None, Final, All };
+
   enum SignedOverflowBehaviorTy {
     // Default C standard behavior.
     SOB_Undefined,

@@ -8502,7 +8502,8 @@ bool Sema::EvaluateMacroExpansion(Expr *Fn, FunctionDecl *Macro,
     return true;
   }
   Expansion = Result.getTokenSequence();
-  if (getLangOpts().DumpMacroExpansions)
+  if (getLangOpts().getDumpMacroExpansions() !=
+      LangOptions::MacroExpansionDumpKind::None)
     DumpTokenExpansion(Fn->getBeginLoc(),
                        "macro '" + Macro->getQualifiedNameAsString() + "'",
                        Expansion);
@@ -8663,21 +8664,116 @@ static void printFormattedExpansion(llvm::raw_ostream &OS, StringRef Text) {
   OS << '\n';
 }
 
+static void printTokenExpansion(const ASTContext &Context, SourceLocation Loc,
+                                StringRef Header, ArrayRef<Token> Tokens) {
+  llvm::raw_fd_ostream &OS = llvm::errs();
+  PresumedLoc PLoc = Context.getSourceManager().getPresumedLoc(Loc);
+  if (PLoc.isValid())
+    OS << PLoc.getFilename() << ":" << PLoc.getLine() << ":" << PLoc.getColumn()
+       << ": ";
+  OS << Header << ":\n";
+  TokenSequenceData TSD(Tokens.data(), Tokens.size());
+  printFormattedExpansion(OS, StringizeTokenSequence(Context, TSD));
+}
+
+Sema::TokenExpansionDump::TokenExpansionDump(Sema &S, SourceRange Invocation)
+    : S(S), Invocation(Invocation) {
+  if (S.getLangOpts().getDumpMacroExpansions() ==
+      LangOptions::MacroExpansionDumpKind::Final)
+    Parent = std::exchange(S.CurrentExpansionDump, this);
+}
+
 void Sema::DumpTokenExpansion(SourceLocation Loc, StringRef Header,
                               const TokenSequenceData &TSD) {
-  llvm::raw_fd_ostream &OS = llvm::errs();
-  PresumedLoc PLoc = SourceMgr.getPresumedLoc(Loc);
-  if (PLoc.isValid())
-    OS << PLoc.getFilename() << ":" << PLoc.getLine() << ":"
-       << PLoc.getColumn() << ": ";
-  OS << Header << ":\n";
-  printFormattedExpansion(OS, StringizeTokenSequence(Context, TSD));
+  if (auto *Dump = CurrentExpansionDump) {
+    Dump->Loc = Loc;
+    Dump->Header = Header;
+    Dump->Tokens.assign(TSD.begin(), TSD.end());
+  } else {
+    printTokenExpansion(Context, Loc, Header, TSD);
+  }
+}
+
+bool Sema::TokenExpansionDump::replaceInvocation(SourceRange Range,
+                                                 ArrayRef<Token> Replacement) {
+  // The parser relocates tokens from the macro body one level into the
+  // invocation, but leaves raw argument tokens at their original locations.
+  auto Find = [&](auto First, SourceLocation Loc) {
+    SourceLocation Spelling =
+        Loc.isMacroID() ? S.SourceMgr.getImmediateSpellingLoc(Loc) : Loc;
+    return std::find_if(First, Tokens.end(), [&](const Token &T) {
+      return T.getLocation() == Loc || T.getLocation() == Spelling;
+    });
+  };
+  auto Begin = Find(Tokens.begin(), Range.getBegin());
+  auto End = Find(Begin, Range.getEnd());
+  if (End == Tokens.end())
+    return false;
+
+  bool Space = Begin->hasLeadingSpace();
+  auto Pos = Tokens.erase(Begin, End + 1);
+  if (!Replacement.empty()) {
+    Pos = Tokens.insert(Pos, Replacement.begin(), Replacement.end());
+    Pos->setFlagValue(Token::LeadingSpace, Space);
+  }
+  return true;
+}
+
+Sema::TokenExpansionDump::~TokenExpansionDump() {
+  if (S.CurrentExpansionDump != this)
+    return;
+  S.CurrentExpansionDump = Parent;
+  if (Header.empty()) // No expansion, e.g. deferred to instantiation.
+    return;
+  // A statement invocation can turn out to be an expression macro.
+  while (Parent && Parent->Header.empty())
+    Parent = Parent->Parent;
+  // Dump injections and unrelated instantiations independently.
+  if (Parent && Invocation.isValid() &&
+      Parent->replaceInvocation(Invocation, Tokens))
+    return;
+  printTokenExpansion(S.Context, Loc, Header, Tokens);
+}
+
+// The dump replaces the whole expression, not just the name (or operator)
+// at which we locate diagnostics. See CXXOperatorCallExpr::getSourceRangeImpl.
+static SourceRange macroInvocationRange(Expr *Fn, FunctionDecl *Macro,
+                                        ArrayRef<Expr *> Args,
+                                        SourceLocation End) {
+  SourceLocation Begin = Fn->getBeginLoc();
+  if (Args.empty())
+    return {Begin, End};
+  OverloadedOperatorKind Op = Macro->getOverloadedOperator();
+  if (Op == OO_None) {
+    if (Macro->hasCXXExplicitFunctionObjectParameter()) {
+      // For p->m!(), ResolveMemberMacroInvocation binds the object as *p.
+      const Expr *Object = Args.front();
+      if (auto *U = dyn_cast<UnaryOperator>(Object);
+          U && U->getOpcode() == UO_Deref)
+        Object = U->getSubExpr();
+      Begin = Object->getBeginLoc();
+    }
+    return {Begin, End};
+  }
+  if (Op == OO_Arrow) // '->' still applies to the expansion.
+    return Args.front()->getSourceRange();
+  if (Op == OO_Call || Op == OO_Subscript)
+    return {Args.front()->getBeginLoc(), End};
+  if (Args.size() == 1)
+    return {Begin, Args.front()->getEndLoc()};
+  if (Op != OO_PlusPlus && Op != OO_MinusMinus)
+    End = Args.back()->getEndLoc();
+  return {Args.front()->getBeginLoc(), End};
 }
 
 ExprResult Sema::BuildExpressionMacroExpansion(
     Expr *Fn, FunctionDecl *Macro, SourceLocation LParenLoc,
     ArrayRef<Expr *> Args, SourceLocation RParenLoc,
     CallExpr::ADLCallKind UsesADL, llvm::function_ref<ExprResult()> Defer) {
+  SourceRange Invocation;
+  if (CurrentExpansionDump)
+    Invocation = macroInvocationRange(Fn, Macro, Args, RParenLoc);
+  TokenExpansionDump Dump(*this, Invocation);
   TokenSequenceData Expansion;
   bool Deferred = false;
   if (EvaluateMacroExpansion(Fn, Macro, LParenLoc, Args, RParenLoc, UsesADL,

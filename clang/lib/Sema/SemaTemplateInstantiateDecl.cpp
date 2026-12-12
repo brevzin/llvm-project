@@ -2580,6 +2580,7 @@ void Sema::InstantiateDeclMacroInvocation(
     ConstevalBlockDecl *D, const MultiLevelTemplateArgumentList &TemplateArgs) {
   CXXMacroInvocationExpr *E = D->getDeclMacroInvocation();
   assert(E && "not a declaration macro invocation");
+  TokenExpansionDump Dump(*this, E->getSourceRange());
   TokenSequenceData Expansion;
   if (SubstAndEvaluateMacroInvocation(E, TemplateArgs, Expansion) ||
       Expansion.empty())
@@ -7315,6 +7316,7 @@ expandDeferredMemInitMacro(Sema &S, CXXConstructorDecl *New,
                            CXXMacroInvocationExpr *E,
                            const MultiLevelTemplateArgumentList &TemplateArgs,
                            SmallVectorImpl<CXXCtorInitializer *> &Out) {
+  Sema::TokenExpansionDump Dump(S, E->getSourceRange());
   TokenSequenceData Expansion;
   if (S.SubstAndEvaluateMacroInvocation(E, TemplateArgs, Expansion))
     return true;

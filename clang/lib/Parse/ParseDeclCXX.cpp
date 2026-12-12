@@ -1304,7 +1304,14 @@ void Parser::ProcessTokenInjections(
   for (auto &Inj : Injections) {
     SourceLocation Loc = Inj.Loc;
     TokenSequenceData TSD = Inj.TSD;
-    if (getLangOpts().DumpMacroExpansions && !Inj.Invocation.isValid()) {
+    // Deferred macros and inject_members callbacks already have a dump
+    // scope. Only queue_injection starts a new one here.
+    std::optional<Sema::TokenExpansionDump> Dump;
+    if (getLangOpts().getDumpMacroExpansions() !=
+            LangOptions::MacroExpansionDumpKind::None &&
+        Inj.Invocation.isInvalid() &&
+        !(Inj.TargetDC && Inj.TargetDC->isRecord())) {
+      Dump.emplace(Actions);
       std::string Header = "queue_injection";
       if (const auto *ND = dyn_cast_or_null<NamedDecl>(Inj.TargetDC))
         Header += " into '" + ND->getQualifiedNameAsString() + "'";
@@ -4301,8 +4308,10 @@ void Parser::ParseCXXMemberSpecification(SourceLocation RecordLoc,
     // members start from the class's default access.
     if (getLangOpts().Reflection) {
       TokenSequenceData TSD;
-      for (unsigned I = 0;
-           Actions.EvaluateInjectMembersAnnotation(TagDecl, I, TSD); ++I) {
+      for (unsigned I = 0;; ++I) {
+        Sema::TokenExpansionDump Dump(Actions);
+        if (!Actions.EvaluateInjectMembersAnnotation(TagDecl, I, TSD))
+          break;
         if (TSD.empty())
           continue;
         SmallVector<Token, 16> Toks(TSD.begin(), TSD.end());

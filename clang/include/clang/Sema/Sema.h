@@ -16919,8 +16919,29 @@ public:
   /// levels of expansion unwinding from it do not each add a note.
   bool MacroExpansionDepthExceeded = false;
 
-  /// Dump a token-sequence macro expansion or injection to stderr when
-  /// -fdump-macro-expansions is enabled.
+  /// In final dump mode, keep the expansion open while parsing its tokens so
+  /// that nested invocations can replace their spelling in the parent's dump.
+  class TokenExpansionDump {
+    Sema &S;
+    TokenExpansionDump *Parent = nullptr;
+    SourceRange Invocation;
+    SourceLocation Loc;
+    std::string Header;
+    std::vector<Token> Tokens;
+
+    bool replaceInvocation(SourceRange Range, ArrayRef<Token> Replacement);
+    friend class Sema;
+
+  public:
+    explicit TokenExpansionDump(Sema &S, SourceRange Invocation = {});
+    ~TokenExpansionDump();
+    TokenExpansionDump(const TokenExpansionDump &) = delete;
+    TokenExpansionDump &operator=(const TokenExpansionDump &) = delete;
+  };
+  TokenExpansionDump *CurrentExpansionDump = nullptr;
+
+  /// Record a token-sequence expansion or injection, or print it immediately
+  /// for -fdump-macro-expansions=all.
   void DumpTokenExpansion(SourceLocation Loc, StringRef Header,
                           const TokenSequenceData &TSD);
 

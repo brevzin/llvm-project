@@ -794,6 +794,8 @@ Parser::DeclGroupPtrTy Parser::ParseDeclMacroInvocation(AccessSpecifier AS,
     ExpectAndConsumeSemi(diag::err_expected_semi_declaration);
   }
 
+  SourceRange Invocation(SS.isEmpty() ? NameLoc : SS.getBeginLoc(), EndLoc);
+  Sema::TokenExpansionDump Dump(Actions, Invocation);
   TokenSequenceData Expansion;
   if (Actions.ActOnDeclMacroInvocation(
           getCurScope(), SS, II, NameLoc, ExclaimLoc, T.getOpenLocation(), Args,
@@ -804,9 +806,7 @@ Parser::DeclGroupPtrTy Parser::ParseDeclMacroInvocation(AccessSpecifier AS,
   // Parse the expansion, followed by the invocation's ';', as declarations
   // at the current position, delimited by its own eof.
   SmallVector<Token, 16> Toks(Expansion.begin(), Expansion.end());
-  relocateExpansionTokens(PP.getSourceManager(), Toks,
-                          SourceRange(SS.isEmpty() ? NameLoc : SS.getBeginLoc(),
-                                      EndLoc));
+  relocateExpansionTokens(PP.getSourceManager(), Toks, Invocation);
   Toks.push_back(makeInvocationTerminator(SemiLoc));
   Token Eof;
   Eof.startToken();
@@ -1086,6 +1086,8 @@ StmtResult Parser::ParseStmtMacroInvocation(ParsedStmtContext StmtCtx) {
   bool InCompound =
       (StmtCtx & ParsedStmtContext::Compound) == ParsedStmtContext::Compound;
 
+  SourceRange Invocation(SS.isEmpty() ? NameLoc : SS.getBeginLoc(), EndLoc);
+  Sema::TokenExpansionDump Dump(Actions, Invocation);
   TokenSequenceData Expansion;
   StmtResult Result;
   if (Actions.ActOnStmtMacroInvocation(
@@ -1110,9 +1112,7 @@ StmtResult Parser::ParseStmtMacroInvocation(ParsedStmtContext StmtCtx) {
   // substatement, the statements are one compound statement, as if braced --
   // which is what C++ makes of a substatement anyway.
   SmallVector<Token, 16> Toks(Expansion.begin(), Expansion.end());
-  relocateExpansionTokens(PP.getSourceManager(), Toks,
-                          SourceRange(SS.isEmpty() ? NameLoc : SS.getBeginLoc(),
-                                      EndLoc));
+  relocateExpansionTokens(PP.getSourceManager(), Toks, Invocation);
   // An expansion that is a do-expression is an expression statement, as the
   // expression macro it typically comes from intends. At the start of a
   // statement 'do' would begin a do-while, so parenthesize it. (Knowing where
@@ -2056,6 +2056,8 @@ bool Parser::ParseMemInitMacroInvocation(
   if (T.consumeClose())
     return true;
 
+  SourceRange Invocation(StartLoc, T.getCloseLocation());
+  Sema::TokenExpansionDump Dump(Actions, Invocation);
   TokenSequenceData Expansion;
   bool Deferred = false;
   if (Actions.ActOnMemInitMacroInvocation(
@@ -2067,8 +2069,7 @@ bool Parser::ParseMemInitMacroInvocation(
   if (Deferred)
     return false;
 
-  return ParseMemInitMacroExpansion(ConstructorDecl, Expansion,
-                                    SourceRange(StartLoc, T.getCloseLocation()),
+  return ParseMemInitMacroExpansion(ConstructorDecl, Expansion, Invocation,
                                     MemInits);
 }
 

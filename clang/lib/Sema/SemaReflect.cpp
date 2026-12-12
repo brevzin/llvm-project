@@ -4418,7 +4418,9 @@ bool Sema::EvaluateInjectMembersAnnotation(Decl *TagDecl, unsigned Index,
     return true;
   }
   Out = ER.Val.getTokenSequence();
-  if (getLangOpts().DumpMacroExpansions && !Out.empty())
+  if (getLangOpts().getDumpMacroExpansions() !=
+          LangOptions::MacroExpansionDumpKind::None &&
+      !Out.empty())
     DumpTokenExpansion(Loc,
                        "inject_members into '" + RD->getQualifiedNameAsString() +
                            "'",

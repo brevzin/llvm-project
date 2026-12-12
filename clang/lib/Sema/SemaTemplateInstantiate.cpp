@@ -4124,8 +4124,10 @@ bool Sema::InstantiateClassImpl(
                                                           : AS_public;
     bool Injected = false;
     TokenSequenceData TSD;
-    for (unsigned I = 0;
-         EvaluateInjectMembersAnnotation(Instantiation, I, TSD); ++I) {
+    for (unsigned I = 0;; ++I) {
+      TokenExpansionDump Dump(*this);
+      if (!EvaluateInjectMembersAnnotation(Instantiation, I, TSD))
+        break;
       if (TSD.empty())
         continue;
       SmallVector<Expr::EvalStatus::TokenInjection, 1> Injs;
