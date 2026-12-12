@@ -107,13 +107,13 @@ namespace detail {
 
 struct item {
     enum kind_t { assoc, req, fn } kind;
-    token_sequence name;       // assoc: its name; fn: the function name ('f', 'operator()')
-    std::string_view logical;  // its name for generated entities ("call" for operator())
-    bool is_call = false;      // fn: is operator()
-    token_sequence decl;       // fn: raw declaration without body; req: the expression
-    info fn_decl{};            // fn: parsed declaration description
-    token_sequence body;       // fn: the body (with braces), if any
-    token_sequence dflt;       // assoc: default, if any
+    token_sequence name{};       // assoc: its name; fn: the function name ('f', 'operator()')
+    std::string_view logical{};  // its name for generated entities ("call" for operator())
+    bool is_call = false;        // fn: is operator()
+    token_sequence decl{};       // fn: raw declaration without body; req: the expression
+    info fn_decl{};              // fn: parsed declaration description
+    token_sequence body{};       // fn: the body (with braces), if any
+    token_sequence dflt{};       // assoc: default, if any
 };
 
 consteval auto parse(token_sequence ts, token_sequence head) -> std::vector<item> {
@@ -583,8 +583,8 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
     // Per-logical-name CPO operator() overloads (accumulated across overloads).
     std::vector<std::pair<std::string_view, token_sequence>> cpo_ops;
     auto add_cpo_op = [&](std::string_view logical, token_sequence op) {
-        for (auto& [name, ops] : cpo_ops) {
-            if (name == logical) {
+        for (auto& [cpo_name, ops] : cpo_ops) {
+            if (cpo_name == logical) {
                 ops += op;
                 return;
             }
@@ -688,10 +688,9 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         token_sequence cpo_head =
             is_template ? ^^{ template <class R> requires models<R, $head_args> }
                         : ^^{ template <models R> };
-        add_cpo_op(it.logical,
-            ^^{
+        add_cpo_op(it.logical, ^^{
                 $cpo_head
-                constexpr auto operator()($cpo_params) const -> $cpo_ret {
+                [[maybe_unused]] constexpr auto operator()($cpo_params) const -> $cpo_ret {
                     return $trait_inst::$dispatch($cpo_args);
                 }
             });
