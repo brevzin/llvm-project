@@ -3384,17 +3384,10 @@ bool display_string_of(APValue &Result, ASTContext &C, MetaActions &Meta,
   }
   case ReflectionKind::Template: {
     TemplateName TN = R.getReflectedTemplate();
-    if (const auto *TD = TN.getAsTemplateDecl()) {
-      if (const auto *FTD = dyn_cast<FunctionTemplateDecl>(TD)) {
-        if (FTD->getTemplatedDecl()->isOverloadedOperator()) {
-          Out = "operator template";
-          break;
-        }
-      }
+    if (const auto *TD = TN.getAsTemplateDecl())
       TD->printName(OS, Policy);
-    } else {
+    else
       TN.print(OS, Policy);
-    }
     break;
   }
   case ReflectionKind::Declaration: {

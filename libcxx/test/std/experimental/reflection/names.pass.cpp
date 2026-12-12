@@ -26,8 +26,7 @@ static_assert(!has_identifier(^^::));
 
 static_assert(!has_identifier(^^int));
 
-static_assert(u8display_string_of(std::meta::reflect_constant(3)) ==
-              u8"(value : int)");
+static_assert(u8display_string_of(std::meta::reflect_constant(3)) == u8"3");
 static_assert(display_string_of(std::meta::reflect_constant(3)) == "3");
 static_assert(u8display_string_of(^^int) == u8"int");
 static_assert(display_string_of(^^int) == "int");
@@ -207,7 +206,7 @@ static_assert(display_string_of(^^Cls::Alias) == "Alias");
 static_assert(display_string_of(^^Cls::mem) == "mem");
 static_assert(display_string_of(^^Cls::memfn) == "memfn");
 static_assert(display_string_of(^^Cls::sfn) == "sfn");
-static_assert(display_string_of(^^Cls::Inner) == "Inner");
+static_assert(display_string_of(^^Cls::Inner) == "Cls::Inner");
 static_assert(
     (members_of(^^Cls, ctx) |
          std::views::filter(std::meta::is_constructor) |
@@ -233,14 +232,14 @@ static_assert(
          std::views::filter(std::meta::is_template) |
          std::views::transform(std::meta::display_string_of) |
          std::ranges::to<std::vector>())[5] ==
-    "(conversion-function-template)");
+    "operator int");
 static_assert(display_string_of(^^Cls::TInner) == "TInner");
 static_assert(display_string_of(^^Cls::TMemFn) == "TMemFn");
 static_assert(display_string_of(^^Cls::TAlias) == "TAlias");
 static_assert(display_string_of(^^Cls::TSVar) == "TSVar");
-static_assert(display_string_of(^^Cls::Enum) == "Enum");
+static_assert(display_string_of(^^Cls::Enum) == "Cls::Enum");
 static_assert(display_string_of(^^Cls::Enum::B) == "B");
-static_assert(display_string_of(^^Cls::EnumCls) == "EnumCls");
+static_assert(display_string_of(^^Cls::EnumCls) == "Cls::EnumCls");
 static_assert(display_string_of(^^Cls::EnumCls::B) == "B");
 
 template <typename... Ts>
@@ -285,15 +284,15 @@ static_assert(identifier_of(^^myns::operator""_b) == "_b");
 static_assert(display_string_of(^^myns) == "myns");
 static_assert(display_string_of(^^myns::mem) == "mem");
 static_assert(display_string_of(^^myns::memfn) == "memfn");
-static_assert(display_string_of(^^myns::Cls) == "Cls");
+static_assert(display_string_of(^^myns::Cls) == "myns::Cls");
 static_assert(display_string_of(^^myns::TInner) == "TInner");
 static_assert(display_string_of(^^myns::TFn) == "TFn");
 static_assert(display_string_of(^^myns::TAlias) == "TAlias");
 static_assert(display_string_of(^^myns::TVar) == "TVar");
 static_assert(display_string_of(^^myns::Concept) == "Concept");
-static_assert(display_string_of(^^myns::Enum) == "Enum");
+static_assert(display_string_of(^^myns::Enum) == "myns::Enum");
 static_assert(display_string_of(^^myns::Enum::C) == "C");
-static_assert(display_string_of(^^myns::EnumCls) == "EnumCls");
+static_assert(display_string_of(^^myns::EnumCls) == "myns::EnumCls");
 static_assert(display_string_of(^^myns::EnumCls::C) == "C");
 static_assert(display_string_of(^^myns::operator""_a) == R"(operator""_a)");
 static_assert(display_string_of(^^myns::operator""_b) == R"(operator""_b)");
