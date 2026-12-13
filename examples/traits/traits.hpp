@@ -35,7 +35,8 @@
 //   Range::impl<T>                explicit conformance point to specialize
 //   Range::begin(r)               a customization point object per function
 //   Range::iterator<R>            an alias template per associated type
-//   Range::as(r)                  r viewed through the trait (static dispatch)
+//   Range::ref<R>                 a proxy borrowing an R through the trait
+//   Range::as(r)                  explicitly obtain that proxy (static dispatch)
 //   Range::dyn                    a type-erased reference to anything that
 //                                 conforms, for traits without associated
 //                                 types (dynamic dispatch)
@@ -79,6 +80,7 @@
 #include <algorithm>
 #include <array>
 #include <debugging>
+#include <memory>
 #include <meta>
 #include <optional>
 #include <span>
@@ -102,6 +104,17 @@ template <int I>
 struct _probe;  // distinct placeholder to detect which associated types are deducible
 
 namespace detail {
+
+// Preserve the object's constness, but copy an existing proxy rather than
+// borrowing the proxy itself. In particular, ref<ref<R>> is just ref<R>.
+template <template <class> class Ref, class T, class = std::remove_cvref_t<T>>
+struct ref_for {
+    using type = Ref<std::remove_reference_t<T>>;
+};
+template <template <class> class Ref, class T, class S>
+struct ref_for<Ref, T, Ref<S>> {
+    using type = Ref<S>;
+};
 
 // ------------------------------------------------------------- parsing ----
 
@@ -742,7 +755,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             via_member = ^^{ static_cast<O&&>(o)(static_cast<A&&>(a)...) };
         }
         token_sequence via_default = ^^{
-            ref<std::remove_reference_t<O>>{&o}.${ n("__default_") }(static_cast<A&&>(a)...)
+            ref<std::remove_reference_t<O>>{o}.${ n("__default_") }(static_cast<A&&>(a)...)
         };
 
         // __custom_f: the type's own implementation -- its impl, if it has one
@@ -869,8 +882,11 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         }
 
         $as_head
-        constexpr auto as(T& t) -> typename $trait_inst::template ref<T> {
-            return {&t};
+        using ref = typename ::traits::detail::ref_for<$trait_inst::template ref, T>::type;
+
+        $as_head
+        constexpr auto as(T& t) -> ref<${ comma_join({head_args, ^^{ T }}) }> {
+            return t;
         }
 
         $ns_aliases
@@ -913,6 +929,8 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
                 struct ref {
                     static_assert(::traits::detail::check_cached(__resolved<S>.error));
                     S* __p;
+                    constexpr ref(S& s) : __p(std::addressof(s)) {}
+                    ref(S&&) = delete;
                     $ref_assoc
                     $ref_members
                     $ref_defaults

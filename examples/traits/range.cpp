@@ -71,11 +71,12 @@ struct Range::impl<Matrix> {
 };
 static_assert(Range::models<Matrix>);
 
-// 5. generic code: a proxy that speaks only Range
-template <Range::models R>
-constexpr auto sum(R&& r) -> Range::value_type<R> {
-    Range::value_type<R> total{};
-    for (auto&& e : Range::as(r)) {  // range-for on the proxy
+// 5. P2481: the bound sees the original range, including const and array
+//    extent. The function takes the proxy by value and speaks only Range.
+template <class R : Range::ref<R>>
+constexpr auto sum(R r) -> typename R::value_type {
+    typename R::value_type total{};
+    for (auto&& e : r) {
         total += e;
     }
     return total;
@@ -83,13 +84,18 @@ constexpr auto sum(R&& r) -> Range::value_type<R> {
 
 constexpr int arr[] = {1, 2, 3, 4};
 static_assert(sum(arr) == 10);
+static_assert(sum(Range::as(arr)) == 10);
 static_assert(not Range::empty(arr));
+static_assert(std::same_as<Range::ref<V const&>::iterator, V::const_iterator>);
+static_assert(std::same_as<Range::ref<Range::ref<V> const&>, Range::ref<V>>);
+static_assert(not std::convertible_to<V, Range::ref<V const>>);
 
 int main() {
     V v = {1, 2, 3};
     assert(sum(v) == 6);
-    *Range::begin(v) = 10;
-    assert(v[0] == 10);
+    Range::ref<V> r = v;
+    *r.begin() = 10;
+    assert(*Range::begin(v) == 10);
 
     caching_view cv{&v};
     assert(sum(cv) == 15);
