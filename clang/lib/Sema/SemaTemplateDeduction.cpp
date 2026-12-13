@@ -1057,6 +1057,8 @@ public:
     return !FixedNumExpansions || *FixedNumExpansions > PackElements;
   }
 
+  unsigned getPackIndex() const { return PackElements; }
+
   /// Move to deducing the next element in each pack that is being deduced.
   void nextPackElement() {
     // Capture the deduced template arguments for each parameter pack expanded
@@ -3088,66 +3090,60 @@ static bool boundTakesPartInDeduction(Sema &S,
 /// ref-qualifiers if the deduced type is the bound or derived from it, or
 /// else, if the bound did not take part in deduction, the bound itself.
 ///
-/// Deduction from a call argument has already done this if the bound was
-/// known then; this handles a bound that named the parameter itself, or
-/// parameters deduced later or not at all (defaulted, say), and T deduced from
-/// somewhere other than the top level of a function parameter.
+/// For a dependent bound, direct call deductions are kept separate until now:
+/// different sources can produce the same template argument. Other deductions
+/// (e.g. T in box<T>) use the deduced type itself as the source.
 ///
 /// Outside a call (taking the address of a function template, matching a
 /// declaration or a partial specialization, ...), \p Arg is not rewritten: it
 /// must already be the bound, up to cv- and ref-qualifiers.
-///
-/// \returns true if deduction fails.
-static bool rebaseDeducedArgumentOntoBound(
+static TemplateDeductionResult rebaseDeducedArgumentOntoBound(
     Sema &S, NamedDecl *Template, TemplateParameterList *TemplateParams,
     TemplateTypeParmDecl *TTP, DeducedTemplateArgument &Arg,
     TemplateDeductionInfo &Info, Sema::CheckTemplateArgumentInfo &CTAI) {
-  // The bound may name the parameter itself, standing for what was deduced
-  // for it from the argument alone; so a pack's elements each have their own.
-  SmallVector<TemplateArgument, 8> Args(CTAI.SugaredConverted.begin(),
-                                        CTAI.SugaredConverted.end());
-  Args.push_back(Arg);
+  SmallVector<TemplateArgument, 4> Args(CTAI.SugaredConverted);
+  Args.emplace_back();
   bool Convertible = !boundTakesPartInDeduction(S, TemplateParams, TTP,
                                                 Info.getNumExplicitArgs());
   bool InCall =
       Info.getBoundHandling() == TemplateDeductionInfo::BoundHandling::Rebase;
-  bool Failed = false;
-  auto Rebase = [&](const TemplateArgument &A,
-                    UnsignedOrNone PackIndex) -> TemplateArgument {
-    if (A.getKind() != TemplateArgument::Type)
-      return A;
+  auto Rebase = [&](TemplateArgument A, QualType Source) -> TemplateArgument {
     QualType D = A.getAsType();
     if (D->isDependentType())
       return A;
+    // A pack element names only its own source in its bound.
+    TemplateArgument Self(Source);
+    UnsignedOrNone PackIndex = std::nullopt;
+    if (TTP->isParameterPack()) {
+      Args.back() = TemplateArgument(ArrayRef<TemplateArgument>(Self));
+      PackIndex = 0u;
+    } else {
+      Args.back() = Self;
+    }
     QualType U = S.SubstTypeParameterBound(TTP, Template, Args, PackIndex,
                                            Info.getLocation(),
                                            Template->getSourceRange());
-    if (U.isNull()) {
-      Failed = true;
-      return A;
-    }
+    if (U.isNull())
+      return {};
     if (U->isDependentType())
       return A;
     // A bound that substitutes to something that cannot be a bound.
     if (U->isReferenceType() || U.getCanonicalType().hasQualifiers()) {
       S.Diag(TTP->getLocation(), diag::err_template_param_bound_qualified)
           << (U->isReferenceType() ? 0 : 1) << U;
-      Failed = true;
-      return A;
+      return {};
     }
     if (!U->isObjectType()) {
       S.Diag(TTP->getLocation(), diag::err_template_param_bound_not_object)
           << U;
-      Failed = true;
-      return A;
+      return {};
     }
     if (!InCall) {
       if (S.Context.hasSameUnqualifiedType(D.getNonReferenceType(), U))
         return A;
       S.Diag(TTP->getLocation(), diag::err_template_arg_violates_bound)
           << D << U << TTP;
-      Failed = true;
-      return A;
+      return {};
     }
     if (S.isReferenceCompatibleWithBound(Info.getLocation(), D, U))
       return TemplateArgument(rebaseOntoBound(S.Context, D, U));
@@ -3155,28 +3151,46 @@ static bool rebaseDeducedArgumentOntoBound(
       return TemplateArgument(U);
     S.Diag(TTP->getLocation(), diag::err_deduced_arg_not_derived_from_bound)
         << D.getNonReferenceType().getUnqualifiedType() << U << TTP;
-    Failed = true;
-    return A;
+    return {};
   };
 
-  if (Arg.getKind() == TemplateArgument::Pack) {
-    SmallVector<TemplateArgument, 4> Elements;
-    for (auto [K, E] : llvm::enumerate(Arg.pack_elements())) {
-      Elements.push_back(Rebase(E, unsigned(K)));
-      if (Failed)
-        return true;
-    }
-    Arg = DeducedTemplateArgument(
-        TemplateArgument::CreatePackCopy(S.Context, Elements),
-        Arg.wasDeducedFromArrayBound());
-    return false;
+  SmallVector<TemplateArgument, 4> Elements;
+  if (Arg.getKind() == TemplateArgument::Pack)
+    Elements.append(Arg.pack_begin(), Arg.pack_end());
+  else
+    Elements.push_back(Arg);
+  for (auto &E : Elements) {
+    if (E.getKind() != TemplateArgument::Type)
+      continue;
+    E = Rebase(E, E.getAsType());
+    if (E.isNull())
+      return TemplateDeductionResult::SubstitutionFailure;
   }
 
-  TemplateArgument New = Rebase(Arg, std::nullopt);
-  if (Failed)
-    return true;
+  for (const auto &B : Info.BoundDeductions) {
+    if (B.Index != TTP->getIndex())
+      continue;
+    TemplateArgument New = Rebase(B.Deduced, B.Source);
+    if (New.isNull()) {
+      Arg = DeducedTemplateArgument(B.Source);
+      return TemplateDeductionResult::SubstitutionFailure;
+    }
+    auto &E = Elements[B.PackIndex.value_or(0)];
+    auto Merged = checkDeducedTemplateArguments(S.Context, E, New);
+    if (Merged.isNull()) {
+      Info.Param = TTP;
+      Info.FirstArg = E;
+      Info.SecondArg = New;
+      return TemplateDeductionResult::Inconsistent;
+    }
+    E = Merged;
+  }
+  TemplateArgument New =
+      TTP->isParameterPack()
+          ? TemplateArgument::CreatePackCopy(S.Context, Elements)
+          : Elements.front();
   Arg = DeducedTemplateArgument(New, Arg.wasDeducedFromArrayBound());
-  return false;
+  return TemplateDeductionResult::Success;
 }
 /// \param IsIncomplete When used, we only consider template parameters that
 /// were deduced, disregarding any default arguments. After the function
@@ -3202,7 +3216,9 @@ static TemplateDeductionResult ConvertDeducedTemplateArguments(
         return Result;
     }
 
-    if (!Deduced[I].isNull()) {
+    if (!Deduced[I].isNull() ||
+        llvm::any_of(Info.BoundDeductions,
+                     [I](const auto &B) { return B.Index == I; })) {
       if (I < NumAlreadyConverted) {
         // We may have had explicitly-specified template arguments for a
         // template parameter pack (that may or may not have been extended
@@ -3233,18 +3249,23 @@ static TemplateDeductionResult ConvertDeducedTemplateArguments(
           TTP && TTP->hasBound() &&
           Info.getBoundHandling() !=
               TemplateDeductionInfo::BoundHandling::Ignore &&
-          !CTAI.MatchingTTP &&
-          rebaseDeducedArgumentOntoBound(S, Template, TemplateParams, TTP,
-                                         Deduced[I], Info, CTAI)) {
-        // Say what was deduced for the parameter, which its bound may name.
-        SmallVector<TemplateArgument, 4> Sugared(CTAI.SugaredConverted),
-            Canonical(CTAI.CanonicalConverted);
-        Sugared.push_back(Deduced[I]);
-        Canonical.push_back(S.Context.getCanonicalTemplateArgument(Deduced[I]));
-        Info.Param = makeTemplateParameter(Param);
-        Info.reset(TemplateArgumentList::CreateCopy(S.Context, Sugared),
-                   TemplateArgumentList::CreateCopy(S.Context, Canonical));
-        return TemplateDeductionResult::SubstitutionFailure;
+          !CTAI.MatchingTTP) {
+        auto Result = rebaseDeducedArgumentOntoBound(
+            S, Template, TemplateParams, TTP, Deduced[I], Info, CTAI);
+        if (Result == TemplateDeductionResult::Inconsistent)
+          return Result;
+        if (Result == TemplateDeductionResult::SubstitutionFailure) {
+          // Show the source that failed substitution into the bound.
+          SmallVector<TemplateArgument, 4> Sugared(CTAI.SugaredConverted),
+              Canonical(CTAI.CanonicalConverted);
+          Sugared.push_back(Deduced[I]);
+          Canonical.push_back(
+              S.Context.getCanonicalTemplateArgument(Deduced[I]));
+          Info.Param = makeTemplateParameter(Param);
+          Info.reset(TemplateArgumentList::CreateCopy(S.Context, Sugared),
+                     TemplateArgumentList::CreateCopy(S.Context, Canonical));
+          return Result;
+        }
       }
 
       // We may have deduced this argument, so it still needs to be
@@ -4431,10 +4452,9 @@ ResolveOverloadForDeduction(Sema &S, TemplateParameterList *TemplateParams,
 /// Perform the adjustments to the parameter and argument types
 /// described in C++ [temp.deduct.call].
 ///
-/// \returns true if the caller should not attempt to perform any template
-/// argument deduction based on this P/A pair because the argument is an
-/// overloaded function set that could not be resolved.
-static bool AdjustFunctionParmAndArgTypesForDeduction(
+/// \returns the argument type after overload resolution but before the
+/// adjustments, or a null type if an overload set could not be resolved.
+static QualType AdjustFunctionParmAndArgTypesForDeduction(
     Sema &S, TemplateParameterList *TemplateParams, unsigned FirstInnerIndex,
     QualType &ParamType, QualType &ArgType,
     Expr::Classification ArgClassification, Expr *Arg, unsigned &TDF,
@@ -4459,9 +4479,10 @@ static bool AdjustFunctionParmAndArgTypesForDeduction(
     ArgType = ResolveOverloadForDeduction(S, TemplateParams, Arg, ParamType,
                                           ParamRefType != nullptr, FailedTSC);
     if (ArgType.isNull())
-      return true;
+      return {};
   }
 
+  QualType Unadjusted = ArgType;
   if (ParamRefType) {
     // If the argument has incomplete array type, try to complete its type.
     if (ArgType->isIncompleteArrayType()) {
@@ -4525,7 +4546,7 @@ static bool AdjustFunctionParmAndArgTypesForDeduction(
            ParamType->castAs<PointerType>()->getPointeeType())))
     TDF |= TDF_DerivedClass;
 
-  return false;
+  return Unadjusted;
 }
 
 static bool
@@ -4610,7 +4631,8 @@ static TemplateDeductionResult DeduceTemplateArgumentsFromCallArgument(
     SmallVectorImpl<DeducedTemplateArgument> &Deduced,
     SmallVectorImpl<Sema::OriginalCallArg> &OriginalCallArgs,
     bool DecomposedParam, unsigned ArgIdx, unsigned TDF,
-    TemplateSpecCandidateSet *FailedTSC = nullptr);
+    TemplateSpecCandidateSet *FailedTSC = nullptr,
+    std::optional<unsigned> PackIndex = std::nullopt);
 
 /// Attempt template argument deduction from an initializer list
 ///        deemed to be an argument in a function call.
@@ -4619,7 +4641,7 @@ static TemplateDeductionResult DeduceFromInitializerList(
     InitListExpr *ILE, TemplateDeductionInfo &Info,
     SmallVectorImpl<DeducedTemplateArgument> &Deduced,
     SmallVectorImpl<Sema::OriginalCallArg> &OriginalCallArgs, unsigned ArgIdx,
-    unsigned TDF) {
+    unsigned TDF, std::optional<unsigned> PackIndex) {
   // C++ [temp.deduct.call]p1: (CWG 1591)
   //   If removing references and cv-qualifiers from P gives
   //   std::initializer_list<P0> or P0[N] for some P0 and N and the argument is
@@ -4653,7 +4675,7 @@ static TemplateDeductionResult DeduceFromInitializerList(
       if (auto Result = DeduceTemplateArgumentsFromCallArgument(
               S, TemplateParams, 0, ElTy, E->getType(),
               E->Classify(S.getASTContext()), E, Info, Deduced,
-              OriginalCallArgs, true, ArgIdx, TDF);
+              OriginalCallArgs, true, ArgIdx, TDF, nullptr, PackIndex);
           Result != TemplateDeductionResult::Success)
         return Result;
     }
@@ -4694,15 +4716,13 @@ static TemplateDeductionResult DeduceTemplateArgumentsFromCallArgument(
     SmallVectorImpl<DeducedTemplateArgument> &Deduced,
     SmallVectorImpl<Sema::OriginalCallArg> &OriginalCallArgs,
     bool DecomposedParam, unsigned ArgIdx, unsigned TDF,
-    TemplateSpecCandidateSet *FailedTSC) {
+    TemplateSpecCandidateSet *FailedTSC, std::optional<unsigned> PackIndex) {
 
   QualType OrigParamType = ParamType;
-
-  //   If P is a reference type [...]
-  //   If P is a cv-qualified type [...]
-  if (AdjustFunctionParmAndArgTypesForDeduction(
-          S, TemplateParams, FirstInnerIndex, ParamType, ArgType,
-          ArgClassification, Arg, TDF, FailedTSC))
+  QualType OrigArgType = AdjustFunctionParmAndArgTypesForDeduction(
+      S, TemplateParams, FirstInnerIndex, ParamType, ArgType, ArgClassification,
+      Arg, TDF, FailedTSC);
+  if (OrigArgType.isNull())
     return TemplateDeductionResult::Success;
 
   // P2481: a bounded type parameter is deduced as if the parameter named the
@@ -4721,7 +4741,8 @@ static TemplateDeductionResult DeduceTemplateArgumentsFromCallArgument(
   if (InitListExpr *ILE = dyn_cast_if_present<InitListExpr>(Arg);
       ILE && !ArgIsBound)
     return DeduceFromInitializerList(S, TemplateParams, ParamType, ILE, Info,
-                                     Deduced, OriginalCallArgs, ArgIdx, TDF);
+                                     Deduced, OriginalCallArgs, ArgIdx, TDF,
+                                     PackIndex);
 
   //   [...] the deduction process attempts to find template argument values
   //   that will make the deduced A identical to A
@@ -4735,10 +4756,33 @@ static TemplateDeductionResult DeduceTemplateArgumentsFromCallArgument(
         Sema::OriginalCallArg(OrigParamType, DecomposedParam, ArgIdx, ArgType));
   if (BoundedParam)
     TDF |= TDF_BoundAlreadyDeduced;
-  return DeduceTemplateArgumentsByTypeMatch(
-      S, TemplateParams, ParamType, ArgType, Info, Deduced, TDF,
-      PartialOrderingKind::None, /*DeducedFromArrayBound=*/false,
-      /*HasDeducedAnyParam=*/nullptr);
+  auto Deduce = [&] {
+    return DeduceTemplateArgumentsByTypeMatch(
+        S, TemplateParams, ParamType, ArgType, Info, Deduced, TDF,
+        PartialOrderingKind::None, /*DeducedFromArrayBound=*/false,
+        /*HasDeducedAnyParam=*/nullptr);
+  };
+  if (!BoundedParam || !BoundedParam->getBound()->isDependentType() ||
+      Info.getBoundHandling() != TemplateDeductionInfo::BoundHandling::Rebase)
+    return Deduce();
+
+  // The bound sees what X&& would have deduced, before decay or cv removal.
+  // The actual parameter still determines which qualifiers survive rebasing.
+  // Don't compare this deduction with another one until both bounds are known.
+  unsigned I = BoundedParam->getIndex();
+  SaveAndRestore Saved(Deduced[I], DeducedTemplateArgument());
+  auto Result = Deduce();
+  if (Result == TemplateDeductionResult::Success && !Deduced[I].isNull()) {
+    QualType Source = OrigArgType;
+    if (Arg && Source->isIncompleteArrayType())
+      Source = S.getCompletedType(Arg);
+    if (ArgClassification.isLValue())
+      Source = S.Context.getLValueReferenceType(Source);
+    Info.BoundDeductions.push_back(
+        {I, BoundedParam->isParameterPack() ? PackIndex : std::nullopt, Source,
+         Deduced[I].getAsType()});
+  }
+  return Result;
 }
 
 TemplateDeductionResult Sema::DeduceTemplateArguments(
@@ -4826,7 +4870,9 @@ TemplateDeductionResult Sema::DeduceTemplateArguments(
 
   // Deduce an argument of type ParamType from an expression with index ArgIdx.
   auto DeduceCallArgument = [&](QualType ParamType, unsigned ArgIdx,
-                                bool ExplicitObjectArgument) {
+                                bool ExplicitObjectArgument,
+                                std::optional<unsigned> PackIndex =
+                                    std::nullopt) {
     // C++ [demp.deduct.call]p1: (DR1391)
     //   Template argument deduction is done by comparing each function template
     //   parameter that contains template-parameters that participate in
@@ -4848,7 +4894,7 @@ TemplateDeductionResult Sema::DeduceTemplateArguments(
         *this, TemplateParams, FirstInnerIndex, ParamType,
         Args[ArgIdx]->getType(), Args[ArgIdx]->Classify(getASTContext()),
         Args[ArgIdx], Info, Deduced, OriginalCallArgs, /*Decomposed*/ false,
-        ArgIdx, /*TDF*/ 0);
+        ArgIdx, /*TDF*/ 0, nullptr, PackIndex);
   };
 
   // Deduce template arguments from the function parameters.
@@ -4914,7 +4960,8 @@ TemplateDeductionResult Sema::DeduceTemplateArguments(
            PackScope.nextPackElement(), ++ArgIdx) {
         ParamTypesForArgChecking.push_back(ParamPattern);
         if (auto Result = DeduceCallArgument(ParamPattern, ArgIdx,
-                                             /*ExplicitObjectArgument=*/false);
+                                             /*ExplicitObjectArgument=*/false,
+                                             PackScope.getPackIndex());
             Result != TemplateDeductionResult::Success)
           return Result;
       }
@@ -4953,9 +5000,9 @@ TemplateDeductionResult Sema::DeduceTemplateArguments(
         unsigned PackArgEnd = ArgIdx + *ArgPosAfterSubstitution;
         for (; ArgIdx < PackArgEnd && ArgIdx < Args.size(); ArgIdx++) {
           ParamTypesForArgChecking.push_back(ParamPattern);
-          if (auto Result =
-                  DeduceCallArgument(ParamPattern, ArgIdx,
-                                     /*ExplicitObjectArgument=*/false);
+          if (auto Result = DeduceCallArgument(ParamPattern, ArgIdx,
+                                               /*ExplicitObjectArgument=*/false,
+                                               PackScope.getPackIndex());
               Result != TemplateDeductionResult::Success)
             return Result;
 

@@ -181,6 +181,11 @@ template <class T, class... Ts : T> list<Ts...> fwd(Ts &&...);
 int i;
 static_assert(same<decltype(fwd(i, 42)), list<int &, int>>);
 
+// The forwarding source is not used to deduce *other* parameters in a bound.
+template <class T, class... Ts : T> list<T, Ts...> values(Ts...);
+int a[3], b[5];
+static_assert(same<decltype(values(a, b)), list<int *, int *, int *>>);
+
 // P1219's other form, picking the type: a non-deduced context, so T comes
 // from its default or an explicit argument, and the elements convert.
 template <class T = int, class... Ts : std::type_identity_t<T>>
@@ -197,8 +202,8 @@ void diagnose() {
 } // namespace homogeneous_packs
 
 namespace self_reference {
-// A parameter is in scope in its own bound, where it names the type deduced
-// for it from the argument alone, in a non-deduced context.
+// In its own bound a parameter names the forwarding deduction from the
+// argument, even when the function parameter is by value.
 template <class T> struct vec {
   using value_type = T;
   T *data();
@@ -223,6 +228,38 @@ static_assert(same<decltype(f<view<int const>>(v)), view<int const>>);
 template <typename... Rs : view<value_t<Rs> const>> list<Rs...> g(Rs &&...);
 static_assert(same<decltype(g(v, vec<char>())),
                    list<view<int const>, view<char const>>>);
+
+// Different sources need only agree after rebasing.
+template <class R : view<value_t<R> const>> R both(R, R);
+template <class A, class B> concept can_both = requires(A a, B b) { both(a, b); };
+static_assert(same<decltype(both(v, view<int const>(v))), view<int const>>);
+static_assert(!can_both<vec<int>, vec<char>>);
+
+// Observe exactly what was substituted for R, independently of how R is
+// passed. In particular, neither arrays nor functions decay in the bound.
+template <class S, class Tag = void> struct proxy {
+  proxy(S &&);
+};
+template <class R : proxy<std::type_identity_t<R>>> R wrap(R);
+template <class R : proxy<std::type_identity_t<R>>> R cref(const R &);
+template <class... Rs : proxy<std::type_identity_t<Rs>>> list<Rs...> many(Rs...);
+const int arr[5] = {};
+const vec<int> cv{};
+template <class T> void fn(T);
+static_assert(same<decltype(wrap(arr)), proxy<const int (&)[5]>>);
+static_assert(same<decltype(wrap(fn<int>)), proxy<void (&)(int)>>);
+static_assert(same<decltype(wrap(cv)), proxy<const vec<int> &>>);
+static_assert(same<decltype(wrap(std::move(cv))), proxy<const vec<int>>>);
+static_assert(same<decltype(cref(v)), proxy<vec<int> &>>);
+static_assert(same<decltype(many(arr, v, vec<char>())),
+                   list<proxy<const int (&)[5]>, proxy<vec<int> &>,
+                        proxy<vec<char>>>>);
+
+// T comes from the second argument; U sees the rebased R, not its source.
+template <class T, class R : proxy<std::type_identity_t<R>, std::type_identity_t<T>>,
+          class U = R>
+U later(R, T);
+static_assert(same<decltype(later(arr, 0)), proxy<const int (&)[5], int>>);
 
 template <class E> struct Holder {
   template <typename R : view<value_t<R> const>> static R h(R);

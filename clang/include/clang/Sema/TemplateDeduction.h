@@ -271,6 +271,16 @@ public:
   //   otherwise deduced.
   bool AggregateDeductionCandidateHasMismatchedArity = false;
 
+  /// A direct call deduction whose bound still depends on template arguments.
+  /// Keep the forwarding source for substitution into the bound separate from
+  /// the ordinary deduction for the parameter, and combine only after rebasing.
+  struct BoundDeduction {
+    unsigned Index;
+    std::optional<unsigned> PackIndex;
+    QualType Source, Deduced;
+  };
+  SmallVector<BoundDeduction, 0> BoundDeductions;
+
   /// Information on packs that we're currently expanding.
   ///
   /// FIXME: This should be kept internal to SemaTemplateDeduction.
