@@ -3807,6 +3807,11 @@ public:
     body += tok;
   }
 
+  // true if nothing has been appended yet (empty sequences are skipped)
+  consteval auto empty() const -> bool {
+    return first;
+  }
+
   consteval operator token_sequence() const {
     return body;
   }
