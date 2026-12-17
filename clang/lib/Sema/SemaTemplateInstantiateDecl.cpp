@@ -2266,9 +2266,14 @@ Decl *TemplateDeclInstantiator::VisitVarDecl(VarDecl *D,
                                      StartingScope, InstantiatingVarTemplate);
   if (D->isNRVOVariable() && !Var->isInvalidDecl()) {
     QualType RT;
-    if (auto *F = dyn_cast<FunctionDecl>(DC))
+    // A variable in the body of an expansion statement has the
+    // ExpansionStmtDecl as its context; look through to the function.
+    DeclContext *FnDC = DC;
+    while (isa<ExpansionStmtDecl>(FnDC))
+      FnDC = FnDC->getParent();
+    if (auto *F = dyn_cast<FunctionDecl>(FnDC))
       RT = F->getReturnType();
-    else if (isa<BlockDecl>(DC))
+    else if (isa<BlockDecl>(FnDC))
       RT = cast<FunctionType>(SemaRef.getCurBlock()->FunctionType)
                ->getReturnType();
     else

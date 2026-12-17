@@ -21889,6 +21889,10 @@ bool Sema::tryCaptureVariable(
   while (DC->isRequiresExprBody() || isa<ExpansionStmtDecl>(DC))
     DC = DC->getParent();
 
+  DeclContext *CurNonExpansionContext = CurContext;
+  while (isa<ExpansionStmtDecl>(CurNonExpansionContext))
+    CurNonExpansionContext = CurNonExpansionContext->getParent();
+
   while (isa<ExpansionStmtDecl>(VarDC))
     VarDC = VarDC->getParent();
 
@@ -21986,8 +21990,11 @@ bool Sema::tryCaptureVariable(
       LSI = dyn_cast_or_null<LambdaScopeInfo>(
           FunctionScopes[FunctionScopesIndex]);
 
+    // The body of an expansion statement is still in the scope of the
+    // enclosing call operator, even though CurContext is the ExpansionStmtDecl.
     bool IsInScopeDeclarationContext =
-        !LSI || LSI->AfterParameterList || CurContext == LSI->CallOperator;
+        !LSI || LSI->AfterParameterList ||
+        CurNonExpansionContext == LSI->CallOperator;
 
     if (LSI && !LSI->AfterParameterList) {
       // This allows capturing parameters from a default value which does not

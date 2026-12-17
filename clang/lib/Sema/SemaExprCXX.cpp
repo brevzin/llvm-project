@@ -7719,7 +7719,7 @@ static void CheckIfAnyEnclosingLambdasMustCaptureAnyPotentialCaptures(
   assert(S.CurContext->isDependentContext());
 #ifndef NDEBUG
   DeclContext *DC = S.CurContext;
-  while (isa_and_nonnull<CapturedDecl>(DC))
+  while (isa_and_nonnull<CapturedDecl, ExpansionStmtDecl>(DC))
     DC = DC->getParent();
   assert(
       (CurrentLSI->CallOperator == DC || !CurrentLSI->AfterParameterList) &&
