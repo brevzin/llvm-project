@@ -4166,7 +4166,10 @@ bool type_of(APValue &Result, ASTContext &C, MetaActions &Meta,
   }
   case ReflectionKind::Declaration: {
     ValueDecl *VD = cast<ValueDecl>(RV.getReflectedDecl());
-    if (isa<CXXConstructorDecl, CXXDestructorDecl, BindingDecl>(VD))
+    // Extension: the type of a structured binding is its referenced type
+    // ([dcl.struct.bind]), i.e. what decltype gives for its name. The type of
+    // the lvalue it names is always remove_reference of that.
+    if (isa<CXXConstructorDecl, CXXDestructorDecl>(VD))
       return Diagnoser(Range.getBegin(), diag::metafn_cannot_query_property)
           << 0 << DescriptionOf(RV) << Range;
 

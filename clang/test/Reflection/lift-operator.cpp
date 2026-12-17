@@ -269,4 +269,11 @@ constexpr auto h = ^^:: != ^^int() && true;
   //expected-error@-1 {{after top level declarator}} \
   //expected-warning@-1 {{'&&' binds to reflection operand}}
 
+// No '&' was written, so nothing could have been meant as a binary operator.
+int ref_target;
+int &ref = ref_target;
+using IntRef = int &;
+constexpr bool i = ^^decltype(ref) == ^^int &;
+constexpr bool j = ^^IntRef != ^^int &;
+
 }  // namespace bb_clang_p2996_issue_11_regression_test

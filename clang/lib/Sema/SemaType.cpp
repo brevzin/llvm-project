@@ -10138,6 +10138,18 @@ QualType Sema::getDecltypeForExpr(Expr *E) {
     QualType T = VD->getType();
     return isa<TemplateParamObjectDecl>(VD) ? T.getUnqualifiedType() : T;
   }
+
+  //     - otherwise, if E is an unparenthesized splice-expression, decltype(E)
+  //       is the type of the entity, object, or value designated by the
+  //       splice-specifier of E;
+  if (const auto *SE = dyn_cast<CXXSpliceExpr>(IDExpr)) {
+    const Expr *Model = SE->getModel();
+    if (const auto *DRE = dyn_cast<DeclRefExpr>(Model))
+      return DRE->getDecl()->getType();
+    if (const auto *CE = dyn_cast<ConstantExpr>(Model))
+      if (const auto *OVE = dyn_cast<OpaqueValueExpr>(CE->getSubExpr()))
+        return OVE->getType();
+  }
   if (const auto *ME = dyn_cast<MemberExpr>(IDExpr)) {
     if (const auto *VD = ME->getMemberDecl())
       if (isa<FieldDecl>(VD) || isa<VarDecl>(VD))

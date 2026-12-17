@@ -382,29 +382,27 @@ ExprResult Parser::ParseCXXReflectExpression(SourceLocation OpLoc) {
     if (TR.isInvalid())
       return ExprError();
 
+    // Only a '&' or '&&' that was actually written at the end of the type-id
+    // could have been meant as a binary operator; a reference type that comes
+    // from, e.g., 'decltype(x)' or an alias does not.
+    TypeLoc TL =
+        cast<LocInfoType>(TR.get().get())->getTypeSourceInfo()->getTypeLoc();
     std::string refKind;
-    if (QualType QT = cast<LocInfoType>(TR.get().get())->getType();
-        QT->isLValueReferenceType()) {
-      refKind = "&";
-    } else if (QT->isRValueReferenceType()) {
-      refKind = "&&";
-    } else if (auto *FPT = dyn_cast<FunctionProtoType>(QT)) {
-      if (FPT->getRefQualifier() == RQ_LValue)
+    if (auto RTL = TL.getAsAdjusted<ReferenceTypeLoc>()) {
+      refKind = isa<LValueReferenceType>(RTL.getTypePtr()) ? "&" : "&&";
+    } else if (auto FTL = TL.getAsAdjusted<FunctionProtoTypeLoc>()) {
+      if (FTL.getTypePtr()->getRefQualifier() == RQ_LValue)
         refKind = "&";
-      else if (FPT->getRefQualifier() == RQ_RValue)
+      else if (FTL.getTypePtr()->getRefQualifier() == RQ_RValue)
         refKind = "&&";
     }
 
     if (!refKind.empty() &&
         !Tok.isOneOf(tok::r_paren, tok::greater, tok::greatergreater,
                      tok::comma, tok::r_brace, tok::r_square, tok::r_splice,
-                     tok::semi, tok::ellipsis, tok::colon, tok::question)) {
-      TypeLoc TL = cast<LocInfoType>(TR.get().get())
-          ->getTypeSourceInfo()->getTypeLoc();
-
+                     tok::semi, tok::ellipsis, tok::colon, tok::question))
       Diag(OperandLoc, diag::warn_meant_parenthesize_reflection)
-        << refKind << TL.getSourceRange();
-    }
+          << refKind << TL.getSourceRange();
 
     return RecordConstevalOnly.RecordAndReturn(
             Actions.ActOnCXXReflectExpr(OpLoc, TR));

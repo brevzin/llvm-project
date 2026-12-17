@@ -1792,7 +1792,11 @@ static QualType unwrapReflectedType(QualType QT) {
              RST && !RST->isDependentType())
       QT = RST->getUnderlyingType();
     else if (const auto *TST = dyn_cast<TemplateSpecializationType>(QT);
-             TST && !TST->isTypeAlias())
+             TST && (!TST->isTypeAlias() || UnwrapAliases ||
+                     isa_and_nonnull<BuiltinTemplateDecl>(
+                         TST->getTemplateName().getAsTemplateDecl())))
+      // Builtin templates (e.g., __type_pack_element) are modeled as aliases
+      // but are never aliases a user named.
       QT = TST->desugar();
     else if (const auto *DTST =
                  dyn_cast<DeducedTemplateSpecializationType>(QT))

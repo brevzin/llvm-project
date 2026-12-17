@@ -87,7 +87,7 @@ Expr *CreateRefToDecl(Sema &S, ValueDecl *D, SourceLocation ExprLoc) {
       ValueKind = VK_PRValue;
     else if (auto *MD = dyn_cast<CXXMethodDecl>(D); MD && !MD->isStatic())
       ValueKind = VK_PRValue;
-    else if (auto *RT = dyn_cast<ReferenceType>(QT)) {
+    else if (auto *RT = QT->getAs<ReferenceType>()) {
       QT = RT->getPointeeType();
       ValueKind = VK_LValue;
     }
