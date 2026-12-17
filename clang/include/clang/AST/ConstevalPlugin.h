@@ -108,7 +108,7 @@ struct ConstevalHostAPI {
 
   /// Report a consteval diagnostic (Kind: 0=print, 1=warning, 2=error).
   void (*report_diag)(uint32_t Kind, const char *Tag, size_t TagLen,
-                      const char *Msg, size_t MsgLen);
+                      const char *Msg, size_t MsgLen, uint64_t Token);
 
   /// Queue a token_sequence for injection (std::meta::queue_injection).
   void (*queue_injection)(uint64_t TargetNSHandle, uint64_t TokenSeqHandle);
@@ -211,6 +211,7 @@ struct ConstevalPluginFailure {
   /// The plugin called std::consteval_error (or the like): Tag and Message
   /// are what it gave.
   bool IsUserError = false;
+  SourceLocation UserErrorLoc;
   std::string Tag;
   /// Otherwise, what went wrong crossing into or out of the plugin; empty if
   /// Notes says it all.

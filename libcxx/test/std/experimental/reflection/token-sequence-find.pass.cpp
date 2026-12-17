@@ -75,7 +75,14 @@ static_assert(ts.split(token{}) == std::vector<token_sequence>{ts});
 static_assert((^^{ x <% y %> }).find(punctuator::left_brace) == 1);
 static_assert((^^{ x <% y %> }).find((^^{ { } })[1]) == 3);
 static_assert((^^{ a and b }).find(punctuator::ampersand_ampersand) == 1);
-static_assert((^^{ a && b }).find(^^{ and }) == 1);
+// Token and sequence arguments match by identity even for one punctuator.
+static_assert(^^{ a && b }.find(^^{ and }) == npos);
+static_assert(^^{ a and b }.find(^^{ && }[0]) == npos);
+static_assert(^^{ a and b }.balanced_find(^^{ && }) == npos);
+static_assert(^^{ a and b }.contains(^^{ and }));
+static_assert(!^^{ a and b }.contains(^^{ && }));
+static_assert(^^{ a and b }.split(^^{ && }).size() == 1);
+static_assert(^^{ a and b }.split(punctuator::ampersand_ampersand).size() == 2);
 
 // A longer sequence matches by spelling, in either direction.
 static_assert((^^{ a && b }).find(^^{ and b }) == npos);
@@ -219,6 +226,50 @@ consteval bool test_remove() {
   return true;
 }
 static_assert(test_remove());
+
+// ---------------------------------------------------------- consumption ---
+
+consteval bool consume() {
+  auto s = ^^{ a and b (c; d) ; ; e :: f };
+  if (s.consume_prefix(^^{ b }) || s.consume_prefix(^^{ }) ||
+      !s.consume_prefix(ts[0]) || s.consume_prefix(^^{ && }) ||
+      !s.consume_prefix(punctuator::ampersand_ampersand))
+    return false;
+  auto before = s.consume_until(punctuator::semicolon);
+  if (!before || *before != ^^{ b (c; d) })
+    return false;
+  auto empty = s.consume_until(^^{ ; }[0]);
+  if (!empty || !empty->empty())
+    return false;
+  if (s.consume_until(^^{ }) || s.consume_until(punctuator::comma) ||
+      s != ^^{ e :: f })
+    return false;
+  return s.consume_until(^^{ :: f }) == ^^{ e } && s.empty();
+}
+static_assert(consume());
+
+static_assert([]() consteval {
+  auto s = ^^{ std::pair<A, B>, c };
+  return s.consume_until(punctuator::comma, {.angles = true}) ==
+             ^^{ std::pair<A, B> } && s == ^^{ c };
+}());
+
+static_assert([]() consteval {
+  auto s = ^^{ { f(a, [b], {c}) } () [: x :] [y] tail };
+  if (s.consume_group(punctuator::left_square) ||
+      s.consume_group(punctuator::left_brace) != ^^{ f(a, [b], {c}) })
+    return false;
+  auto empty = s.consume_group(punctuator::left_paren);
+  return empty && empty->empty() &&
+         s.consume_group(punctuator::left_splice) == ^^{ x } &&
+         s.consume_group(punctuator::left_square) == ^^{ y } && s == ^^{ tail };
+}());
+
+static_assert([]() consteval {
+  auto s = std::meta::tokenize("( a [b) ]");
+  auto saved = s;
+  return !s.consume_group(punctuator::left_paren) && s == saved;
+}());
 
 // ----------------------------------------------- split / balanced_split ---
 

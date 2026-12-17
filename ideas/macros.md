@@ -301,9 +301,10 @@ suggest everything argument-dependent lookup finds.)
 
 ### Tokens
 
-For raw parameters the only additional surface is a token list plus
-classification: `tokens_of(ts)` returns each token of the sequence as its own
-`token_sequence`; `stringize` gives a token's spelling. A single token's
+A raw parameter is a `token_sequence`, a contiguous range of `token`.
+A token literal is a primary expression, so `^^{ a + b }.size()` is 3 and
+`^^{ a + b }[1]` is the `+` token. `stringize` gives a token's spelling.
+A single token's
 lexical category is `token_kind_of(tok) -> token_kind`, where `token_kind` is
 `{ identifier, keyword, literal, punctuator, annotation, unknown }`. All
 operators and punctuators collapse into `punctuator`; *which* one a token is
@@ -330,13 +331,9 @@ case punctuator::left_brace:
 }
 ```
 
-`unknown` covers empty and multi-token sequences. Classify by
-`token_kind_of`, not by `stringize` string-sniffing.
-To match a specific identifier, compare against `id(...)` directly
-(`tok == id("name")` — `id` produces a single-identifier-token
-`token_sequence`, the identifier sibling of `str_lit`; it originally
-returned an identifier *reflection*, a vestige removed once tokens became
-directly comparable). To *read* an identifier's spelling,
+A default-constructed `token` has kind `unknown`. To match a specific
+identifier, compare against `id(...)` directly (`tok == id("name")`).
+To *read* an identifier's spelling,
 `identifier_of(tok) -> string_view` (and `u8identifier_of`) is the token
 overload of P2996's accessor, with the same contract: anything other than a
 single identifier token is not a constant expression, so classify first.
@@ -350,6 +347,45 @@ interpolation of `token_sequence` values already exist. There are no grammar
 fragment parameters and no parser-combinator API; if a macro wants to treat
 raw tokens as an expression, that is a future `parse_expression(ts)`
 conversion, not something either of the motivating examples needs.
+
+### Consuming and joining fragments
+
+`find`, `split`, and their balanced and consuming counterparts use token
+identity for a `token` or `token_sequence` needle, and punctuator kind for
+a `punctuator` needle. For example:
+
+```cpp
+static_assert(^^{ a and b }.find(^^{ && }) == token_sequence::npos);
+static_assert(^^{ a and b }.find(punctuator::ampersand_ampersand) == 1);
+```
+
+The consuming operations update the sequence only on success. For instance,
+inside a macro parsing `requires predicate;`:
+
+```cpp
+auto start = ts.front();  // ts is nonempty
+if (ts.consume_prefix(^^{ requires })) {
+    auto predicate = ts.consume_until(punctuator::semicolon);
+    if (!predicate)
+        std::consteval_error_at(start, "missing ';' after requires");
+    // *predicate excludes the semicolon; ts starts after it.
+}
+```
+
+`consume_prefix` returns `bool`. `consume_until` skips nested groups like
+`balanced_find` and accepts the same `{.angles = true}` option. Neither
+consumes an empty pattern. `consume_group(punctuator::left_brace)` takes a
+whole leading `{...}` and returns its interior. It also accepts the openers
+of `()`, `[]`, and `[: :]`. Both extracting operations return
+`optional<token_sequence>`: an empty match succeeds, a missing delimiter
+returns `nullopt`. Use `source_location_of(tok)` to inspect a token's
+position or `std::consteval_error_at(tok, message)` to report an error there.
+
+Join a range of tokens or token sequences explicitly, using the separator as
+the receiver. `^^{}.join(parts)` concatenates the fragments, and
+`^^{ f(${^^{ , }.join(parts)}) }` inserts them as comma-separated arguments.
+Like `list_builder`, `join` skips empty fragments, so optional pieces don't
+leave stray separators.
 
 ## Interpolation and evaluation
 

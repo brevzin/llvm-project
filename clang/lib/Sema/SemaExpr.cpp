@@ -8488,15 +8488,22 @@ bool Sema::EvaluateMacroExpansion(Expr *Fn, FunctionDecl *Macro,
           << Macro;
       return true;
     }
-    // A std::consteval_error_str in the body is the macro explicitly
-    // declining to produce an expansion, not a bug in it.
-    bool Explicit = llvm::any_of(Notes, [](const PartialDiagnosticAt &PD) {
-      return PD.second.getDiagID() == diag::note_constexpr_message ||
-             PD.second.getDiagID() == diag::note_constexpr_message_tag;
-    });
-    Diag(LParenLoc, Explicit ? diag::err_macro_reported_error
-                             : diag::err_macro_evaluation_failed)
-        << Macro;
+    // consteval_error_at supplies its own primary diagnostic at the token.
+    // consteval_error_str supplies a note on the invocation instead.
+    unsigned Primary = diag::err_macro_evaluation_failed;
+    for (const PartialDiagnosticAt &PD : Notes) {
+      unsigned ID = PD.second.getDiagID();
+      if (ID == diag::err_constexpr_message ||
+          ID == diag::err_constexpr_message_tag) {
+        Primary = 0;
+        break;
+      }
+      if (ID == diag::note_constexpr_message ||
+          ID == diag::note_constexpr_message_tag)
+        Primary = diag::err_macro_reported_error;
+    }
+    if (Primary)
+      Diag(LParenLoc, Primary) << Macro;
     for (const PartialDiagnosticAt &PD : Notes)
       Diag(PD.first, PD.second);
     return true;

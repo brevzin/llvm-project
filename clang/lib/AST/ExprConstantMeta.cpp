@@ -3538,11 +3538,9 @@ bool tokens_find(APValue &Result, ASTContext &C, MetaActions &Meta,
       return DiagnoseReflectionKind(Diagnoser, Range, "a punctuator");
     Kind = K;
   } else if (Needle.isTokenSequence()) {
+    // Only a punctuator argument matches by kind. Even a one-token
+    // sequence matches by identity, like operator== and starts_with.
     Seq = Needle.getTokenSequence();
-    // A lone punctuator searches by kind (including alternative spellings).
-    // Longer sequences compare by content, just like operator==.
-    if (Seq.size() == 1 && tok::getPunctuatorSpelling(Seq.front().getKind()))
-      Kind = Seq.front().getKind();
   } else {
     return DiagnoseReflectionKind(Diagnoser, Range,
                                   "a token, token sequence, or punctuator");
@@ -4063,11 +4061,18 @@ bool source_location_of(APValue &Result, ASTContext &C, MetaActions &Meta,
                         EvalFn Evaluator, DiagFn Diagnoser, bool AllowInjection,
                         QualType ResultTy, SourceRange Range,
                         ArrayRef<Expr *> Args, Decl *ContainingDecl) {
-  assert(Args[0]->getType()->isReflectionType());
-
   APValue RV;
   if (!Evaluator(RV, Args[0], true))
     return true;
+
+  if (RV.isTokenSequence()) {
+    TokenSequenceData Toks = RV.getTokenSequence();
+    SourceLocation Loc =
+        Toks.empty() ? SourceLocation() : Toks.front().getLocation();
+    auto *SLE = new (C) SourceLocExpr(C, SourceLocIdentKind::SourceLocStruct,
+                                      ResultTy, Loc, SourceLocation(), nullptr);
+    return !Evaluator(Result, SLE, true);
+  }
 
   // An overload set's location is its first candidate's.
   if (RV.isReflectedOverloadSet())

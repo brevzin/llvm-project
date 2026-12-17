@@ -21,6 +21,14 @@
 #include <meta>
 
 
+constexpr auto tokens = ^^{ first
+  second };
+static_assert(source_location_of(tokens.front()).line() == __LINE__ - 2);
+static_assert(source_location_of(tokens[1]).column() == 3);
+static_assert(source_location_of(tokens.subseq(1)[0]).line() == __LINE__ - 3);
+static_assert(source_location_of(std::meta::token{}).line() == 0);
+static_assert(source_location_of(^^{ here }[0]).line() == __LINE__);
+
 constexpr std::source_location loc = std::source_location::current();
 constexpr std::source_location reflected_loc = source_location_of(^^loc);
 static_assert(std::string_view(reflected_loc.file_name()) == loc.file_name());

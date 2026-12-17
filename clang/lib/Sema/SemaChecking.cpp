@@ -215,15 +215,17 @@ static bool convertArgumentToType(Sema &S, Expr *&Value, QualType Ty) {
   return false;
 }
 
-/// Check that the first argument to __builtin_annotation is an integer
-/// and the second argument is a non-wide string literal.
-/// __builtin_constexpr_diag(kind, tag, tag_len, msg, msg_len): the engine
-/// behind std::constexpr_print_str / constexpr_warning_str /
+/// __builtin_constexpr_diag(kind, tag, tag_len, msg, msg_len [, token]): the
+/// engine behind std::constexpr_print_str / constexpr_warning_str /
 /// consteval_error_str (P2758). The strings arrive flattened as pointer and
 /// length; the message may be char or char8_t.
 static bool BuiltinConstexprDiag(Sema &S, CallExpr *TheCall) {
-  if (S.checkArgCount(TheCall, 5))
+  if (S.getLangOpts().Reflection && TheCall->getNumArgs() == 6) {
+    if (convertArgumentToType(S, TheCall->getArgs()[5], S.Context.MetaTokenTy))
+      return true;
+  } else if (S.checkArgCount(TheCall, 5)) {
     return true;
+  }
 
   // Custom type checking suppresses the default argument conversions; apply
   // them so string literals decay to pointers.
@@ -268,6 +270,8 @@ static bool BuiltinConstexprDiag(Sema &S, CallExpr *TheCall) {
   return false;
 }
 
+/// Check that the first argument to __builtin_annotation is an integer
+/// and the second argument is a non-wide string literal.
 static bool BuiltinAnnotation(Sema &S, CallExpr *TheCall) {
   if (S.checkArgCount(TheCall, 2))
     return true;

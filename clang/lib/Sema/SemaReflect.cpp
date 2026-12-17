@@ -4260,6 +4260,17 @@ bool Sema::NormalizeReflectConstantValue(QualType T, APValue &V,
   return false;
 }
 
+// consteval_error_str and consteval_error_at have already reported their
+// primary diagnostic. Do not diagnose the enclosing block a second time.
+static void diagnoseConstevalBlockFailure(Sema &S, SourceLocation Loc,
+                                          ArrayRef<PartialDiagnosticAt> Notes) {
+  if (Expr::isConstexprErroneous(Notes))
+    return;
+  S.Diag(Loc, diag::err_consteval_block_not_constexpr);
+  for (const auto &PD : Notes)
+    S.Diag(PD.first, PD.second);
+}
+
 Decl *Sema::BuildConstevalBlockDeclaration(SourceLocation ConstevalLoc,
                                            Expr *EvaluatingExpr) {
   Decl *Result = ConstevalBlockDecl::Create(Context, CurContext, ConstevalLoc,
@@ -4281,9 +4292,7 @@ Decl *Sema::BuildConstevalBlockDeclaration(SourceLocation ConstevalLoc,
 
     ConstantExprKind Kind = ConstantExprKind::PlainlyConstantEvaluated;
     if (!EvaluatingExpr->EvaluateAsConstantExpr(ER, Context, Kind, Result)) {
-      Diag(ConstevalLoc, diag::err_consteval_block_not_constexpr);
-      for (PartialDiagnosticAt PD : Diags)
-        Diag(PD.first, PD.second);
+      diagnoseConstevalBlockFailure(*this, ConstevalLoc, Diags);
     } else {
       // Collect any pending token injections from queue_injection calls.
       PendingInjections.append(ER.PendingInjections.begin(),
@@ -4420,9 +4429,7 @@ bool Sema::EvaluateInjectMembersAnnotation(Decl *TagDecl, unsigned Index,
   // array (the vector does not outlive the evaluation).
   Expr *ToEvaluate = ConvertToTokenArray(Call.get());
   if (!ToEvaluate->EvaluateAsConstantExpr(ER, Context, Kind, RD)) {
-    Diag(Loc, diag::err_consteval_block_not_constexpr);
-    for (auto &PD : Diags)
-      Diag(PD.first, PD.second);
+    diagnoseConstevalBlockFailure(*this, Loc, Diags);
     return true;
   }
   if (!ER.Val.isTokenSequence()) {
@@ -4552,9 +4559,7 @@ void Sema::HandleAnnotationOnComplete(Decl *TheDecl) {
 
     ConstantExprKind Kind = ConstantExprKind::PlainlyConstantEvaluated;
     if (!Call.get()->EvaluateAsConstantExpr(ER, Context, Kind, RD)) {
-      Diag(Loc, diag::err_consteval_block_not_constexpr);
-      for (auto &PD : Diags)
-        Diag(PD.first, PD.second);
+      diagnoseConstevalBlockFailure(*this, Loc, Diags);
       continue;
     }
 

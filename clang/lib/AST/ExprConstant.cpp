@@ -9327,16 +9327,31 @@ public:
 };
 } // namespace
 
+/// A macro's explicit error must participate in substitution failure. Defer
+/// it to Sema, using a primary diagnostic when the author selected a token
+/// and a note on the invocation diagnostic otherwise.
+static void recordConstevalError(EvalInfo &Info, SourceLocation CallLoc,
+                                 SourceLocation At, StringRef Tag,
+                                 StringRef Msg) {
+  bool Located = At.isValid() && Info.EvaluatingMacroBody;
+  SourceLocation Loc = At.isValid() ? At : CallLoc;
+  if (Tag.empty())
+    Info.FFDiag(Loc, Located ? diag::err_constexpr_message
+                             : diag::note_constexpr_message)
+        << Msg;
+  else
+    Info.FFDiag(Loc, Located ? diag::err_constexpr_message_tag
+                             : diag::note_constexpr_message_tag)
+        << Tag << Msg;
+}
+
 /// Say why the call to \p FD, which a plugin defines, failed.
 static void DiagnosePluginFailure(EvalInfo &Info, SourceLocation Loc,
                                   const FunctionDecl *FD,
                                   const ConstevalPluginFailure &Failure) {
   if (Failure.IsUserError) {
-    if (Failure.Tag.empty())
-      Info.FFDiag(Loc, diag::note_constexpr_message) << Failure.Message;
-    else
-      Info.FFDiag(Loc, diag::note_constexpr_message_tag)
-          << Failure.Tag << Failure.Message;
+    recordConstevalError(Info, Loc, Failure.UserErrorLoc, Failure.Tag,
+                         Failure.Message);
     return;
   }
   Info.FFDiag(Loc, diag::note_consteval_plugin_failed)
@@ -22927,7 +22942,8 @@ static bool readConstexprDiagString(EvalInfo &Info, const Expr *PtrE,
 /// invocation is an invalid expression (observable through a
 /// requires-expression during substitution).
 static bool EvaluateBuiltinConstexprDiag(EvalInfo &Info, const CallExpr *E) {
-  assert(E->getNumArgs() == 5 && "Sema checks the arity");
+  assert((E->getNumArgs() == 5 || E->getNumArgs() == 6) &&
+         "Sema checks the arity");
   if (Info.ConstexprErroneous)
     return false;
 
@@ -22951,14 +22967,18 @@ static bool EvaluateBuiltinConstexprDiag(EvalInfo &Info, const CallExpr *E) {
       return false;
     }
 
-  // Explicit failure of an expression macro: record the message as the
-  // reason the evaluation failed and produce no expansion.
+  SourceLocation At;
+  if (E->getNumArgs() == 6) {
+    APValue V;
+    if (!EvaluateOperandAsRValue(Info, E->getArg(5), V))
+      return false;
+    TokenSequenceData Tokens = V.getTokenSequence();
+    if (!Tokens.empty())
+      At = Tokens.front().getLocation();
+  }
+
   if (Kind == 2 && Info.EvaluatingMacroBody) {
-    if (Tag.empty())
-      Info.FFDiag(E, diag::note_constexpr_message) << Msg.str();
-    else
-      Info.FFDiag(E, diag::note_constexpr_message_tag) << Tag.str()
-                                                       << Msg.str();
+    recordConstevalError(Info, E->getExprLoc(), At, Tag, Msg);
     return false;
   }
 
@@ -22986,6 +23006,8 @@ static bool EvaluateBuiltinConstexprDiag(EvalInfo &Info, const CallExpr *E) {
   for (const CallStackFrame *F = Info.CurrentCall;
        F && Loc.isValid() && SM.isInSystemHeader(Loc); F = F->Caller)
     Loc = F->getCallRange().getBegin();
+  if (At.isValid())
+    Loc = At;
   // A print is a free-standing note; make sure it is not suppressed as a
   // note trailing an ignored diagnostic.
   if (Kind == 0)

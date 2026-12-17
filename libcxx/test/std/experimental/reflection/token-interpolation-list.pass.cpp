@@ -19,8 +19,10 @@
 // language; a '...' outside it is always a token.
 
 #include <meta>
+#include <array>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace std::meta;
 
@@ -28,6 +30,23 @@ constexpr int sum() { return 0; }
 template <class... T> constexpr int sum(int a, T... t) { return a + sum(t...); }
 constexpr int count() { return 0; }
 template <class... T> constexpr int count(T...) { return sizeof...(T); }
+
+// A range of fragments is one interpolated value unless explicitly joined.
+constexpr std::array fragments = {^^{ a }, ^^{ b }};
+static_assert(^^{ $fragments }.size() == 1);
+static_assert(^^{ ${fragments; ^^{ , }} }.size() == 1);
+static_assert(^^{ , }.join(fragments) == ^^{ a, b });
+
+// Like list_builder, join skips empty fragments without emitting separators.
+static_assert(^^{ , }.join({}).empty());
+static_assert(^^{ , }.join({^^{}, ^^{ a }, ^^{}, ^^{ b }, ^^{}}) == ^^{ a, b });
+static_assert(^^{}.join({^^{ a }, ^^{ b }}) == ^^{ a b });
+static_assert(^^{ + }.join(^^{ a b c }) == ^^{ a + b + c });
+
+static_assert([]() consteval {
+  std::vector<token_sequence> parts = {^^{ a }, ^^{}, ^^{ b }};
+  return ^^{ f(${^^{ , }.join(parts)}) } == ^^{ f(a, b) };
+}());
 
 // A pack of raw arguments, comma-separated by default.
 __macro sum_of(token_sequence... xs) { return ^^{ sum(\(xs...)) }; }

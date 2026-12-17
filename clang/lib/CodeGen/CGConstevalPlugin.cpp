@@ -481,8 +481,9 @@ llvm::Value *CodeGenFunction::EmitConstevalPluginTokens(TokenSequenceData TSD) {
       EmitConstevalPluginUnsupported(
           Tok.getLocation(), "this token cannot be part of a token sequence "
                              "in a consteval plugin yet");
-    } else if (Tok.is(tok::identifier) && Tok.getIdentifierInfo()) {
-      StringRef Name = Tok.getIdentifierInfo()->getName();
+    } else if (const auto *II = Tok.getIdentifierInfo()) {
+      // Preserve alternative operator spellings, e.g. 'and' versus '&&'.
+      StringRef Name = II->getName();
       TextPtr = CGM.GetAddrOfConstantCString(Name.str()).getPointer();
       TextLen = Name.size();
     } else if (Tok.isLiteral() && Tok.getLiteralData()) {
@@ -696,9 +697,13 @@ void CodeGenFunction::EmitConstevalPluginDiag(const CallExpr *E) {
   llvm::Value *MsgPtr = EmitPtr(E->getArg(3));
   llvm::Value *MsgLen = Builder.CreateZExtOrTrunc(EmitScalarExpr(E->getArg(4)), I64);
 
+  llvm::Value *At = E->getNumArgs() == 6
+                        ? emitTokenSeqHandle(*this, E->getArg(5))
+                        : Builder.getInt64(0);
   llvm::Value *FnPtr = loadHostField(*this, CEHF_ReportDiag);
-  auto *FTy = llvm::FunctionType::get(VoidTy, {I32, PtrTy, I64, PtrTy, I64}, false);
-  Builder.CreateCall(FTy, FnPtr, {Kind, TagPtr, TagLen, MsgPtr, MsgLen});
+  auto *FTy = llvm::FunctionType::get(
+      VoidTy, {I32, PtrTy, I64, PtrTy, I64, I64}, false);
+  Builder.CreateCall(FTy, FnPtr, {Kind, TagPtr, TagLen, MsgPtr, MsgLen, At});
 }
 
 bool CodeGenFunction::isConstevalPluginMetaConstant(const VarDecl *VD) {

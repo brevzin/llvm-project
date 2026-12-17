@@ -50,6 +50,7 @@ consteval auto decays_to(info t, info d) -> bool;
 consteval auto is_small(info t) -> bool;
 consteval auto text_of(info t) -> std::string_view;
 consteval auto token_range(info t) -> bool;
+consteval auto check_tokens(std::meta::token_sequence ts) -> int;
 consteval auto type_of_type(info t) -> info;
 consteval auto static_name(info r) -> const char*;
 consteval auto getters(info cls) -> void;
@@ -97,6 +98,12 @@ consteval auto token_range(info t) -> bool {
          tokens[1] == ^^{ * } && tokens.find(std::meta::token{}) == tokens.npos;
 }
 
+consteval auto check_tokens(std::meta::token_sequence ts) -> int {
+  if (ts.find(^^{ and }) != ts.npos)
+    std::consteval_error_at(ts.front(), "unexpected alternative operator");
+  return 1;
+}
+
 consteval auto type_of_type(info t) -> info { return type_of(t); }
 
 consteval auto static_name(info r) -> const char* {
@@ -139,6 +146,10 @@ static_assert(is_small(^^int) && !is_small(^^Point));
 
 static_assert(text_of(^^Point) == "static Point* p = nullptr;");
 static_assert(token_range(^^Point));
+static_assert(check_tokens(^^{ && }) == 1);
+constexpr int bad_token = check_tokens(^^{ // expected-error {{must be initialized by a constant expression}}
+  and // expected-note {{constexpr message: unexpected alternative operator}}
+});
 
 struct Getters {
   consteval { getters(^^Point); }

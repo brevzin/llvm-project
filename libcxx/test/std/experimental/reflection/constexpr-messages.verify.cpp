@@ -88,6 +88,32 @@ constexpr bool bad_tag() {
   return true;
 }
 
+// A token carries its own location through slices and macro parameters.
+constexpr auto input = ^^{ first
+  second // expected-error {{constexpr message: bad second token}}
+};
+consteval { std::consteval_error_at(input.subseq(1).front(), u8"bad second token"); }
+
+__macro require_name(std::meta::token_sequence tokens) { // expected-note {{in call to}}
+  if (!is_identifier(tokens[1]))
+    std::consteval_error_at(tokens[1], "expected a name");
+  return ^^{ 1 };
+}
+constexpr int good_name = require_name!(first name);
+int bad_name = require_name!(first
+    123); // expected-error {{constexpr message: expected a name}}
+
+// A located error still participates in substitution failure.
+template <class T>
+__macro accepts_int(T&& x, std::meta::token_sequence where) {
+  if constexpr (!std::is_same_v<std::remove_cvref_t<T>, int>)
+    std::consteval_error_at(where.front(), "expected int");
+  return ^^{ $x };
+}
+template <class T>
+concept accepted = requires(T t) { accepts_int!(t, here); };
+static_assert(accepted<int> && !accepted<double>);
+
 // --- explicit failure in an expression macro ------------------------------
 
 template <class T>

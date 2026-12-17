@@ -130,10 +130,11 @@ struct item {
 };
 
 consteval auto parse(token_sequence ts, token_sequence head) -> std::vector<item> {
-    // strip the enclosing braces
-    if (ts.starts_with(punctuator::left_brace)) {
-        ts.remove_prefix(1);
-        ts.remove_suffix(1);
+    if (auto body = ts.consume_group(punctuator::left_brace)) {
+        if (!ts.empty()) {
+            std::consteval_error_at(ts.front(), "unexpected tokens after trait body");
+        }
+        ts = *body;
     }
 
     std::meta::list_builder scope(^^{ , });
@@ -141,32 +142,39 @@ consteval auto parse(token_sequence ts, token_sequence head) -> std::vector<item
 
     std::vector<item> items;
     while (!ts.empty()) {
-        if (ts[0] == ^^{ typename }) {
-            size_t semi = ts.balanced_find(punctuator::semicolon);
-            if (semi == ts.npos) {
-                std::consteval_error_str("trait", "missing ';' after associated type");
+        auto start = ts.front();
+        if (ts.consume_prefix(^^{ typename })) {
+            auto toks = ts.consume_until(punctuator::semicolon);
+            if (!toks) {
+                std::consteval_error_at(start, "missing ';' after associated type");
             }
-            auto toks = ts.subseq(1, semi - 1);
+            if (toks->empty() || !is_identifier(toks->front())) {
+                std::consteval_error_at(
+                    toks->empty() ? start : toks->front(), "expected an associated type name");
+            }
             item it{.kind = item::assoc};
-            it.name = toks.subseq(0, 1);
-            it.logical = identifier_of(toks[0]);
-            if (toks.size() > 1) {
-                if (toks[1] != punctuator::equals) {
-                    std::consteval_error_str("trait", "expected 'typename name [= default];'");
+            it.name = toks->subseq(0, 1);
+            it.logical = identifier_of(toks->front());
+            toks->remove_prefix(1);
+            if (!toks->empty()) {
+                auto eq = toks->front();
+                if (!toks->consume_prefix(punctuator::equals)) {
+                    std::consteval_error_at(eq, "expected '=' or ';' after associated type");
                 }
-                it.dflt = toks.subseq(2);
+                if (toks->empty()) {
+                    std::consteval_error_at(eq, "expected a default type after '='");
+                }
+                it.dflt = *toks;
             }
             scope += ^^{ class ${ it.name } };
             items.push_back(it);
-            ts.remove_prefix(semi + 1);
         }
-        else if (ts[0] == ^^{ requires }) {
-            size_t semi = ts.balanced_find(punctuator::semicolon);
-            if (semi == ts.npos) {
-                std::consteval_error_str("trait", "missing ';' after requires");
+        else if (ts.consume_prefix(^^{ requires })) {
+            auto req = ts.consume_until(punctuator::semicolon);
+            if (!req) {
+                std::consteval_error_at(start, "missing ';' after requires");
             }
-            items.push_back({.kind = item::req, .decl = ts.subseq(1, semi - 1)});
-            ts.remove_prefix(semi + 1);
+            items.push_back({.kind = item::req, .decl = *req});
         }
         else {
             auto [decl, rest] = std::meta::parse_declaration(ts, {.enclosing_template = scope});
@@ -186,23 +194,17 @@ consteval auto parse(token_sequence ts, token_sequence head) -> std::vector<item
                 it.name = token_sequence{std::meta::id(it.logical)};
             }
 
-            if (rest.starts_with(punctuator::semicolon)) {
-                ts = rest.subseq(1);
-            }
-            else if (rest.starts_with(punctuator::left_brace)) {
+            if (auto body = rest.consume_group(punctuator::left_brace)) {
                 if (it.is_call) {
-                    std::consteval_error_str("trait", "a default operator() is not supported");
+                    std::consteval_error_at(start, "a default operator() is not supported");
                 }
-                size_t rbrace = rest.balanced_find(punctuator::right_brace, 1);
-                it.body = rest.subseq(0, rbrace + 1);
-                ts = rest.subseq(rbrace + 1);
-                if (ts.starts_with(punctuator::semicolon)) {
-                    ts.remove_prefix(1);
-                }
+                it.body = ^^{ { ${*body} } };
+                rest.consume_prefix(punctuator::semicolon);
             }
-            else {
-                std::consteval_error_str("trait", "expected ';' or '{' after function declaration");
+            else if (!rest.consume_prefix(punctuator::semicolon)) {
+                std::consteval_error_at(start, "expected ';' or '{' after function declaration");
             }
+            ts = rest;
             items.push_back(it);
         }
     }
@@ -470,14 +472,6 @@ consteval auto check_cached(char const* error) -> bool {
 
 // ------------------------------------------------------- the trait macro --
 
-consteval auto comma_join(std::initializer_list<token_sequence> parts) -> token_sequence {
-    std::meta::list_builder b(^^{ , });
-    for (auto const& p : parts) {
-        b += p;
-    }
-    return b;
-}
-
 consteval auto spec_head_of(token_sequence assoc_params) -> token_sequence {
     return assoc_params.empty() ? ^^{ class... } : assoc_params;
 }
@@ -504,10 +498,11 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         is_template ? ^^{ template <class T> using __impl = impl<T, $head_args>; } : ^^{};
     token_sequence impl_name = is_template ? ^^{ __impl } : ^^{ impl };
 
-    std::meta::list_builder assoc_params(^^{ , }), assoc_names(^^{ , }), req_texts(^^{ , });
-    std::meta::list_builder deduce_params(^^{ , }), deduce_ret(^^{ , });
+    constexpr auto comma = ^^{ , };
+    std::meta::list_builder assoc_params(comma), assoc_names(comma), req_texts(comma);
+    std::meta::list_builder deduce_params(comma), deduce_ret(comma);
     std::meta::list_builder pre_checks(^^{ && }), assoc_checks(^^{ && }), post_checks(^^{ && });
-    std::meta::list_builder assoc_lookup_args(^^{ , });
+    std::meta::list_builder assoc_lookup_args(comma);
     std::vector<std::string_view> assoc_id_names;
     token_sequence defaults, spec_members, dispatchers;
     token_sequence ns_aliases, ns_cpos, assoc_helpers;
@@ -539,9 +534,9 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             assoc_names += std::meta::str_lit(it.logical);
             auto has_id = std::meta::id("has_associated_type_", it.logical);
             auto get_id = std::meta::id("__assoc_", it.logical);
-            token_sequence s_params = comma_join({^^{ class S }, head});
-            token_sequence s_args = comma_join({^^{ S }, head_args});
-            token_sequence r_params = comma_join({head, ^^{ class R }});
+            token_sequence s_params = comma.join({^^{ class S }, head});
+            token_sequence s_args = comma.join({^^{ S }, head_args});
+            token_sequence r_params = comma.join({head, ^^{ class R }});
             assoc_helpers += ^^{
                 template <$s_params>
                 concept $has_id =
@@ -590,7 +585,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
     std::vector<std::pair<std::string_view, token_sequence>> assoc_to_R;
     for (std::string_view aname : assoc_id_names) {
         assoc_to_R.emplace_back(
-            aname, ^^{ ${ std::meta::id(aname) }<${ comma_join({head_args, ^^{ R }}) }> });
+            aname, ^^{ ${ std::meta::id(aname) }<${ comma.join({head_args, ^^{ R }}) }> });
     }
 
     // Per-logical-name CPO operator() overloads (accumulated across overloads).
@@ -652,12 +647,12 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         bool params_use_assoc = std::ranges::any_of(assoc_id_names, [&](std::string_view aname) {
             return std::meta::parameters_mention(it.fn_decl, aname);
         });
-        token_sequence req_params = comma_join({^^{ ${ object(^^{ S }) } self }, params});
+        token_sequence req_params = comma.join({^^{ ${ object(^^{ S }) } self }, params});
         token_sequence req_impl_args =
-            comma_join({^^{ static_cast<${ object(^^{ S }) }>(self) }, args});
-        token_sequence req_call_types = comma_join({object(^^{ S }), ptypes});
+            comma.join({^^{ static_cast<${ object(^^{ S }) }>(self) }, args});
+        token_sequence req_call_types = comma.join({object(^^{ S }), ptypes});
         token_sequence impl_t_expr =
-            ^^{ impl<${ comma_join({^^{ ::traits::base_t<S> }, head_args}) }> };
+            ^^{ impl<${ comma.join({^^{ ::traits::base_t<S> }, head_args}) }> };
         token_sequence mem_call = it.is_call
             ? ^^{ static_cast<${ object(^^{ S }) }>(self)($args) }
             : ^^{ static_cast<${ object(^^{ S }) }>(self).$f($args) };
@@ -694,9 +689,9 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         // CPO operator() for this overload, calling __dispatch_<name> directly.
         info cpo_decl = std::meta::respell(it.fn_decl, assoc_to_R);
         token_sequence cpo_params =
-            comma_join({^^{ R&& r }, std::meta::parameter_list_for(cpo_decl, {.defaults = true})});
+            comma.join({^^{ R&& r }, std::meta::parameter_list_for(cpo_decl, {.defaults = true})});
         token_sequence cpo_args =
-            comma_join({^^{ static_cast<${ object(^^{ std::remove_reference_t<R> }) }>(r) }, args});
+            comma.join({^^{ static_cast<${ object(^^{ std::remove_reference_t<R> }) }>(r) }, args});
         token_sequence cpo_ret = std::meta::return_type_for(cpo_decl);
         token_sequence cpo_head =
             is_template ? ^^{ template <class R> requires models<R, $head_args> }
@@ -709,7 +704,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
             });
 
         token_sequence ref_args =
-            comma_join({^^{ static_cast<${ object(^^{ S }) }>(*__p) }, args});
+            comma.join({^^{ static_cast<${ object(^^{ S }) }>(*__p) }, args});
         ref_members += ^^{
             constexpr auto $f($params_def) const -> $ret {
                 return __trait::$dispatch($ref_args);
@@ -728,10 +723,10 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
                                            : std::meta::id(it.logical, "_", k);
         token_sequence erased = fn_const ? ^^{ void const* } : ^^{ void* };
         token_sequence cast = fn_const ? ^^{ T const* } : ^^{ T* };
-        token_sequence slot_params = comma_join({erased + ^^{ __obj }, params});
+        token_sequence slot_params = comma.join({erased + ^^{ __obj }, params});
         token_sequence slot_args =
-            comma_join({^^{ static_cast<${ object(^^{ T }) }>(*static_cast<$cast>(__obj)) }, args});
-        token_sequence vt_args = comma_join({^^{ __obj }, args});
+            comma.join({^^{ static_cast<${ object(^^{ T }) }>(*static_cast<$cast>(__obj)) }, args});
+        token_sequence vt_args = comma.join({^^{ __obj }, args});
         dyn_slots += ^^{ $ret (*$slot)($slot_params); };
         dyn_inits += ^^{
             .$slot = +[]($slot_params) -> $ret { return __trait::$dispatch($slot_args); },
@@ -847,12 +842,12 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
     token_sequence post_ts = post_checks;
     token_sequence pre_expr = pre_ts.empty() ? ^^{ true } : pre_ts;
     token_sequence post_expr = post_ts.empty() ? ^^{ true } : post_ts;
-    token_sequence s_params = comma_join({^^{ class S }, head});
-    token_sequence t_params = comma_join({^^{ class T }, head});
+    token_sequence s_params = comma.join({^^{ class S }, head});
+    token_sequence t_params = comma.join({^^{ class T }, head});
     token_sequence detail_concept, models_body;
     if (nassoc > 0) {
-        token_sequence detail_params = comma_join({^^{ class S }, head, assoc_params});
-        token_sequence detail_args = comma_join({^^{ S }, head_args, assoc_lookup_args});
+        token_sequence detail_params = comma.join({^^{ class S }, head, assoc_params});
+        token_sequence detail_args = comma.join({^^{ S }, head_args, assoc_lookup_args});
         detail_concept = ^^{
             $assoc_helpers
             template <$detail_params>
@@ -873,7 +868,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         concept __models = $models_body;
 
         template <$t_params>
-        concept models = __models<${ comma_join({^^{ std::remove_reference_t<T> }, head_args}) }>;
+        concept models = __models<${ comma.join({^^{ std::remove_reference_t<T> }, head_args}) }>;
 
         template <$t_params>
         consteval auto check() -> bool {
@@ -885,7 +880,7 @@ consteval auto generate(token_sequence name, token_sequence body) -> token_seque
         using ref = typename ::traits::detail::ref_for<$trait_inst::template ref, T>::type;
 
         $as_head
-        constexpr auto as(T& t) -> ref<${ comma_join({head_args, ^^{ T }}) }> {
+        constexpr auto as(T& t) -> ref<${ comma.join({head_args, ^^{ T }}) }> {
             return t;
         }
 

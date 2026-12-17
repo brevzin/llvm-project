@@ -230,16 +230,17 @@ consteval auto paste_yields(token_sequence loop, token_sequence elem,
   bool used_break = false;
   token_sequence b = rewrite_breaks(body, ^^{ goto $done }, used_break);
   token_sequence out;
-  std::size_t size = loop.size();
-  for (std::size_t i = 0; i != size; ++i) {
-    if (loop[i] != ^^{ co_yield }) {
-      out += loop[i];
-      continue;
-    }
-    std::size_t j = loop.balanced_find(punctuator::semicolon, i + 1);
-    token_sequence value = loop.subseq(i + 1, j - i - 1);
-    out += ^^{ { $elem = $value; do { $b } while (false); } };
-    i = j;  // past the ';'
+  for (;;) {
+    auto i = loop.find(^^{ co_yield });
+    out += loop.subseq(0, i);
+    if (i == loop.npos)
+      break;
+    auto yield = loop[i];
+    loop.remove_prefix(i + 1);
+    auto value = loop.consume_until(punctuator::semicolon);
+    if (!value)
+      std::consteval_error_at(yield, "missing ';' after co_yield");
+    out += ^^{ { $elem = ${*value}; do { $b } while (false); } };
   }
   if (used_break)
     return ^^{ { $out } $done:; };

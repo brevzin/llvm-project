@@ -53,8 +53,11 @@ using namespace clang;
 
 ConstevalPluginHooks::~ConstevalPluginHooks() = default;
 
+static constexpr unsigned HostAPIVersion = 3;
+
 std::string clang::getConstevalPluginABI() {
-  return getClangFullRepositoryVersion() + " consteval-plugin-abi 2";
+  return getClangFullRepositoryVersion() + " consteval-plugin-abi " +
+         std::to_string(HostAPIVersion);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1774,7 +1777,8 @@ bool makeTokenSeq(ActiveHostState &H, const ConstevalTokenDesc *Toks,
 
     if (D.Text && D.TextLen > 0) {
       llvm::StringRef Text(D.Text, D.TextLen);
-      if (K == tok::identifier || tok::getKeywordSpelling(K) != nullptr) {
+      if (K == tok::identifier || tok::getKeywordSpelling(K) ||
+          tok::getPunctuatorSpelling(K)) {
         T.setIdentifierInfo(&C.Idents.get(Text));
         T.setLength(D.TextLen);
       } else {
@@ -1827,26 +1831,34 @@ bool metaEqual(ActiveHostState &H, uint64_t LHS, uint64_t RHS, bool &Result) {
 }
 
 /// Returns false if the invocation is to be abandoned.
-bool reportDiag(ActiveHostState &H, uint32_t Kind, StringRef Tag,
-                StringRef Msg) {
+bool reportDiag(ActiveHostState &H, uint32_t Kind, StringRef Tag, StringRef Msg,
+                uint64_t TokenHandle) {
+  TokenSequenceData Tokens;
+  if (!H.lookupTokenSeq(TokenHandle, Tokens))
+    return false;
+  SourceLocation At;
+  if (!Tokens.empty())
+    At = Tokens.front().getLocation();
+  SourceLocation Loc = At.isValid() ? At : H.CallLoc;
   DiagnosticsEngine &Diags = H.Ctx.getDiagnostics();
   switch (Kind) {
   case 0:
     Diags.setLastDiagnosticIgnored(false);
     if (Tag.empty())
-      Diags.Report(H.CallLoc, diag::note_constexpr_message) << Msg;
+      Diags.Report(Loc, diag::note_constexpr_message) << Msg;
     else
-      Diags.Report(H.CallLoc, diag::note_constexpr_message_tag) << Tag << Msg;
+      Diags.Report(Loc, diag::note_constexpr_message_tag) << Tag << Msg;
     return true;
   case 1:
     if (Tag.empty())
-      Diags.Report(H.CallLoc, diag::warn_constexpr_message) << Msg;
+      Diags.Report(Loc, diag::warn_constexpr_message) << Msg;
     else
-      Diags.Report(H.CallLoc, diag::warn_constexpr_message_tag) << Tag << Msg;
+      Diags.Report(Loc, diag::warn_constexpr_message_tag) << Tag << Msg;
     return true;
   default:
     H.Failed = true;
     H.Failure.IsUserError = true;
+    H.Failure.UserErrorLoc = At;
     H.Failure.Tag = Tag.str();
     H.Failure.Message = Msg.str();
     return false;
@@ -1971,10 +1983,10 @@ bool hostMetaEqual(uint64_t LHS, uint64_t RHS) {
 }
 
 void hostReportDiag(uint32_t Kind, const char *Tag, size_t TagLen,
-                    const char *Msg, size_t MsgLen) {
+                    const char *Msg, size_t MsgLen, uint64_t TokenHandle) {
   ActiveHostState &H = currentHost();
   if (!reportDiag(H, Kind, StringRef(Tag ? Tag : "", Tag ? TagLen : 0),
-                  StringRef(Msg ? Msg : "", Msg ? MsgLen : 0)))
+                  StringRef(Msg ? Msg : "", Msg ? MsgLen : 0), TokenHandle))
     abandon(H);
 }
 
@@ -2017,12 +2029,17 @@ void hostUnsupported(const char *Msg, size_t Len) {
 }
 
 const ConstevalHostAPI GlobalHostAPI = {
-    /*Version=*/2,
-    /*Reserved=*/0,          &hostCallMetafn,
-    &hostMakeTokenSeq,       &hostReflect,
-    &hostUnhandledException, &hostMetaEqual,
-    &hostReportDiag,         &hostQueueInjection,
-    &hostMakeIdOrStrLit,     &hostStringizeTokens,
+    /*Version=*/HostAPIVersion,
+    /*Reserved=*/0,
+    &hostCallMetafn,
+    &hostMakeTokenSeq,
+    &hostReflect,
+    &hostUnhandledException,
+    &hostMetaEqual,
+    &hostReportDiag,
+    &hostQueueInjection,
+    &hostMakeIdOrStrLit,
+    &hostStringizeTokens,
     &hostUnsupported,
 };
 

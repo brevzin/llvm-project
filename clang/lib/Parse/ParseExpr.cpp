@@ -1264,9 +1264,13 @@ Parser::ParseCastExpression(CastParseKind ParseKind, bool isAddressOfOperand,
       return ExprError();
     }
 
-    if (NotPrimaryExpression)
-      *NotPrimaryExpression = true;
-    AllowSuffix = false;
+    // A token literal is a primary-expression. Other reflect-expressions
+    // are unary-expressions and still require parentheses before a suffix.
+    if (NextToken().isNot(tok::l_brace)) {
+      if (NotPrimaryExpression)
+        *NotPrimaryExpression = true;
+      AllowSuffix = false;
+    }
     Res = ParseUnaryExprOrTypeTraitExpression();
     break;
   }
