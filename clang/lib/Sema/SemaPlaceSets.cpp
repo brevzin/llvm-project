@@ -11,6 +11,7 @@
 #include "clang/Sema/Sema.h"
 #include "clang/Sema/SemaDiagnostic.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include <map>
 
 using namespace clang;
@@ -23,7 +24,7 @@ const CXXRecordDecl *record(QualType T) {
 
 // A class template can restrict its model to particular specializations. Use
 // the substituted condition, never the presence of an attribute on the pattern.
-bool enabled(const CXXRecordDecl *D, const Expr *Condition) {
+bool enabled(const Decl *D, const Expr *Condition) {
   if (!Condition)
     return true;
   if (Condition->isValueDependent())
@@ -42,7 +43,8 @@ bool handle(QualType T) {
 
 bool supportedHandle(QualType T) {
   T = T.getNonReferenceType();
-  return T->isPointerType() ? T->getPointeeType()->isIntegerType() : handle(T);
+  return T->isPointerType() ? T->getPointeeType()->isArithmeticType()
+                            : handle(T);
 }
 
 // A verified single-loan representation has exactly one pointer field. Do not
@@ -71,17 +73,69 @@ StringRef regionName(StringRef Name) {
   return Name;
 }
 
-bool region(QualType T, StringRef Name = {}) {
-  const auto *D = record(T);
+// A region alias is a path through the representation, not another owner.
+// Internally use declarations, so a public name and the corresponding private
+// field access produce exactly the same path, including across nested owners.
+using Projection =
+    llvm::PointerUnion<const FieldDecl *, const LifetimeRegionAttr *,
+                       const LifetimeOwnsAttr *>;
+using RegionPath = SmallVector<Projection, 2>;
+
+const LifetimeOwnsAttr *typedRegion(const RegionPath &Path) {
+  return Path.empty() ? nullptr
+                      : dyn_cast<const LifetimeOwnsAttr *>(Path.back());
+}
+
+RegionPath lookupRegion(const CXXRecordDecl *D, StringRef Name,
+                        unsigned Depth = 0) {
+  if (!D || D->hasAttr<LifetimeHandleAttr>() || Depth >= 32)
+    return {};
+  RegionPath Result;
+  for (auto *F : D->fields())
+    if (F->getName() == Name)
+      return {};
+  for (auto *A : D->specific_attrs<LifetimeRegionAttr>()) {
+    if (regionName(A->getRegion()->getName()) != Name ||
+        !enabled(D, A->getCondition()))
+      continue;
+    if (!Result.empty())
+      return {};
+    Result.push_back(A);
+  }
+  for (auto *A : D->specific_attrs<LifetimeOwnsAttr>()) {
+    if (regionName(A->getRegion()->getName()) != Name)
+      continue;
+    if (!Result.empty() || !A->getElement()->isObjectType())
+      return {};
+    Result.push_back(A);
+  }
+  for (auto *A : D->specific_attrs<LifetimeRegionAliasAttr>()) {
+    if (regionName(A->getRegion()->getName()) != Name)
+      continue;
+    if (!Result.empty())
+      return {};
+    for (auto *F : D->fields()) {
+      if (F->getIdentifier() != A->getMember() ||
+          F->getType()->isReferenceType())
+        continue;
+      Result = lookupRegion(record(F->getType()),
+                            regionName(A->getTarget()->getName()), Depth + 1);
+      if (!Result.empty())
+        Result.insert(Result.begin(), F);
+      break;
+    }
+  }
+  return Result;
+}
+
+bool region(QualType T) {
+  auto *D = record(T);
   if (!D || D->hasAttr<LifetimeHandleAttr>())
     return false;
-  if (!Name.empty())
-    for (auto *F : D->fields())
-      if (F->getName() == Name)
-        return false;
+  if (D->hasAttr<LifetimeOwnsAttr>() || D->hasAttr<LifetimeRegionAliasAttr>())
+    return true;
   for (auto *A : D->specific_attrs<LifetimeRegionAttr>())
-    if ((Name.empty() || regionName(A->getRegion()->getName()) == Name) &&
-        enabled(D, A->getCondition()))
+    if (enabled(D, A->getCondition()))
       return true;
   return false;
 }
@@ -103,19 +157,18 @@ const FunctionDecl *contractSource(const FunctionDecl *F) {
   return Source;
 }
 
-// An audited destructor only retires its own storage. Scope and temporary
-// expiry already kill loans into it; no other destructor effects are modeled.
-bool owner(QualType T) {
-  if (!region(T))
-    return false;
-  const auto *D = record(T);
-  if (D->hasTrivialDestructor())
-    return true;
-  auto *Dtor = D->getDestructor();
-  auto *Source = Dtor ? contractSource(Dtor) : nullptr;
-  return Source &&
-         Source->getAttr<LifetimeCheckedAttr>()->getContract().trim() ==
-             "trusted";
+// Availability belongs to an operation, not to the existence of storage.
+bool available(const FunctionDecl *F) {
+  // Instantiating an out-of-line definition can drop declaration attributes.
+  // A lost condition must not make the contract universally applicable.
+  if (!F->hasAttr<LifetimeWhenAttr>()) {
+    const auto *Source = contractSource(F);
+    return !Source || !Source->hasAttr<LifetimeWhenAttr>();
+  }
+  for (auto *A : F->specific_attrs<LifetimeWhenAttr>())
+    if (!enabled(F, A->getCondition()))
+      return false;
+  return true;
 }
 
 // A member call's receiver is argument zero. Constructors produce a value
@@ -131,7 +184,8 @@ bool hasReceiver(const FunctionDecl *F) {
 struct Path {
   unsigned Param;
   bool Origin = false;
-  StringRef Region;
+  RegionPath Region;
+  bool Destroys = false;
 };
 struct Contract {
   SmallVector<Path, 2> From, Kills;
@@ -175,7 +229,7 @@ struct Contract {
     auto add = [&](unsigned Index, QualType T) {
       if (handle(T)) {
         if (Ctx.hasSameUnqualifiedType(target(T), Out) ||
-            (record(T) && Out->isIntegerType()))
+            (record(T) && Out->isArithmeticType()))
           From.push_back({Index, true});
         return;
       }
@@ -188,10 +242,27 @@ struct Contract {
               return Ctx.hasSameUnqualifiedType(Field->getType(), Out);
             }))
           From.push_back({Index});
+        auto addRegion = [&](const auto *A) {
+          RegionPath Path =
+              lookupRegion(D, regionName(A->getRegion()->getName()));
+          if (Path.empty())
+            return;
+          if (auto *Owns = typedRegion(Path)) {
+            QualType Target = Out;
+            if (auto *Field = borrowField(record(Out)))
+              Target = Field->getType()->getPointeeType();
+            if (!record(Target) &&
+                !Ctx.hasSameUnqualifiedType(Target, Owns->getElement()))
+              return;
+          }
+          From.push_back({Index, false, std::move(Path)});
+        };
         for (auto *A : D->specific_attrs<LifetimeRegionAttr>())
-          if (enabled(D, A->getCondition()))
-            From.push_back(
-                {Index, false, regionName(A->getRegion()->getName())});
+          addRegion(A);
+        for (auto *A : D->specific_attrs<LifetimeOwnsAttr>())
+          addRegion(A);
+        for (auto *A : D->specific_attrs<LifetimeRegionAliasAttr>())
+          addRegion(A);
       }
     };
     unsigned Index = 0;
@@ -239,8 +310,8 @@ struct Contract {
       if (P.Origin)
         return handle(T) && take(")");
       if (take(".")) {
-        P.Region = regionName(word());
-        return !P.Region.empty() && region(T, P.Region) && take(word());
+        P.Region = lookupRegion(record(T), regionName(word()));
+        return !P.Region.empty() && take(word());
       }
       if (auto *D = record(T); D && D->hasAttr<LifetimeHandleAttr>())
         return handle(T);
@@ -263,7 +334,7 @@ struct Contract {
       StringRef Op = word();
       if (!take(Op) || !take("("))
         return false;
-      if (Op == "from" || Op == "invalidates") {
+      if (Op == "from" || Op == "invalidates" || Op == "destroys") {
         do {
           Path P;
           if (!path(P))
@@ -276,7 +347,8 @@ struct Contract {
             }
             From.push_back(P);
           } else {
-            if (P.Region.empty())
+            P.Destroys = Op == "destroys";
+            if (P.Region.empty() || (P.Destroys && !typedRegion(P.Region)))
               return false;
             Kills.push_back(P);
           }
@@ -328,8 +400,7 @@ struct Contract {
 struct Place {
   const VarDecl *Root = nullptr;
   const Expr *Temporary = nullptr;
-  SmallVector<const FieldDecl *, 2> Fields;
-  SmallVector<StringRef, 2> Regions;
+  RegionPath Path;
   bool Incoming = false;
   bool Receiver = false;
 
@@ -338,7 +409,7 @@ struct Place {
            Incoming == P.Incoming && Receiver == P.Receiver;
   }
   bool operator==(const Place &P) const {
-    return sameRoot(P) && Fields == P.Fields && Regions == P.Regions;
+    return sameRoot(P) && Path == P.Path;
   }
   bool external() const {
     return Receiver || Incoming ||
@@ -347,13 +418,25 @@ struct Place {
   }
   bool contains(const Place &P) const {
     return sameRoot(P) &&
-           (Regions.empty()
-                ? ArrayRef<const FieldDecl *>(P.Fields)
-                      .take_front(Fields.size())
-                      .equals(Fields)
-                : Fields == P.Fields && ArrayRef<StringRef>(P.Regions)
-                                            .take_front(Regions.size())
-                                            .equals(Regions));
+           ArrayRef<Projection>(P.Path).take_front(Path.size()).equals(Path);
+  }
+  unsigned regionDepth() const {
+    return llvm::count_if(
+        Path, [](Projection X) { return !isa<const FieldDecl *>(X); });
+  }
+  bool retires(const Place &P, bool Destroy) const {
+    if (!contains(P))
+      return false;
+    // A shallow invalidation may relocate the elements, but does not destroy
+    // independently allocated descendants. Legacy untyped effects stay deep.
+    if (!Destroy && typedRegion(Path)) {
+      for (auto X : ArrayRef<Projection>(P.Path).drop_front(Path.size())) {
+        if (auto *A = dyn_cast<const LifetimeOwnsAttr *>(X);
+            A && A->getLayout())
+          return false;
+      }
+    }
+    return true;
   }
 };
 
@@ -384,10 +467,10 @@ struct Value {
     if (Selection != V.Selection)
       Selection = nullptr;
   }
-  Value project(StringRef R) const {
+  Value project(ArrayRef<Projection> R) const {
     Value Result = *this;
     for (Place &P : Result.Sources)
-      P.Regions.push_back(R);
+      P.Path.append(R.begin(), R.end());
     return Result;
   }
 };
@@ -398,6 +481,49 @@ using Slot = std::pair<const VarDecl *, const FieldDecl *>;
 using State = std::map<Slot, Value>;
 static void join(State &Into, const State &Other);
 using Contracts = llvm::DenseMap<const FunctionDecl *, Contract>;
+
+// The initial destruction contract permits retiring owned descendants, but
+// no effects through external borrows. Prove that recursively for the live
+// elements, fields and bases. This is a type graph, not an object traversal:
+// Node { buffer<Node> children; } only needs to be checked once per type.
+bool localDestruction(QualType T, const Contracts &Specs,
+                      llvm::SmallPtrSetImpl<const CXXRecordDecl *> &Seen) {
+  while (auto *Array = dyn_cast<ArrayType>(T.getCanonicalType()))
+    T = Array->getElementType();
+  if (T->isScalarType() || T->isReferenceType())
+    return true;
+  const auto *D = record(T);
+  if (!D || D->isUnion())
+    return false;
+  if (!Seen.insert(D).second)
+    return true;
+  if (!D->hasTrivialDestructor() && D->hasUserDeclaredDestructor()) {
+    auto *Dtor = D->getDestructor();
+    if (!Dtor || Dtor->isDeleted() || Dtor->isVirtual() || !available(Dtor))
+      return false;
+    if (!Dtor->isDefaulted()) {
+      const auto *Source = contractSource(Dtor);
+      bool Trusted =
+          Source &&
+          Source->getAttr<LifetimeCheckedAttr>()->getContract().trim() ==
+              "trusted";
+      auto I = Specs.find(Dtor->getCanonicalDecl());
+      if (!Trusted && (I == Specs.end() || I->second.Contextual ||
+                       !I->second.Kills.empty() || !Dtor->hasBody()))
+        return false;
+    }
+  }
+  for (auto *A : D->specific_attrs<LifetimeOwnsAttr>())
+    if (!localDestruction(A->getElement(), Specs, Seen))
+      return false;
+  for (const auto &B : D->bases())
+    if (!localDestruction(B.getType(), Specs, Seen))
+      return false;
+  for (auto *Field : D->fields())
+    if (!localDestruction(Field->getType(), Specs, Seen))
+      return false;
+  return true;
+}
 
 class Checker {
   Sema &S;
@@ -442,7 +568,7 @@ class Checker {
     // Even a singleton outer.rows.items may describe several different rows.
     // Require a stable selection for positions in a nested region.
     if (A.Sources == B.Sources &&
-        ((A.Sources.size() == 1 && A.Sources.front().Regions.size() <= 1) ||
+        ((A.Sources.size() == 1 && A.Sources.front().regionDepth() <= 1) ||
          (A.Selection && A.Selection == B.Selection)))
       return true;
     for (auto &[X, Y] : Spec.Same) {
@@ -467,26 +593,54 @@ class Checker {
   }
   // May-alias is enough to invalidate, but not enough to justify a contract.
   // In particular, from(v) must not conceal a dependency on v.elements.
-  bool covered(Place P, ArrayRef<Path> Allowed) const {
+  bool covered(Place P, ArrayRef<Path> Allowed,
+               bool NeedsDestroy = false) const {
     for (const Path &X : Allowed) {
+      if (NeedsDestroy && !X.Destroys)
+        continue;
       Place Bound = bind(X, Inputs).Sources.front();
-      if (Bound == P || (P.Regions.empty() && Bound.contains(P)))
+      if (Bound == P || ((X.Destroys || !P.regionDepth()) && Bound.contains(P)))
         return true;
     }
     return false;
   }
-  void kill(const Value &V, SourceLocation Loc) {
+  bool canDestroy(QualType T) const {
+    llvm::SmallPtrSet<const CXXRecordDecl *, 8> Seen;
+    return localDestruction(T, Specs, Seen);
+  }
+  bool owner(QualType T) const { return region(T) && canDestroy(T); }
+  bool supportedObject(QualType T) const;
+
+  void kill(const Value &V, const Path &Effect, SourceLocation Loc) {
     ++Mutations;
-    for (Place K : V.Sources) {
-      if (K.external() && !covered(K, Spec.Kills))
-        error(Loc, "invalidation is not covered by the function contract");
+    bool NeedsDestroy = false;
+    if (Effect.Destroys) {
+      QualType Element = typedRegion(Effect.Region)->getElement();
+      if (!canDestroy(Element)) {
+        error(Loc, "element destruction is not known to be confined to its "
+                   "ownership tree");
+        return;
+      }
+      // For scalar elements destruction and invalidation have identical
+      // effects.
+      NeedsDestroy = !Element->isScalarType();
+    }
+    for (const Place &K : V.Sources) {
+      bool OwnCleanup =
+          isa<CXXDestructorDecl>(Function) && K.Receiver && !K.Incoming;
+      if (K.external() && !OwnCleanup && !covered(K, Spec.Kills, NeedsDestroy))
+        error(Loc,
+              NeedsDestroy
+                  ? "destruction is not covered by the function contract"
+                  : "invalidation is not covered by the function contract");
       for (auto &[D, Loan] : Slots) {
         if (Loan.Dead.isValid())
           continue;
         for (Place P : Loan.Sources) {
           // Killing an interior spares its own ancestor, but a different
           // parameter might itself refer to an object in that interior.
-          if (K.contains(P) || (!K.sameRoot(P) && overlaps(K, P))) {
+          if (K.retires(P, Effect.Destroys) ||
+              (!K.sameRoot(P) && overlaps(K, P))) {
             Loan.Dead = Loc;
             break;
           }
@@ -653,13 +807,29 @@ Value Checker::eval(const Expr *E) {
         return unsupported(E);
       return V;
     }
+    // Fields of an anonymous struct are injected into the enclosing object.
+    if (Field->isAnonymousStructOrUnion() && !Field->getType()->isUnionType())
+      return V;
+    if (auto *A = Field->getAttr<LifetimePointsIntoAttr>()) {
+      if (Parent->isAnonymousStructOrUnion())
+        Parent = dyn_cast<CXXRecordDecl>(Parent->getDeclContext());
+      RegionPath Path =
+          lookupRegion(Parent, regionName(A->getRegion()->getName()));
+      auto *Owned = typedRegion(Path);
+      QualType T = Field->getType();
+      if (!Owned || !T->isPointerType() ||
+          !S.Context.hasSameUnqualifiedType(T->getPointeeType(),
+                                            Owned->getElement())) {
+        error(E->getExprLoc(),
+              "representation pointer does not match its owned region");
+        return {};
+      }
+      return V.project(Path);
+    }
     if (handle(Field->getType()))
       return unsupported(E);
-    for (Place &P : V.Sources) {
-      if (!P.Regions.empty())
-        return unsupported(E);
-      P.Fields.push_back(Field);
-    }
+    for (Place &P : V.Sources)
+      P.Path.push_back(Field);
     return V;
   }
   if (auto *M = dyn_cast<MaterializeTemporaryExpr>(E)) {
@@ -673,12 +843,20 @@ Value Checker::eval(const Expr *E) {
   if (auto *B = dyn_cast<CXXBindTemporaryExpr>(E)) {
     // A lifetime-extended aggregate temporary can run an arbitrary destructor
     // without any constructor or explicit call appearing in its initializer.
-    if (!owner(B->getType()))
+    if (!canDestroy(B->getType()))
       return unsupported(E);
     return eval(B->getSubExpr());
   }
   if (auto *P = dyn_cast<ParenExpr>(E))
     return eval(P->getSubExpr());
+  if (auto *C = dyn_cast<CXXStaticCastExpr>(E)) {
+    if (C->getType()->isIntegerType() &&
+        C->getSubExpr()->getType()->isIntegerType()) {
+      eval(C->getSubExpr());
+      return {};
+    }
+    return unsupported(E);
+  }
   if (auto *C = dyn_cast<ImplicitCastExpr>(E)) {
     switch (C->getCastKind()) {
     case CK_NoOp:
@@ -697,11 +875,15 @@ Value Checker::eval(const Expr *E) {
       if (Ctor->isCopyOrMoveConstructor() && C->getNumArgs() == 1 &&
           handle(C->getType()))
         return eval(C->getArg(0));
-      if (!C->getNumArgs() && Ctor->getParent()->hasTrivialDestructor())
+      if (!C->getNumArgs() && canDestroy(C->getType()))
         return {};
     }
-    if (!handle(C->getType()) && !owner(C->getType()))
+    if (!handle(C->getType()) && !owner(C->getType())) {
+      if (region(C->getType()))
+        error(E->getExprLoc(), "owner destruction is not known to be confined "
+                               "to its ownership tree");
       return unsupported(E);
+    }
     unsigned Before = Mutations;
     SmallVector<Value, 4> Args;
     for (auto *A : C->arguments())
@@ -713,6 +895,12 @@ Value Checker::eval(const Expr *E) {
   if (auto *L = dyn_cast<CXXStdInitializerListExpr>(E))
     return eval(L->getSubExpr());
   if (auto *L = dyn_cast<InitListExpr>(E)) {
+    // A pointer initializer alone cannot establish ownership of its target.
+    // Construct the representation through an audited primitive instead.
+    if (auto *D = record(L->getType()); D && D->hasAttr<LifetimeOwnsAttr>())
+      for (auto *F : D->fields())
+        if (F->hasAttr<LifetimePointsIntoAttr>())
+          return unsupported(L);
     for (auto *A : L->inits())
       eval(A);
     return {};
@@ -775,7 +963,7 @@ Value Checker::eval(const Expr *E) {
         U->getOpcode() == UO_AddrOf || U->isIncrementDecrementOp())
       return eval(U->getSubExpr());
   }
-  if (isa<IntegerLiteral, CharacterLiteral, CXXBoolLiteralExpr,
+  if (isa<IntegerLiteral, FloatingLiteral, CharacterLiteral, CXXBoolLiteralExpr,
           ImplicitValueInitExpr>(E))
     return {};
   return unsupported(E);
@@ -783,7 +971,9 @@ Value Checker::eval(const Expr *E) {
 
 Value Checker::call(const CallExpr *E) {
   auto *F = E->getDirectCallee();
-  if (!F)
+  // An explicit destructor call ends the receiver's lifetime, unlike an
+  // ordinary method with an empty contract. Only model implicit cleanup.
+  if (!F || isa<CXXDestructorDecl>(F))
     return unsupported(E);
   SourceLocation Loc = E->getExprLoc();
   auto *Op = dyn_cast<CXXOperatorCallExpr>(E);
@@ -844,7 +1034,7 @@ Value Checker::call(const CallExpr *E) {
 // Bind a trusted template's contract on the selected specialization. Use the
 // parameter names on the annotated declaration, not an out-of-line definition.
 bool trustedContract(const FunctionDecl *F, Contract &C) {
-  if (isa<CXXDestructorDecl>(F) || F->isVariadic())
+  if (isa<CXXDestructorDecl>(F) || F->isVariadic() || !available(F))
     return false;
   const FunctionDecl *Source = contractSource(F);
   if (!Source || !C.parse(F, Source) || !C.Trusted)
@@ -863,9 +1053,9 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
     return false;
   if (T->isReferenceType() || supportedHandle(T))
     return !C.From.empty() &&
-           (supportedHandle(T) || T.getNonReferenceType()->isIntegerType() ||
+           (supportedHandle(T) || T.getNonReferenceType()->isArithmeticType() ||
             region(T));
-  return (T->isIntegerType() || T->isVoidType()) && C.From.empty();
+  return (T->isArithmeticType() || T->isVoidType()) && C.From.empty();
 }
 
 Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
@@ -902,7 +1092,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "cannot establish invalidation target");
       return {};
     }
-    kill(K, Loc);
+    kill(K, P, Loc);
   }
   if (C.Rebind && Call)
     store(Call->getArg(C.Rebind->first.Param), bind(C.Rebind->second, Args));
@@ -1013,15 +1203,15 @@ void Checker::contextual(const FunctionDecl *F, const CallExpr *E,
 
 // Admit aggregates of independent owners, not aggregates hiding handles,
 // nontrivial cleanups, or overlapping storage.
-bool supportedObject(QualType T) {
-  if (T->isIntegerType() || owner(T))
+bool Checker::supportedObject(QualType T) const {
+  if (T->isArithmeticType() || owner(T))
     return true;
   const auto *D = T->getAsCXXRecordDecl();
   if (!D || !D->hasDefinition() || D->isUnion() || !D->isAggregate() ||
-      D->getNumBases() || D->hasUserDeclaredDestructor())
+      D->getNumBases() || !canDestroy(T))
     return false;
   for (auto *F : D->fields())
-    if (!F->getType()->isIntegerType() && !owner(F->getType()))
+    if (!F->getType()->isArithmeticType() && !owner(F->getType()))
       return false;
   return true;
 }
@@ -1277,7 +1467,7 @@ bool Checker::statement(const Stmt *St) {
 void Sema::CheckPlaceSetFunctions() {
   Contracts Specs;
   for (const auto *F : PlaceSetFunctions) {
-    if (F->isInvalidDecl())
+    if (F->isInvalidDecl() || !available(F))
       continue;
     auto *A = F->getAttr<LifetimeCheckedAttr>();
     SourceLocation Loc = A ? A->getLocation() : F->getLocation();
@@ -1302,15 +1492,24 @@ void Sema::CheckPlaceSetFunctions() {
                        [&](auto *P) { return Inactive(P->getType()); }))
         continue;
     }
+    // An inline method specialization can be instantiated independently in
+    // multiple modules. Treat equivalent declarations as one checked entity.
+    bool Redeclared =
+        F->getPreviousDecl() || (!External && F != F->getMostRecentDecl());
+    if (Redeclared && A && F->isTemplateInstantiation() && !External)
+      Redeclared = llvm::any_of(F->redecls(), [A](const FunctionDecl *D) {
+        auto *Other = D->getAttr<LifetimeCheckedAttr>();
+        return !Other || Other->getContract() != A->getContract();
+      });
     auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
-    if (F->getPreviousDecl() || (!External && F != F->getMostRecentDecl()) ||
+    if (Redeclared ||
         (External && llvm::any_of(F->redecls(),
                                   [F](const FunctionDecl *D) {
                                     return D->hasAttr<AsmLabelAttr>() ||
                                            (D != F &&
                                             D->hasAttr<LifetimeCheckedAttr>());
                                   })) ||
-        F->isVariadic() || isa<CXXDestructorDecl>(F) ||
+        F->isVariadic() ||
         (Ctor && !handle(Ctor->getFunctionObjectParameterType())) ||
         (isa<CXXMethodDecl>(F) && cast<CXXMethodDecl>(F)->isVirtual())) {
       Diag(Loc, diag::err_place_set) << "unsupported checked declaration";
@@ -1335,26 +1534,30 @@ void Sema::CheckPlaceSetFunctions() {
               return false;
             QualType T = P->getType();
             return handle(T) ? !supportedHandle(T)
-                             : !T->isReferenceType() && !T->isIntegerType();
+                             : !T->isReferenceType() && !T->isArithmeticType();
           })) {
         Diag(Loc, diag::err_place_set) << "unsupported parameter type";
         continue;
       }
       if (F->isDependentContext() || (C.namesHandleSlot(F) && !SelfRef) ||
           (handle(T) && !supportedHandle(T)) ||
-          (!T->isVoidType() && !T->isIntegerType() && !Borrow) ||
+          (!T->isVoidType() && !T->isArithmeticType() && !Borrow) ||
           (T->isReferenceType() && !SelfRef &&
-           !T.getNonReferenceType()->isIntegerType()) ||
+           !T.getNonReferenceType()->isArithmeticType() && !region(T)) ||
           Borrow != !C.From.empty()) {
         Diag(Loc, diag::err_place_set)
             << "unsupported result type or missing/misplaced 'from'";
         continue;
       }
     }
-    Specs.try_emplace(F, std::move(C));
+    Specs.try_emplace(First, std::move(C));
   }
+  llvm::SmallPtrSet<const FunctionDecl *, 16> Checked;
   for (auto *F : PlaceSetFunctions) {
-    auto I = Specs.find(F);
+    auto *First = F->getCanonicalDecl();
+    if (!Checked.insert(First).second)
+      continue;
+    auto I = Specs.find(First);
     if (I != Specs.end() && !I->second.Contextual)
       if (auto *Definition = F->getDefinition())
         Checker(*this, Specs, Definition, I->second).run();

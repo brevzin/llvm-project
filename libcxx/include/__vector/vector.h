@@ -83,10 +83,14 @@ _LIBCPP_PUSH_MACROS
 
 _LIBCPP_BEGIN_NAMESPACE_STD
 
-// Limit the model to elements and allocators that cannot call arbitrary user
-// code on destruction or relocation. Other specializations remain unchecked.
+// Ownership is independent of which operations can be used from checked code.
+// Copying/moving elements and allocator hooks need separate effect models.
+#define _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_WHEN(__is_same(_Allocator, allocator<_Tp>))
+#define _LIBCPP_VECTOR_SCALAR_OPERATION _LIBCPP_LIFETIME_WHEN(__is_arithmetic(_Tp) && __is_same(_Allocator, allocator<_Tp>))
+#define _LIBCPP_VECTOR_BORROW _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+
 template <class _Tp, class _Allocator /* = allocator<_Tp> */>
-class _LIBCPP_LIFETIME_REGION(__elements__, __is_integral(_Tp) && __is_same(_Allocator, allocator<_Tp>)) vector {
+class _LIBCPP_OWNS(__elements__, _Tp, __disjoint__) vector {
   using _SplitBuffer _LIBCPP_NODEBUG = std::__split_buffer<_Tp, _Allocator, __split_buffer_pointer_layout>;
 
 public:
@@ -131,7 +135,7 @@ public:
   //
   // [vector.cons], construct/copy/destroy
   //
-  _LIBCPP_LIFETIME_TRUSTED()
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector()
       _NOEXCEPT_(is_nothrow_default_constructible<allocator_type>::value) {}
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI explicit vector(const allocator_type& __a)
@@ -143,7 +147,7 @@ public:
       : __alloc_(__a) {
   }
 
-  _LIBCPP_LIFETIME_TRUSTED()
+  _LIBCPP_VECTOR_SCALAR_OPERATION _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI explicit vector(size_type __n) {
     auto __guard = std::__make_exception_guard(__destroy_vector(*this));
     if (__n > 0) {
@@ -269,7 +273,7 @@ private:
 #endif
 
 public:
-  _LIBCPP_LIFETIME_TRUSTED()
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI ~vector() { __destroy_vector (*this)(); }
 
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector(const vector& __x)
@@ -284,7 +288,7 @@ public:
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector& operator=(const vector& __x);
 
 #ifndef _LIBCPP_CXX03_LANG
-  _LIBCPP_LIFETIME_TRUSTED()
+  _LIBCPP_VECTOR_SCALAR_OPERATION _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector(initializer_list<value_type> __il) {
     __init_with_size(__il.begin(), __il.end(), __il.size());
   }
@@ -360,19 +364,19 @@ public:
   //
   // Iterators
   //
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI iterator begin() _NOEXCEPT {
     return __make_iter(__add_alignment_assumption(this->__begin_));
   }
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI const_iterator begin() const _NOEXCEPT {
     return __make_iter(__add_alignment_assumption(this->__begin_));
   }
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI iterator end() _NOEXCEPT {
     return __make_iter(__add_alignment_assumption(this->__end_));
   }
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI const_iterator end() const _NOEXCEPT {
     return __make_iter(__add_alignment_assumption(this->__end_));
   }
@@ -391,11 +395,11 @@ public:
     return const_reverse_iterator(begin());
   }
 
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI const_iterator cbegin() const _NOEXCEPT {
     return begin();
   }
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI const_iterator cend() const _NOEXCEPT {
     return end();
   }
@@ -410,14 +414,15 @@ public:
   //
   // [vector.capacity], capacity
   //
-  _LIBCPP_LIFETIME_TRUSTED()
+  _LIBCPP_LIFETIME_WHEN(__is_pointer(pointer)) _LIBCPP_LIFETIME_CHECKED()
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI size_type size() const _NOEXCEPT {
     return static_cast<size_type>(this->__end_ - this->__begin_);
   }
+  _LIBCPP_LIFETIME_WHEN(__is_pointer(pointer)) _LIBCPP_LIFETIME_CHECKED()
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI size_type capacity() const _NOEXCEPT {
     return static_cast<size_type>(this->__cap_ - this->__begin_);
   }
-  _LIBCPP_LIFETIME_TRUSTED()
+  _LIBCPP_LIFETIME_WHEN(__is_pointer(pointer)) _LIBCPP_LIFETIME_CHECKED()
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI bool empty() const _NOEXCEPT {
     return this->__begin_ == this->__end_;
   }
@@ -430,12 +435,12 @@ public:
   //
   // element access
   //
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI reference operator[](size_type __n) _NOEXCEPT {
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(__n < size(), "vector[] index out of bounds");
     return this->__begin_[__n];
   }
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI const_reference
   operator[](size_type __n) const _NOEXCEPT {
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(__n < size(), "vector[] index out of bounds");
@@ -452,22 +457,22 @@ public:
     return this->__begin_[__n];
   }
 
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI reference front() _NOEXCEPT {
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(!empty(), "front() called on an empty vector");
     return *this->__begin_;
   }
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI const_reference front() const _NOEXCEPT {
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(!empty(), "front() called on an empty vector");
     return *this->__begin_;
   }
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI reference back() _NOEXCEPT {
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(!empty(), "back() called on an empty vector");
     return *(this->__end_ - 1);
   }
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI const_reference back() const _NOEXCEPT {
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(!empty(), "back() called on an empty vector");
     return *(this->__end_ - 1);
@@ -476,12 +481,12 @@ public:
   //
   // [vector.data], data access
   //
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI value_type* data() _NOEXCEPT {
     return std::__to_address(this->__begin_);
   }
 
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
+  _LIBCPP_VECTOR_BORROW
   [[__nodiscard__]] _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI const value_type* data() const _NOEXCEPT {
     return std::__to_address(this->__begin_);
   }
@@ -489,10 +494,10 @@ public:
   //
   // [vector.modifiers], modifiers
   //
-  _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__elements__))
+  _LIBCPP_VECTOR_SCALAR_OPERATION _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__elements__))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI void push_back(const_reference __x) { emplace_back(__x); }
 
-  _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__elements__))
+  _LIBCPP_VECTOR_SCALAR_OPERATION _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__elements__))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI void push_back(value_type&& __x) { emplace_back(std::move(__x)); }
 
   template <class... _Args>
@@ -586,13 +591,14 @@ public:
   }
 #endif
 
+  _LIBCPP_VECTOR_SCALAR_OPERATION
   _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__position, this.__elements__),
-                           __invalidates__(this.__elements__),
+                           __destroys__(this.__elements__),
                            __from__(this.__elements__))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI iterator erase(const_iterator __position);
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI iterator erase(const_iterator __first, const_iterator __last);
 
-  _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__elements__))
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__destroys__(this.__elements__))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI void clear() _NOEXCEPT {
     size_type __old_size = size();
     __base_destruct_at_end(this->__begin_);
@@ -615,9 +621,10 @@ private:
   // P4341 v2: a vector's buffer is deep-const behind a constexpr variable —
   // no runtime writes ever happen through these members after constant
   // initialization completes — so its allocation may persist immutable.
-  _LIBCPP_IMMUTABLE_IF_CONSTEXPR pointer __begin_ = nullptr;
-  _LIBCPP_IMMUTABLE_IF_CONSTEXPR pointer __end_   = nullptr;
-  _LIBCPP_COMPRESSED_PAIR_SPEC(_LIBCPP_IMMUTABLE_IF_CONSTEXPR, pointer, __cap_ = nullptr, allocator_type, __alloc_);
+  _LIBCPP_IMMUTABLE_IF_CONSTEXPR pointer __begin_ _LIBCPP_POINTS_INTO(__elements__) = nullptr;
+  _LIBCPP_IMMUTABLE_IF_CONSTEXPR pointer __end_ _LIBCPP_POINTS_INTO(__elements__) = nullptr;
+  _LIBCPP_COMPRESSED_PAIR_SPEC(
+      _LIBCPP_IMMUTABLE_IF_CONSTEXPR, pointer, __cap_ _LIBCPP_POINTS_INTO(__elements__) = nullptr, allocator_type, __alloc_);
 
   //  Allocate space for __n objects
   //  throws length_error if __n > max_size()
@@ -1185,6 +1192,7 @@ _LIBCPP_CONSTEXPR_SINCE_CXX20 inline
 }
 
 template <class _Tp, class _Allocator>
+_LIBCPP_VECTOR_SCALAR_OPERATION
 _LIBCPP_CONSTEXPR_SINCE_CXX20 inline _LIBCPP_HIDE_FROM_ABI typename vector<_Tp, _Allocator>::iterator
 vector<_Tp, _Allocator>::erase(const_iterator __position) {
   _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(
@@ -1457,6 +1465,10 @@ template <>
 inline constexpr bool __format::__enable_insertable<vector<wchar_t>> = true;
 #  endif
 #endif // _LIBCPP_STD_VER >= 20
+
+#undef _LIBCPP_VECTOR_BORROW
+#undef _LIBCPP_VECTOR_SCALAR_OPERATION
+#undef _LIBCPP_VECTOR_DEFAULT_ALLOCATOR
 
 _LIBCPP_END_NAMESPACE_STD
 

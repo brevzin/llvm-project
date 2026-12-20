@@ -159,9 +159,10 @@ explicit trust cannot be called. Lambdas are still analyzed in context.
 There is **no body-based inference**. The default allows no external
 invalidation, escape or extra aliasing precondition. For a borrowed result,
 use the union of compatible reference targets and handle origins, including
-the receiver. Match unqualified scalar targets; a modeled handle can lend
-an integer reference and an owner can lend from any enabled region (neither
-model records an element type). Check returns against that upper bound.
+the receiver. Match unqualified scalar targets; include untyped regions
+conservatively. For typed regions match the element type to the result's
+scalar target (including a handle's unique pointer field when available).
+Check returns against that upper bound.
 A reference to an ordinary field depends on its containing object. A borrow
 from an independently invalidatable region still needs that region.
 
@@ -179,8 +180,8 @@ That count excludes the library boundary and the unverified `opaque` declaration
 
 ## Explicit contracts
 
-The prototype uses three core Clang attributes. `lifetime_region` declares a
-logical member on an owner. `lifetime_handle` marks a value carrying one
+`owns(name, T)` declares a typed owned region. `lifetime_region(name)` remains
+available for an untyped domain. `lifetime_handle` marks a value carrying one
 borrow. `lifetime_checked` on a function states a contract to verify or
 explicitly trust. Bare `[[clang::lifetime_checked]]` means no externally
 visible invalidation, no borrow escaping, no extra precondition. It does
@@ -211,18 +212,18 @@ struct [[clang::lifetime_handle]] iter {
     int* p;
 };
 
-struct [[clang::lifetime_region(elements)]] vec {
+struct [[clang::owns(elements, int, disjoint)]] vec {
     [[clang::lifetime_checked(trusted, from(this.elements))]]
     iter begin();
 
     [[clang::lifetime_checked(trusted, from(this.elements))]]
     iter end();
 
-    [[clang::lifetime_checked(trusted, invalidates(this.elements))]]
+    [[clang::lifetime_checked(trusted, destroys(this.elements))]]
     void clear();
 
     [[clang::lifetime_checked(trusted, same_sequence(i, this.elements),
-                              invalidates(this.elements), from(this.elements))]]
+                              destroys(this.elements), from(this.elements))]]
     iter erase(iter i);
 };
 ```
@@ -459,7 +460,7 @@ includes a command that verifies the exact error sites.
   exercises the same rules with different names, representations and methods.
   An unannotated `clear()` gets no special treatment. There is **no** spatial
   check for pointer increments or dereferences.
-- The checker models integer values, simple reference bindings, field
+- The checker models scalar values, simple reference bindings, field
   projections, named regions, full-expression and block expiry, branches and
   structured loops. Unsupported constructs, such as indirect calls, unmodeled
   cleanups, general writebacks or unsupported jumps, are intended to be hard
@@ -469,23 +470,14 @@ includes a command that verifies the exact error sites.
 
 ### Which specializations are trusted?
 
-Both class attributes accept an optional constant condition. Unlike function
-contract paths, this is an ordinary C++ expression, substituted for each
-specialization. For example, in user-facing spelling:
-
-```cpp
-template<class T, class A>
-class [[clang::lifetime_region(elements,
-          std::is_integral_v<T> && std::is_same_v<A, std::allocator<T>>)]] vector;
-```
-
 The annotations in libc++ are enabled in C++20 and later with this fork.
-The primary `vector` template opts in for integral elements and the default
-allocator, and `__wrap_iter` opts in for raw pointers to integral elements.
-No blanket trust for `vector<bool>`, bounded iterators, user-defined element
-destructors or custom allocators. Only annotated operations are available to
-checked callers. For now, even a non-reallocating `push_back` conservatively
-kills the whole region. A trusted destructor may retire only its own storage.
+`lifetime_handle` and the original `lifetime_region` accept an optional constant
+condition. Step 8 separates ownership from whether a particular operation has
+a usable contract: `lifetime_when(condition)` on a method controls the latter.
+The condition is an ordinary C++ expression, substituted for the specialization.
+A false condition does not remove the function from overload resolution or
+break unchecked callers. The operation is unavailable to checked callers.
+There is no blanket trust for all element types or allocators.
 
 ### Step 4: verify the iterator
 
@@ -533,8 +525,8 @@ descendants. **Even a singleton path isn't always one sequence**: both rows
 of `m` have the same abstract path. A stable row binding proves the two
 endpoints match; independent row selections do not. We still conservatively
 conflate arbitrary indices for invalidation. The [storage tests](../clang/test/SemaCXX/lifetime-place-storage.cpp)
-use a small `Matrix` model, not an assertion that `vector<vector<int>>` is
-already supported by libc++'s integral-element contracts.
+use a small `Matrix` model. Step 8 also tests destruction of a real
+`vector<vector<int>>`.
 
 ### Step 6: modular effects
 
@@ -616,3 +608,59 @@ final newline and reads on either side of a 4096-byte boundary. These examples
 exposed a need to join the two paths through short-circuit expressions. They
 also show where the trusted boundary still is: storage management and C I/O,
 not ordinary iteration.
+
+### Step 8: typed ownership and destruction
+
+A region declaration describes **what lives there**, not which operations are
+safe. In particular, knowing that an object owns `T`s does not justify calling
+arbitrary code in `T::~T`. Compare [Carbon's ownership design, Safety Unit 39](https://docs.google.com/document/d/144k9aoV7ABxcbJChjsuIwt7iRA5Jt-NIwpeW57de2xc/edit?tab=t.0).
+The spelling below is implemented in the [header-free tests](../clang/test/SemaCXX/lifetime-place-ownership.cpp):
+
+```cpp
+template<class T>
+struct [[clang::owns(items, T, disjoint)]] Allocation {
+    [[clang::points_into(items)]] T *first;
+    [[clang::points_into(items)]] T *last;
+    [[clang::lifetime_checked]] T *begin() const { return first; }
+    [[clang::lifetime_checked]] bool empty() const { return first == last; }
+    [[clang::lifetime_checked(trusted, destroys(this.items))]] void clear();
+};
+
+struct [[clang::region_alias(values, storage.items)]] Buffer {
+    Allocation<int> storage;
+    [[clang::lifetime_checked]] int *data() { return storage.begin(); }
+    [[clang::destroys(this.values)]] void reset() { storage.clear(); }
+};
+```
+
+- `points_into` relates a representation pointer to a region. The pointee
+  and element types must agree. This covers boundary positions, not just
+  dereferenceable pointers. It does **not** make uninitialized capacity into
+  live elements. The owner still has to maintain its representation invariant.
+- A region alias expands to the underlying field and region declarations,
+  so invalidation through either name affects the same borrows. An alias
+  creates no additional ownership or destruction obligation.
+- `invalidates` on a typed region permits relocation. It expires borrows of
+  the elements and of overlapping storage. A separate descendant allocation
+  marked `disjoint` may survive. Without `disjoint`, assume possible overlap.
+  Legacy untyped invalidations conservatively retire all descendants.
+- `destroys` is an upper bound on possible destruction, not a command to
+  destroy every element. It retires all descendants, including disjoint ones,
+  and requires a destruction contract for the element type. A wrapper cannot
+  promise only shallow invalidation when destroying class objects. For scalars
+  the two effects coincide. Neither annotation changes runtime behavior.
+- Implicit cleanup checks the type graph: owned elements, ordinary fields and
+  bases. A checked destructor may retire its own storage without writing an
+  effect clause. An unknown nontrivial destructor is **not** assumed local.
+  The checker doesn't yet model destructor effects through external borrows,
+  the number/order of live elements, general unwinding or allocator hooks.
+
+The [vector tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-place-sets.verify.cpp)
+exercise the distinction. The primary template owns `elements` of `T`.
+For raw representation pointers, Clang checks the bodies of `size()`,
+`empty()` and `capacity()` even if `~T` is unknown. `clear()` with the default
+allocator requires locally destructible `T`; it doesn't need to know how to
+move `T`. Growth and single-element erase remain restricted to arithmetic
+values and the default allocator. `~vector()` still trusts the implementation
+of storage reclamation, **not** arbitrary element destructors. This is not a
+proof of general `vector<T>` or a model for `vector<bool>`.

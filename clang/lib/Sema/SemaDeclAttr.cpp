@@ -7910,6 +7910,45 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
   case ParsedAttr::AT_Callback:
     handleCallbackAttr(S, D, AL);
     break;
+  case ParsedAttr::AT_LifetimeOwns: {
+    auto *Element = dyn_cast<TypeSourceInfo *>(AL.getArg(1));
+    if (!AL.isArgIdent(0) || !Element ||
+        (!Element->getType()->isDependentType() &&
+         !Element->getType()->isObjectType())) {
+      S.Diag(AL.getLoc(), diag::err_place_set)
+          << "expected a region name and object type";
+      break;
+    }
+    auto *Layout = AL.getNumArgs() == 3
+                       ? AL.getArgAsIdent(2)->getIdentifierInfo()
+                       : nullptr;
+    if (Layout && !Layout->isStr("disjoint") &&
+        !Layout->isStr("__disjoint__")) {
+      S.Diag(AL.getLoc(), diag::err_place_set) << "expected 'disjoint'";
+      break;
+    }
+    D->addAttr(LifetimeOwnsAttr::Create(
+        S.Context, AL.getArgAsIdent(0)->getIdentifierInfo(), Element, Layout,
+        AL));
+    break;
+  }
+  case ParsedAttr::AT_LifetimeRegionAlias:
+    D->addAttr(LifetimeRegionAliasAttr::Create(
+        S.Context, AL.getArgAsIdent(0)->getIdentifierInfo(),
+        AL.getArgAsIdent(1)->getIdentifierInfo(),
+        AL.getArgAsIdent(2)->getIdentifierInfo(), AL));
+    break;
+  case ParsedAttr::AT_LifetimeWhen:
+    D->addAttr(LifetimeWhenAttr::Create(S.Context, AL.getArgAsExpr(0), AL));
+    break;
+  case ParsedAttr::AT_LifetimePointsInto:
+    if (!AL.isArgIdent(0)) {
+      S.Diag(AL.getLoc(), diag::err_place_set) << "expected a region name";
+      break;
+    }
+    D->addAttr(LifetimePointsIntoAttr::Create(
+        S.Context, AL.getArgAsIdent(0)->getIdentifierInfo(), AL));
+    break;
   case ParsedAttr::AT_LifetimeRegion:
     if (!AL.isArgIdent(0)) {
       S.Diag(AL.getLoc(), diag::err_place_set) << "expected a region name";

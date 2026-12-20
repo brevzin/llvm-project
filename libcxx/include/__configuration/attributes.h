@@ -267,13 +267,17 @@
 
 // Experimental place-set contracts. These describe the audited boundary;
 // the compiler checks clients, not the implementation of a trusted primitive.
-#if _LIBCPP_STD_VER >= 20 && __has_cpp_attribute(_Clang::__lifetime_handle__)
-#  define _LIBCPP_LIFETIME_REGION(name, cond) [[_Clang::__lifetime_region__(name, cond)]]
+#if _LIBCPP_STD_VER >= 20 && __has_cpp_attribute(_Clang::__owns__)
+#  define _LIBCPP_OWNS(...) [[_Clang::__owns__(__VA_ARGS__)]]
+#  define _LIBCPP_POINTS_INTO(region) [[_Clang::__points_into__(region)]]
+#  define _LIBCPP_LIFETIME_WHEN(...) [[_Clang::__lifetime_when__(__VA_ARGS__)]]
 #  define _LIBCPP_LIFETIME_HANDLE(cond) [[_Clang::__lifetime_handle__(cond)]]
 #  define _LIBCPP_LIFETIME_TRUSTED(...) [[_Clang::__lifetime_checked__(__trusted__ __VA_OPT__(, ) __VA_ARGS__)]]
 #  define _LIBCPP_LIFETIME_CHECKED(...) [[_Clang::__lifetime_checked__(__VA_ARGS__)]]
 #else
-#  define _LIBCPP_LIFETIME_REGION(name, cond)
+#  define _LIBCPP_OWNS(...)
+#  define _LIBCPP_POINTS_INTO(region)
+#  define _LIBCPP_LIFETIME_WHEN(...)
 #  define _LIBCPP_LIFETIME_HANDLE(cond)
 #  define _LIBCPP_LIFETIME_TRUSTED(...)
 #  define _LIBCPP_LIFETIME_CHECKED(...)

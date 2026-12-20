@@ -729,6 +729,54 @@ unsigned Parser::ParseClangAttributeArgs(
   default:
     return ParseAttributeArgsCommon(AttrName, AttrNameLoc, Attrs, EndLoc,
                                     ScopeName, ScopeLoc, Form);
+  case ParsedAttr::AT_LifetimeOwns:
+  case ParsedAttr::AT_LifetimeRegionAlias: {
+    // owns(name, type-id [, disjoint]) and region_alias(name, field.region).
+    // Keep the type-id as a type, including its dependent spelling.
+    BalancedDelimiterTracker Parens(*this, tok::l_paren);
+    Parens.consumeOpen();
+    ArgsVector Args;
+    auto Identifier = [&] {
+      if (Tok.isNot(tok::identifier)) {
+        Diag(Tok.getLocation(), diag::err_expected) << tok::identifier;
+        return false;
+      }
+      Args.push_back(ParseIdentifierLoc());
+      return true;
+    };
+    if (!Identifier() || ExpectAndConsume(tok::comma)) {
+      Parens.skipToEnd();
+      return 0;
+    }
+    if (AttrKind == ParsedAttr::AT_LifetimeOwns) {
+      SourceLocation Loc = Tok.getLocation();
+      TypeResult Type = ParseTypeName();
+      if (!Type.isUsable()) {
+        Parens.skipToEnd();
+        return 0;
+      }
+      TypeSourceInfo *Info = nullptr;
+      QualType T = Actions.GetTypeFromParser(Type.get(), &Info);
+      Args.push_back(Info ? Info
+                          : Actions.Context.getTrivialTypeSourceInfo(T, Loc));
+      if (TryConsumeToken(tok::comma) && !Identifier()) {
+        Parens.skipToEnd();
+        return 0;
+      }
+    } else if (!Identifier() || ExpectAndConsume(tok::period) ||
+               !Identifier()) {
+      Parens.skipToEnd();
+      return 0;
+    }
+    if (Parens.consumeClose())
+      return 0;
+    if (EndLoc)
+      *EndLoc = Parens.getCloseLocation();
+    Attrs.addNew(AttrName, SourceRange(ScopeLoc, Parens.getCloseLocation()),
+                 AttributeScopeInfo(ScopeName, ScopeLoc), Args.data(),
+                 Args.size(), Form);
+    return Args.size();
+  }
   case ParsedAttr::AT_LifetimeChecked: {
     // These are place paths, not C++ expressions. In particular, the parameters
     // named here need not have been declared yet. Preserve token boundaries

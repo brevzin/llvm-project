@@ -5,7 +5,7 @@
 #include <span>
 #include <vector>
 
-#if __has_cpp_attribute(_Clang::__lifetime_handle__) && !defined(_LIBCPP_ABI_BOUNDED_ITERATORS_IN_VECTOR)
+#if __has_cpp_attribute(_Clang::__owns__) && !defined(_LIBCPP_ABI_BOUNDED_ITERATORS_IN_VECTOR)
 
 using V = std::vector<long>;
 
@@ -62,17 +62,67 @@ struct Element {
 template<class T>
 struct OtherAllocator : std::allocator<T> {};
 
+// Observing the representation doesn't call the element's destructor.
 [[clang::lifetime_checked]]
-void unsupported_element(std::vector<Element>& v) {
-  v.clear(); // expected-error {{has no verified lifetime contract}}
+bool observers(const std::vector<Element>& v) {
+  return v.empty() || v.size() == v.capacity();
 }
+
+[[clang::destroys(v.elements)]]
+void unsupported_element(std::vector<Element>& v) {
+  v.clear(); // expected-error {{element destruction is not known to be confined}}
+}
+
+[[clang::lifetime_checked]]
+void implicit_destruction() {
+  std::vector<Element> v; // expected-error {{owner destruction is not known to be confined}}
+}
+
+struct Local {
+  std::vector<int> payload;
+  Local() = default;
+  Local(const Local&) = default;
+  [[clang::lifetime_checked]] ~Local() { payload.clear(); }
+};
+
+[[clang::destroys(v.elements)]]
+void checked_destructor(std::vector<Local>& v) { v.clear(); }
+
+// Knowing how to destroy a Local does not tell us how to copy or move one.
+[[clang::invalidates(v.elements)]]
+void unsupported_copy(std::vector<Local>& v, const Local& x) {
+  v.push_back(x); // expected-error {{has no verified lifetime contract}}
+}
+
+[[clang::lifetime_checked]]
+void nested_local() {
+  std::vector<std::vector<int>> rows;
+  rows.clear();
+}
+
+[[clang::destroys(v.elements)]]
+long nested(std::vector<V>& v) {
+  auto i = v.front().begin();
+  v.clear(); // expected-note {{borrow invalidated here}}
+  return *i; // expected-error {{use of invalidated borrow}}
+}
+
+[[clang::lifetime_checked]]
+double non_integral() {
+  std::vector<double> v{1.0};
+  auto p = v.begin();
+  v.push_back(v.front()); // expected-note {{borrow invalidated here}}
+  return *p; // expected-error {{use of invalidated borrow}}
+}
+
+// The model is opt-in; the same instantiation remains usable in legacy code.
+void legacy(std::vector<Element>& v) { v.clear(); }
 
 [[clang::lifetime_checked]]
 void unsupported_allocator(std::vector<int, OtherAllocator<int>>& v) {
   v.clear(); // expected-error {{has no verified lifetime contract}}
 }
 
-#  if __has_cpp_attribute(clang::returns_from)
 namespace [[clang::lifetime_checked]] defaults {
 long& get(V& v, unsigned n) { return v[n]; }
 long& front(std::span<long> s) { return s.front(); }
@@ -128,7 +178,6 @@ void bad_loop() {
   }
 }
 } // namespace defaults
-#  endif
 
 #else
 // expected-no-diagnostics

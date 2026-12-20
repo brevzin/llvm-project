@@ -31,7 +31,7 @@
 _LIBCPP_BEGIN_NAMESPACE_STD
 
 template <class _Iter>
-class _LIBCPP_LIFETIME_HANDLE(__is_pointer(_Iter) && __is_integral(__remove_pointer(_Iter))) __wrap_iter {
+class _LIBCPP_LIFETIME_HANDLE(__is_pointer(_Iter) && __is_arithmetic(__remove_pointer(_Iter))) __wrap_iter {
 public:
   typedef typename iterator_traits<_Iter>::value_type value_type;
   typedef typename iterator_traits<_Iter>::difference_type difference_type;

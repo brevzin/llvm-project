@@ -2191,6 +2191,41 @@ def LifetimeRegion : InheritableAttr {
   let Documentation = [Undocumented];
 }
 
+// A typed owned region, optionally declared disjoint from its owner. Unlike
+// an arbitrary place set it can be used as the operand of destruction.
+def LifetimeOwns : InheritableAttr {
+  let Spellings = [CXX11<"clang", "owns">];
+  let Subjects = SubjectList<[CXXRecord], ErrorDiag>;
+  let Args = [IdentifierArgument<"Region">, TypeArgument<"Element">,
+              IdentifierArgument<"Layout", 1>];
+  let TemplateDependent = 1;
+  let Documentation = [Undocumented];
+}
+
+def LifetimePointsInto : InheritableAttr {
+  let Spellings = [CXX11<"clang", "points_into">];
+  let Subjects = SubjectList<[Field], ErrorDiag>;
+  let Args = [IdentifierArgument<"Region">];
+  let Documentation = [Undocumented];
+}
+
+def LifetimeRegionAlias : InheritableAttr {
+  let Spellings = [CXX11<"clang", "region_alias">];
+  let Subjects = SubjectList<[CXXRecord], ErrorDiag>;
+  let Args = [IdentifierArgument<"Region">, IdentifierArgument<"Member">,
+              IdentifierArgument<"Target">];
+  let Documentation = [Undocumented];
+}
+
+// Restrict an operation without removing the region from the type.
+def LifetimeWhen : Attr {
+  let Spellings = [CXX11<"clang", "lifetime_when">];
+  let Subjects = SubjectList<[Function], ErrorDiag>;
+  let Args = [ExprArgument<"Condition">];
+  let TemplateDependent = 1;
+  let Documentation = [Undocumented];
+}
+
 // A value carrying one borrow. The optional constant condition limits the
 // model to the template specializations for which the library audited it.
 def LifetimeHandle : InheritableAttr {
@@ -2204,7 +2239,8 @@ def LifetimeHandle : InheritableAttr {
 def LifetimeChecked : Attr {
   let Spellings = [CXX11<"clang", "lifetime_checked">,
                    CXX11<"clang", "returns_from">, CXX11<"clang", "invalidates">,
-                   CXX11<"clang", "disjoint">, CXX11<"clang", "same_sequence">];
+                   CXX11<"clang", "disjoint">, CXX11<"clang", "same_sequence">,
+                   CXX11<"clang", "destroys">];
   let Subjects = SubjectList<[Function, Namespace, CXXRecord], ErrorDiag>;
   let Args = [StringArgument<"Contract", 1>];
   let Documentation = [Undocumented];
