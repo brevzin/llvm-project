@@ -6,9 +6,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/AST/Attr.h"
-#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/ExprCXX.h"
-#include "clang/Basic/SourceManager.h"
 #include "clang/Sema/Sema.h"
 #include "clang/Sema/SemaDiagnostic.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -17,53 +15,96 @@
 using namespace clang;
 
 namespace {
-// Library assumptions for the experiment are deliberately narrow. In particular
-// a vector of arbitrary T could call user code during clear or reallocation.
-bool stdSpecialization(QualType T, StringRef Name) {
-  const auto *D = dyn_cast_or_null<ClassTemplateSpecializationDecl>(
-      T.getNonReferenceType()->getAsCXXRecordDecl());
-  if (!D || !D->isInStdNamespace() || D->getName() != Name ||
-      !D->getASTContext().getSourceManager().isInSystemHeader(D->getLocation()))
+const CXXRecordDecl *record(QualType T) {
+  auto *D = T.getNonReferenceType()->getAsCXXRecordDecl();
+  return D ? D->getDefinition() : nullptr;
+}
+
+// A class template can restrict its model to particular specializations. Use
+// the substituted condition, never the presence of an attribute on the pattern.
+bool enabled(const CXXRecordDecl *D, const Expr *Condition) {
+  if (!Condition)
+    return true;
+  if (Condition->isValueDependent())
     return false;
-  const auto &Args = D->getTemplateArgs();
-  if (!Args.size() || Args[0].getKind() != TemplateArgument::Type)
-    return false;
-  QualType Elem = Args[0].getAsType();
-  if (Name == "__wrap_iter")
-    return Elem->isPointerType() &&
-           Elem->getPointeeType()->isSpecificBuiltinType(BuiltinType::Int);
-  if (!Elem->isSpecificBuiltinType(BuiltinType::Int))
-    return false;
-  return Name != "vector" ||
-         (Args.size() == 2 && Args[1].getKind() == TemplateArgument::Type &&
-          stdSpecialization(Args[1].getAsType(), "allocator"));
+  auto Value = Condition->getIntegerConstantExpr(D->getASTContext());
+  return Value && !Value->isZero();
 }
 
 bool handle(QualType T) {
-  T = T.getNonReferenceType();
-  return T->isPointerType() || stdSpecialization(T, "__wrap_iter");
+  if (T.getNonReferenceType()->isPointerType())
+    return true;
+  const auto *D = record(T);
+  const auto *A = D ? D->getAttr<LifetimeHandleAttr>() : nullptr;
+  return A && D->hasTrivialDestructor() && enabled(D, A->getCondition());
 }
 
 bool supportedHandle(QualType T) {
   T = T.getNonReferenceType();
-  return stdSpecialization(T, "__wrap_iter") ||
-         (T->isPointerType() && T->getPointeeType()->isIntegerType());
+  return T->isPointerType() ? T->getPointeeType()->isIntegerType() : handle(T);
 }
 
-bool region(QualType T, StringRef Name) {
-  if (stdSpecialization(T, "vector"))
-    return Name == "elements";
-  const auto *D = T.getNonReferenceType()->getAsCXXRecordDecl();
-  if (!D || !D->hasDefinition())
+// Like attribute names, a region may be spelled __name__ in a header.
+// Normalize at both declaration and use so they produce identical kill keys.
+StringRef regionName(StringRef Name) {
+  if (Name.size() > 4 && Name.starts_with("__") && Name.ends_with("__"))
+    return Name.drop_front(2).drop_back(2);
+  return Name;
+}
+
+bool region(QualType T, StringRef Name = {}) {
+  const auto *D = record(T);
+  if (!D || D->hasAttr<LifetimeHandleAttr>())
     return false;
-  D = D->getDefinition();
-  for (auto *F : D->fields())
-    if (F->getName() == Name)
-      return false;
+  if (!Name.empty())
+    for (auto *F : D->fields())
+      if (F->getName() == Name)
+        return false;
   for (auto *A : D->specific_attrs<LifetimeRegionAttr>())
-    if (A->getRegion()->isStr(Name))
+    if ((Name.empty() || regionName(A->getRegion()->getName()) == Name) &&
+        enabled(D, A->getCondition()))
       return true;
   return false;
+}
+
+// Instantiation of an out-of-line definition may replace parameter names and
+// omit a non-inherited attribute on the in-class declaration. Find the source
+// of the contract on the pattern, not on a synthesized specialization.
+const FunctionDecl *contractSource(const FunctionDecl *F) {
+  if (auto *Pattern = F->getTemplateInstantiationPattern())
+    F = Pattern;
+  const FunctionDecl *Source = nullptr;
+  for (const auto *D : F->redecls()) {
+    if (!D->hasAttr<LifetimeCheckedAttr>())
+      continue;
+    if (Source)
+      return nullptr;
+    Source = D;
+  }
+  return Source;
+}
+
+// An audited destructor only retires its own storage. Scope and temporary
+// expiry already kill loans into it; no other destructor effects are modeled.
+bool owner(QualType T) {
+  if (!region(T))
+    return false;
+  const auto *D = record(T);
+  if (D->hasTrivialDestructor())
+    return true;
+  auto *Dtor = D->getDestructor();
+  auto *Source = Dtor ? contractSource(Dtor) : nullptr;
+  return Source &&
+         Source->getAttr<LifetimeCheckedAttr>()->getContract().trim() ==
+             "trusted";
+}
+
+// A member call's receiver is argument zero. Constructors produce a value
+// rather than consuming an already-live receiver.
+bool hasReceiver(const FunctionDecl *F) {
+  auto *M = dyn_cast<CXXMethodDecl>(F);
+  return M && M->isImplicitObjectMemberFunction() &&
+         !isa<CXXConstructorDecl>(M);
 }
 
 // The attribute parser preserved token boundaries. Resolve roots to parameter
@@ -79,7 +120,10 @@ struct Contract {
   bool Trusted = false;
   bool Contextual = false;
 
-  bool parse(const FunctionDecl *F, StringRef Text) {
+  bool parse(const FunctionDecl *F, const FunctionDecl *Source) {
+    if (F->getNumParams() != Source->getNumParams())
+      return false;
+    StringRef Text = Source->getAttr<LifetimeCheckedAttr>()->getContract();
     auto word = [&]() { return Text.split(' ').first; };
     auto take = [&](StringRef S) {
       if (word() != S || Text.empty())
@@ -87,33 +131,48 @@ struct Contract {
       Text = Text.split(' ').second;
       return true;
     };
+    const unsigned Offset = hasReceiver(F);
     auto path = [&](Path &P) {
       P.Origin = Text.consume_front("origin ( ");
-      for (P.Param = 0; P.Param < F->getNumParams(); ++P.Param) {
-        const auto *V = F->getParamDecl(P.Param);
-        if (!V->getIdentifier() || !take(V->getName()))
-          continue;
-        if (P.Origin)
-          return handle(V->getType()) && take(")");
-        if (take(".")) {
-          P.Region = word();
-          return region(V->getType(), P.Region) && take(P.Region);
+      QualType T;
+      if (Offset && take("this")) {
+        P.Param = 0;
+        T = cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
+      } else {
+        for (unsigned I = 0; I != F->getNumParams(); ++I) {
+          const auto *V = Source->getParamDecl(I);
+          if (V->getIdentifier() && take(V->getName())) {
+            P.Param = I + Offset;
+            T = F->getParamDecl(I)->getType();
+            break;
+          }
         }
-        return V->getType()->isReferenceType() || handle(V->getType());
+        if (T.isNull())
+          return false;
       }
-      return false;
+      if (P.Origin)
+        return handle(T) && take(")");
+      if (take(".")) {
+        P.Region = regionName(word());
+        return !P.Region.empty() && region(T, P.Region) && take(word());
+      }
+      if (auto *D = record(T); D && D->hasAttr<LifetimeHandleAttr>())
+        return handle(T);
+      return P.Param < Offset || T->isReferenceType() || handle(T);
     };
     if (Text.empty())
       return true;
-    if (take("contextual")) {
+    if (take("trusted")) {
+      Trusted = true;
+      if (Text.empty())
+        return true;
+      if (!take(","))
+        return false;
+    } else if (take("contextual")) {
       Contextual = true;
       return Text.empty() && F->getReturnType()->isVoidType();
     }
     do {
-      if (!Trusted && take("trusted")) {
-        Trusted = true;
-        continue;
-      }
       StringRef Op = word();
       if (!take(Op) || !take("("))
         return false;
@@ -123,10 +182,11 @@ struct Contract {
           if (!path(P))
             return false;
           if (Op == "from") {
-            const auto *V = F->getParamDecl(P.Param);
-            if (!P.Origin &&
-                (!V->getType()->isReferenceType() || handle(V->getType())))
-              return false;
+            if (!P.Origin && P.Param >= Offset) {
+              QualType T = F->getParamDecl(P.Param - Offset)->getType();
+              if (!T->isReferenceType() || handle(T))
+                return false;
+            }
             From.push_back(P);
           } else {
             if (P.Region.empty())
@@ -290,10 +350,8 @@ class Checker {
         if (Loan.Dead.isValid())
           continue;
         for (Place P : Loan.Sources) {
-          // Invalidating an interior doesn't invalidate its owner.
-          if (!K.Region.empty() && P.Region.empty() && !P.Incoming && P.Root &&
-              stdSpecialization(P.Root->getType(), "vector"))
-            continue;
+          // Killing an interior spares its own ancestor, but a different
+          // parameter might itself refer to an object in that interior.
           if (K.contains(P) || (K.Root != P.Root && overlaps(K, P))) {
             Loan.Dead = Loc;
             break;
@@ -334,6 +392,7 @@ class Checker {
 
   Value eval(const Expr *E);
   Value call(const CallExpr *E);
+  Value apply(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc);
   void declare(const VarDecl *V);
   bool statement(const Stmt *St);
   void contextual(const FunctionDecl *F, const CallExpr *E,
@@ -398,7 +457,7 @@ Value Checker::eval(const Expr *E) {
   if (auto *B = dyn_cast<CXXBindTemporaryExpr>(E)) {
     // A lifetime-extended aggregate temporary can run an arbitrary destructor
     // without any constructor or explicit call appearing in its initializer.
-    if (!stdSpecialization(B->getType(), "vector"))
+    if (!owner(B->getType()))
       return unsupported(E);
     return eval(B->getSubExpr());
   }
@@ -417,19 +476,23 @@ Value Checker::eval(const Expr *E) {
     }
   }
   if (auto *C = dyn_cast<CXXConstructExpr>(E)) {
-    if (stdSpecialization(C->getType(), "__wrap_iter") &&
-        C->getNumArgs() == 1 && handle(C->getArg(0)->getType()))
-      return eval(C->getArg(0));
-    if (stdSpecialization(C->getType(), "vector") &&
-        (C->isStdInitListInitialization() || C->getNumArgs() == 0)) {
-      for (auto *A : C->arguments())
-        eval(A);
-      return {};
+    const auto *Ctor = C->getConstructor();
+    if (Ctor->isTrivial()) {
+      if (Ctor->isCopyOrMoveConstructor() && C->getNumArgs() == 1 &&
+          handle(C->getType()))
+        return eval(C->getArg(0));
+      if (!C->getNumArgs() && Ctor->getParent()->hasTrivialDestructor())
+        return {};
     }
-    if (C->getConstructor()->isTrivial() && !C->getNumArgs() &&
-        C->getConstructor()->getParent()->hasTrivialDestructor())
-      return {};
-    return unsupported(E);
+    if (!handle(C->getType()) && !owner(C->getType()))
+      return unsupported(E);
+    unsigned Before = Mutations;
+    SmallVector<Value, 4> Args;
+    for (auto *A : C->arguments())
+      Args.push_back(eval(A));
+    if (Mutations != Before)
+      return unsupported(E);
+    return apply(Ctor, Args, E->getExprLoc());
   }
   if (auto *L = dyn_cast<CXXStdInitializerListExpr>(E))
     return eval(L->getSubExpr());
@@ -499,10 +562,15 @@ Value Checker::call(const CallExpr *E) {
   if (!Member && !Op &&
       !isa<DeclRefExpr>(E->getCallee()->IgnoreParenImpCasts()))
     return unsupported(E);
-  bool Library = S.getSourceManager().isInSystemHeader(F->getLocation());
-  if (Library && Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2 &&
-      stdSpecialization(Op->getArg(0)->getType(), "__wrap_iter"))
-    return assign(Op->getArg(0), Op->getArg(1));
+  // Only trivial special members are transparent copies. In particular a
+  // converting constructor or arbitrary operator= needs its own contract.
+  if (Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2 &&
+      handle(Op->getArg(0)->getType())) {
+    const auto *M = cast<CXXMethodDecl>(F);
+    if (M->isTrivial() && M->isCopyOrMoveConstructorOrAssignment())
+      return assign(Op->getArg(0), Op->getArg(1));
+    return unsupported(E);
+  }
 
   // Do not assume an order among side-effecting arguments. Initially reject
   // nested writes/invalidations rather than evaluating just one permutation.
@@ -517,74 +585,72 @@ Value Checker::call(const CallExpr *E) {
   if (Before != Mutations)
     return unsupported(E);
 
-  if (Library && Member &&
-      stdSpecialization(Member->getImplicitObjectArgument()->getType(),
-                        "vector")) {
-    Value Elements = Args.front().project("elements");
-    StringRef Name = F->getIdentifier() ? F->getName() : StringRef();
-    if (Name == "begin" || Name == "end" || Name == "front")
-      return Elements;
-    if (Name == "empty" || Name == "size")
-      return {};
-    if (Name == "erase" && Args.size() == 2) {
-      if (!same(Args[1], Elements))
-        error(Loc, "erase position is not known to belong to this sequence");
-      kill(Elements, Loc);
-      return Elements;
-    }
-    if (Name == "clear" || Name == "push_back") {
-      kill(Elements, Loc);
-      return {};
-    }
-    return unsupported(E);
+  if (Op && Op->getOperator() == OO_Call && !Args.empty() &&
+      Args.front().Callback && Args.front().Callback->getCallOperator() == F) {
+    contextual(F, E, ArrayRef<Value>(Args).drop_front());
+    return {};
   }
-  if (Op && !Args.empty()) {
-    auto T = Op->getArg(0)->getType();
-    if (Library && Op->getOperator() == OO_Subscript &&
-        stdSpecialization(T, "vector"))
-      return Args[0].project("elements");
-    if (Library && stdSpecialization(T, "__wrap_iter")) {
-      switch (Op->getOperator()) {
-      case OO_Star:
-      case OO_PlusPlus:
-        return Args[0];
-      case OO_EqualEqual:
-      case OO_ExclaimEqual:
-        if (Args.size() != 2 || !same(Args[0], Args[1]))
-          error(Loc, "cannot prove positions belong to the same sequence");
-        return {};
-      default:
-        return unsupported(E);
-      }
-    }
-    if (Op->getOperator() == OO_Call && Args.front().Callback &&
-        Args.front().Callback->getCallOperator() == F) {
-      contextual(F, E, ArrayRef<Value>(Args).drop_front());
-      return {};
-    }
-  }
-
-  auto I = Specs.find(F);
-  if (I == Specs.end()) {
-    if (auto *Pattern = F->getTemplateInstantiationPattern())
-      I = Specs.find(Pattern);
-    if (I == Specs.end() || !I->second.Contextual) {
-      error(Loc, "call to '" + F->getNameAsString() +
-                     "' has no verified lifetime contract");
-      return {};
-    }
-  }
-  const Contract &C = I->second;
-  if (C.Contextual) {
+  auto *Pattern = F->getTemplateInstantiationPattern();
+  auto I = Specs.find(Pattern ? Pattern : F);
+  if (I != Specs.end() && I->second.Contextual) {
     contextual(F, E, Args);
     return {};
   }
-  if (Args.size() != F->getNumParams())
-    return unsupported(E);
+  return apply(F, Args, Loc);
+}
+
+// Bind a trusted template's contract on the selected specialization. Use the
+// parameter names on the annotated declaration, not an out-of-line definition.
+bool trustedContract(const FunctionDecl *F, Contract &C) {
+  if (isa<CXXDestructorDecl>(F) || F->isVariadic())
+    return false;
+  const FunctionDecl *Source = contractSource(F);
+  if (!Source || !C.parse(F, Source) || !C.Trusted)
+    return false;
+  if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(F))
+    return handle(Ctor->getFunctionObjectParameterType()) == !C.From.empty();
+  QualType T = F->getReturnType();
+  if (hasReceiver(F)) {
+    QualType Self = cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
+    if (!handle(Self) && !region(Self))
+      return false;
+    // A handle's own storage is not its origin. The only supported borrow of
+    // the slot is a return of *this by reference (e.g. prefix increment).
+    if (handle(Self) && llvm::any_of(C.From, [](const Path &P) {
+          return P.Param == 0 && !P.Origin;
+        }))
+      return C.From.size() == 1 && T->isLValueReferenceType() &&
+             F->getASTContext().hasSameUnqualifiedType(T.getNonReferenceType(),
+                                                       Self);
+  }
+  if (T->isReferenceType() && handle(T))
+    return false;
+  if (T->isReferenceType() || supportedHandle(T))
+    return !C.From.empty() &&
+           (supportedHandle(T) || T.getNonReferenceType()->isIntegerType());
+  return (T->isIntegerType() || T->isVoidType()) && C.From.empty();
+}
+
+Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
+                     SourceLocation Loc) {
+  Contract Trusted;
+  auto I = Specs.find(F);
+  if (I == Specs.end() && !trustedContract(F, Trusted)) {
+    error(Loc, "call to '" + F->getNameAsString() +
+                   "' has no verified lifetime contract");
+    return {};
+  }
+  const Contract &C = I == Specs.end() ? Trusted : I->second;
+  if (Args.size() != F->getNumParams() + hasReceiver(F)) {
+    error(Loc, "unsupported call argument list");
+    return {};
+  }
   for (const auto &[X, Y] : C.Separate) {
     Value A = bind(X, Args), B = bind(Y, Args);
-    if (A.Sources.empty() || B.Sources.empty())
-      return unsupported(E);
+    if (A.Sources.empty() || B.Sources.empty()) {
+      error(Loc, "cannot establish argument origin");
+      return {};
+    }
     for (Place P : A.Sources)
       for (Place Q : B.Sources)
         if (overlaps(P, Q))
@@ -595,15 +661,19 @@ Value Checker::call(const CallExpr *E) {
       error(Loc, "cannot prove arguments belong to the same sequence");
   for (const Path &P : C.Kills) {
     Value K = bind(P, Args);
-    if (K.Sources.empty())
-      return unsupported(E);
+    if (K.Sources.empty()) {
+      error(Loc, "cannot establish invalidation target");
+      return {};
+    }
     kill(K, Loc);
   }
   Value Result;
   for (const Path &P : C.From) {
     Value V = bind(P, Args);
-    if (V.Sources.empty())
-      return unsupported(E);
+    if (V.Sources.empty()) {
+      error(Loc, "cannot establish result origin");
+      return {};
+    }
     Result.merge(V);
   }
   return Result;
@@ -655,15 +725,14 @@ void Checker::contextual(const FunctionDecl *F, const CallExpr *E,
 // Admit aggregates of independent owners, not aggregates hiding handles,
 // nontrivial cleanups, or overlapping storage.
 bool supportedObject(QualType T) {
-  if (T->isIntegerType() || stdSpecialization(T, "vector"))
+  if (T->isIntegerType() || owner(T))
     return true;
   const auto *D = T->getAsCXXRecordDecl();
   if (!D || !D->hasDefinition() || D->isUnion() || !D->isAggregate() ||
       D->getNumBases() || D->hasUserDeclaredDestructor())
     return false;
   for (auto *F : D->fields())
-    if (!F->getType()->isIntegerType() &&
-        !stdSpecialization(F->getType(), "vector"))
+    if (!F->getType()->isIntegerType() && !owner(F->getType()))
       return false;
   return true;
 }
@@ -677,6 +746,20 @@ void Checker::declare(const VarDecl *D) {
   }
   if (T->isReferenceType() && handle(T)) {
     auto *Target = D->hasInit() ? slot(D->getInit()) : nullptr;
+    if (!Target && D->hasInit()) {
+      // Check the call before using the from(this) guarantee above. A
+      // reference bound to ++i must follow later assignments to i.
+      const Expr *Init = D->getInit()->IgnoreParenImpCasts();
+      if (Init->isLValue() && isa<CallExpr>(Init)) {
+        eval(Init);
+        if (Failed)
+          return;
+        if (auto *M = dyn_cast<CXXMemberCallExpr>(Init))
+          Target = slot(M->getImplicitObjectArgument());
+        else if (auto *Op = dyn_cast<CXXOperatorCallExpr>(Init))
+          Target = slot(Op->getArg(0));
+      }
+    }
     if (!Target || !Slots.count(Target))
       error(D->getLocation(), "expected a single tracked handle slot");
     else
@@ -830,15 +913,14 @@ void Sema::CheckPlaceSetFunctions() {
              "object parameter";
       continue;
     }
-    if (!C.parse(F, A->getContract())) {
+    if (!C.parse(F, F) || C.Trusted) {
       Diag(A->getLocation(), diag::err_place_set)
           << "invalid lifetime contract";
       continue;
     }
-    if (C.Trusted == F->doesThisDeclarationHaveABody()) {
+    if (!F->doesThisDeclarationHaveABody()) {
       Diag(A->getLocation(), diag::err_place_set)
-          << (C.Trusted ? "trusted primitive must be declaration-only"
-                        : "checked function requires a definition");
+          << "checked function requires a definition";
       continue;
     }
     if (!C.Contextual) {
@@ -866,7 +948,7 @@ void Sema::CheckPlaceSetFunctions() {
   }
   for (auto *F : PlaceSetFunctions) {
     auto I = Specs.find(F);
-    if (I != Specs.end() && !I->second.Trusted && !I->second.Contextual)
+    if (I != Specs.end() && !I->second.Contextual)
       Checker(*this, Specs, F, I->second).run();
   }
   PlaceSetFunctions.clear();

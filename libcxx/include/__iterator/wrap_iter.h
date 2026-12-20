@@ -31,7 +31,7 @@
 _LIBCPP_BEGIN_NAMESPACE_STD
 
 template <class _Iter>
-class __wrap_iter {
+class _LIBCPP_LIFETIME_HANDLE(__is_pointer(_Iter) && __is_integral(__remove_pointer(_Iter))) __wrap_iter {
 public:
   typedef typename iterator_traits<_Iter>::value_type value_type;
   typedef typename iterator_traits<_Iter>::difference_type difference_type;
@@ -53,18 +53,22 @@ public:
                      _Or<is_same<reference, __iterator_reference<_OtherIter> >,
                          is_same<reference, __make_const_lvalue_ref<__iterator_reference<_OtherIter> > > > >::value,
                 int> = 0>
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(__u)))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 __wrap_iter(const __wrap_iter<_OtherIter>& __u) _NOEXCEPT
       : __i_(__u.__i_) {}
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 reference operator*() const _NOEXCEPT {
     return *__i_;
   }
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 pointer operator->() const _NOEXCEPT {
     return std::__to_address(__i_);
   }
+  _LIBCPP_LIFETIME_TRUSTED(__from__(this))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 __wrap_iter& operator++() _NOEXCEPT {
     ++__i_;
     return *this;
   }
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 __wrap_iter operator++(int) _NOEXCEPT {
     __wrap_iter __tmp(*this);
     ++(*this);
@@ -119,12 +123,14 @@ private:
   template <class _Tp, size_t _Size>
   friend struct array;
 
+  _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__x, __y))
   _LIBCPP_HIDE_FROM_ABI friend _LIBCPP_CONSTEXPR bool
   operator==(const __wrap_iter& __x, const __wrap_iter& __y) _NOEXCEPT {
     return __x.__i_ == __y.__i_;
   }
 
   template <class _Iter2>
+  _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__x, __y))
   _LIBCPP_HIDE_FROM_ABI friend _LIBCPP_CONSTEXPR bool
   operator==(const __wrap_iter& __x, const __wrap_iter<_Iter2>& __y) _NOEXCEPT {
     return __x.__i_ == __y.__i_;

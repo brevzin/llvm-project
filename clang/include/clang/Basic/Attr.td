@@ -2186,7 +2186,18 @@ def ExplicitInit : InheritableAttr {
 def LifetimeRegion : InheritableAttr {
   let Spellings = [CXX11<"clang", "lifetime_region">];
   let Subjects = SubjectList<[CXXRecord], ErrorDiag>;
-  let Args = [IdentifierArgument<"Region">];
+  let Args = [IdentifierArgument<"Region">, ExprArgument<"Condition", 1>];
+  let TemplateDependent = 1;
+  let Documentation = [Undocumented];
+}
+
+// A value carrying one borrow. The optional constant condition limits the
+// model to the template specializations for which the library audited it.
+def LifetimeHandle : InheritableAttr {
+  let Spellings = [CXX11<"clang", "lifetime_handle">];
+  let Subjects = SubjectList<[CXXRecord], ErrorDiag>;
+  let Args = [ExprArgument<"Condition", 1>];
+  let TemplateDependent = 1;
   let Documentation = [Undocumented];
 }
 

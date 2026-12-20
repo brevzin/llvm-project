@@ -7916,7 +7916,12 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
       break;
     }
     D->addAttr(LifetimeRegionAttr::Create(
-        S.Context, AL.getArgAsIdent(0)->getIdentifierInfo(), AL));
+        S.Context, AL.getArgAsIdent(0)->getIdentifierInfo(),
+        AL.getNumArgs() == 2 ? AL.getArgAsExpr(1) : nullptr, AL));
+    break;
+  case ParsedAttr::AT_LifetimeHandle:
+    D->addAttr(LifetimeHandleAttr::Create(
+        S.Context, AL.getNumArgs() ? AL.getArgAsExpr(0) : nullptr, AL));
     break;
   case ParsedAttr::AT_LifetimeChecked: {
     StringRef Contract;
@@ -7927,7 +7932,10 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
       break;
     }
     D->addAttr(LifetimeCheckedAttr::Create(S.Context, Contract, AL));
-    S.PlaceSetFunctions.push_back(cast<FunctionDecl>(D));
+    // Imported contracts are bound on use, after template substitution.
+    // Merely including a library header shouldn't schedule any body checks.
+    if (!Contract.starts_with("trusted "))
+      S.PlaceSetFunctions.push_back(cast<FunctionDecl>(D));
     break;
   }
   case ParsedAttr::AT_LifetimeCaptureBy:

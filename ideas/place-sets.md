@@ -138,9 +138,10 @@ safe to return `y`.
 
 ## A spelling to try
 
-For the prototype use two Clang attributes. `lifetime_region` declares a
-logical member on a class. `lifetime_checked` on a function requires proof
-of its contract. Bare `[[clang::lifetime_checked]]` means no externally
+The prototype uses three Clang attributes. `lifetime_region` declares a
+logical member on an owner. `lifetime_handle` marks a value carrying one
+borrow. `lifetime_checked` on a function states a contract to verify or
+explicitly trust. Bare `[[clang::lifetime_checked]]` means no externally
 visible invalidation, no borrow escaping, no extra precondition. It does
 **not** mean pure. Local destruction is fine.
 
@@ -156,28 +157,43 @@ auto front(std::span<int> s) -> int& {
     return s.front();
 }
 
-// Declaration-only primitives at the trusted boundary.
-using iter = int*;
+struct [[clang::lifetime_handle]] iter {
+    [[clang::lifetime_checked(trusted, from(origin(this)))]]
+    int& operator*() const;
+
+    [[clang::lifetime_checked(trusted, from(this))]]
+    iter& operator++();
+
+    [[clang::lifetime_checked(trusted, same_sequence(a, b))]]
+    friend bool operator==(iter a, iter b) { return a.p == b.p; }
+
+    int* p;
+};
+
 struct [[clang::lifetime_region(elements)]] vec {
-    [[clang::lifetime_checked(trusted, from(v.elements))]]
-    auto begin(this vec& v) -> iter;
+    [[clang::lifetime_checked(trusted, from(this.elements))]]
+    iter begin();
 
-    [[clang::lifetime_checked(trusted, from(v.elements))]]
-    auto end(this vec& v) -> iter;
+    [[clang::lifetime_checked(trusted, from(this.elements))]]
+    iter end();
 
-    [[clang::lifetime_checked(trusted, from(v.elements))]]
-    auto front(this vec& v) -> int&;
+    [[clang::lifetime_checked(trusted, invalidates(this.elements))]]
+    void clear();
 
-    [[clang::lifetime_checked(trusted, invalidates(v.elements))]]
-    void clear(this vec& v);
-
-    [[clang::lifetime_checked(trusted, same_sequence(i, v.elements),
-                              invalidates(v.elements), from(v.elements))]]
-    auto erase(this vec& v, iter i) -> iter;
+    [[clang::lifetime_checked(trusted, same_sequence(i, this.elements),
+                              invalidates(this.elements), from(this.elements))]]
+    iter erase(iter i);
 };
 ```
 
-Parse the attribute arguments as a small grammar, **not** C++ expressions.
+`this` in a contract names the implicit object, not a pointer. `*i` borrows
+what `i` points into. Prefix `++i` returns the iterator slot itself. In
+`auto& r = ++i; i = b.begin();`, `r` sees the new loan from `b`. A trusted
+operation promises not to retarget an incoming handle unless modeled. Only
+trivial copy/move construction and assignment propagate loans automatically;
+a converting constructor needs its own `from(origin(source))` contract.
+
+Parse function contracts as a small grammar, **not** C++ expressions.
 Resolve names after collecting parameters, as `lifetime_capture_by` does in
 [`SemaDeclAttr.cpp`](../clang/lib/Sema/SemaDeclAttr.cpp). Normalize parameters
 by index across redeclarations. A region is scoped to the class, adds no data
@@ -377,8 +393,9 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -fsyntax-only \
   -DCHECK_PLACES -Wno-dangling-gsl ideas/place-sets.cpp
 
 # Check the language tests without any library headers. Expect success.
-build/bin/clang -cc1 -std=c++26 -fsyntax-only -verify \
-  clang/test/SemaCXX/lifetime-place-sets.cpp
+for test in clang/test/SemaCXX/lifetime-place-{sets,handles}.cpp; do
+  build/bin/clang -cc1 -std=c++26 -fsyntax-only -verify "$test"
+done
 ```
 
 [The implementation](../clang/lib/Sema/SemaPlaceSets.cpp) runs at translation
@@ -389,17 +406,21 @@ includes a command that verifies the exact error sites.
 
 - An ordinary checked function needs a single visible definition. Check its
   body once with symbolic parameters. At a call, use the declared summary.
-  `trusted` instead imports an audited declaration with no body. Neither is
-  inferred from a name or from `const`.
+  `trusted` imports a contract **without checking the implementation**, even
+  when it is inline. This is how allocator internals enter the experiment.
+  An implicit receiver is currently supported for trusted methods only.
 - `contextual` is a third, experimental option for small void algorithms.
   Analyze the instantiated body in the caller's state. This is how `visit`
   sees the actual lambda captures and `retarget` changes the caller's iterator
   slot. There is no separate verification of an uncalled contextual body.
   Calls from unchecked code give no guarantees.
-- The library model recognizes a few operations of this libc++'s `vector<int>`
-  with its default allocator and `__wrap_iter`. The header-free tests instead
-  declare abstract regions and use integer pointers as positions. In particular
-  there is **no** spatial check for pointer increments or dereferences.
+- Step 1 recognized `vector<int>` and `__wrap_iter` in Clang. Step 2 moves
+  the contracts into [vector.h](../libcxx/include/__vector/vector.h) and
+  [wrap_iter.h](../libcxx/include/__iterator/wrap_iter.h). The header-free
+  [Recorder/Cursor test](../clang/test/SemaCXX/lifetime-place-handles.cpp)
+  exercises the same rules with different names, representations and methods.
+  An unannotated `clear()` gets no special treatment. There is **no** spatial
+  check for pointer increments or dereferences.
 - The checker models integer values, simple reference bindings, one field
   projection, named regions, full-expression and block expiry, branches and
   structured loops. Unsupported constructs, such as indirect calls, unmodeled
@@ -407,6 +428,31 @@ includes a command that verifies the exact error sites.
   errors. There are limits on contextual depth, analysis work and loop passes.
   This isn't an exhaustive audit of C++ ASTs, exception paths, implicit calls,
   aliasing or the library assumptions.
+
+### Which specializations are trusted?
+
+Both class attributes accept an optional constant condition. Unlike function
+contract paths, this is an ordinary C++ expression, substituted for each
+specialization. For example, in user-facing spelling:
+
+```cpp
+template<class T, class A>
+class [[clang::lifetime_region(elements,
+          std::is_integral_v<T> && std::is_same_v<A, std::allocator<T>>)]] vector;
+```
+
+The annotations in libc++ are enabled in C++20 and later with this fork.
+The primary `vector` template opts in for integral elements and the default
+allocator, and `__wrap_iter` opts in for raw pointers to integral elements.
+No blanket trust for `vector<bool>`, bounded iterators, user-defined element
+destructors or custom allocators. Only annotated operations are available to
+checked callers. For now, even a non-reallocating `push_back` conservatively
+kills the whole region. A trusted destructor may retire only its own storage.
+
+To repeat the dependency test, compile a checked `int first(std::vector<int>& v)`
+returning `*v.begin()` against the Step 1 headers. The Step 2 compiler rejects
+`begin` for lack of a contract; it accepts the same source with the new headers.
+Rebuild both components with `cd build && ./ninja.sh clang && ./ninja.sh cxx runtimes-test-depends`.
 
 [Clang's documentation](../clang/docs/LifetimeSafety.rst) explicitly describes
 bug finding. It already has loan propagation and liveness. But

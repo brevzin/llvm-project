@@ -737,8 +737,8 @@ unsigned Parser::ParseClangAttributeArgs(
     std::string Text;
     unsigned Depth = 0;
     while (Depth || Tok.isNot(tok::r_paren)) {
-      if (!Tok.isOneOf(tok::identifier, tok::period, tok::comma, tok::l_paren,
-                       tok::r_paren)) {
+      if (!Tok.isOneOf(tok::identifier, tok::kw_this, tok::period, tok::comma,
+                       tok::l_paren, tok::r_paren)) {
         Diag(Tok.getLocation(), diag::err_expected) << tok::identifier;
         SkipUntil(tok::r_paren, StopAtSemi);
         return 0;
@@ -747,7 +747,13 @@ unsigned Parser::ParseClangAttributeArgs(
         ++Depth;
       else if (Tok.is(tok::r_paren))
         --Depth;
-      Text += PP.getSpelling(Tok);
+      // Permit macro-safe spellings of contract keywords in library headers
+      // without changing the spelling of parameter names.
+      if (Tok.is(tok::identifier) &&
+          (Text.empty() || NextToken().is(tok::l_paren)))
+        Text += normalizeAttrName(Tok.getIdentifierInfo()->getName());
+      else
+        Text += PP.getSpelling(Tok);
       Text += ' ';
       ConsumeAnyToken();
     }

@@ -265,6 +265,18 @@
       "warning",                                                                                                       \
       "nonnull")
 
+// Experimental place-set contracts. These describe the audited boundary;
+// the compiler checks clients, not the implementation of a trusted primitive.
+#if _LIBCPP_STD_VER >= 20 && __has_cpp_attribute(_Clang::__lifetime_handle__)
+#  define _LIBCPP_LIFETIME_REGION(name, cond) [[_Clang::__lifetime_region__(name, cond)]]
+#  define _LIBCPP_LIFETIME_HANDLE(cond) [[_Clang::__lifetime_handle__(cond)]]
+#  define _LIBCPP_LIFETIME_TRUSTED(...) [[_Clang::__lifetime_checked__(__trusted__ __VA_OPT__(, ) __VA_ARGS__)]]
+#else
+#  define _LIBCPP_LIFETIME_REGION(name, cond)
+#  define _LIBCPP_LIFETIME_HANDLE(cond)
+#  define _LIBCPP_LIFETIME_TRUSTED(...)
+#endif
+
 #if __has_cpp_attribute(_Clang::__lifetimebound__)
 #  define _LIBCPP_LIFETIMEBOUND [[_Clang::__lifetimebound__]]
 #else

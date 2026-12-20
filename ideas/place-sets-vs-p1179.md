@@ -6,7 +6,7 @@ Three different things are being compared:
 
 1. [P1179R1, *Lifetime safety: Preventing common dangling*](https://github.com/isocpp/CppCoreGuidelines/blob/5baf9fe252d034e8363217efc6e12c2215f2a442/docs/Lifetime.pdf), read as written. Page numbers below refer to the paper. This is not a claim about every implementation or every Profiles paper.
 2. The fork's **existing** `-Wlifetime-safety-all` analysis, run on ordinary libc++ code. This isn't an implementation of P1179R1's exact rules.
-3. The **experimental** `[[clang::lifetime_checked]]` checker with explicit contracts and a small built-in model of libc++ `vector<int>`.
+3. The **experimental** `[[clang::lifetime_checked]]` checker with explicit contracts. Step 1 built a small model of `vector<int>` into Clang; Step 2 uses trusted contracts in libc++ instead. The same corpus runs in both.
 
 The place-set idea itself is not the contribution. P1179 already has possible targets, generations of owned storage, joins, kills, function pre/postconditions and annotations for iterator pairs. The interesting differences are the obligations on definitions, the information preserved at joins, and what happens when proof fails.
 
