@@ -271,10 +271,12 @@
 #  define _LIBCPP_LIFETIME_REGION(name, cond) [[_Clang::__lifetime_region__(name, cond)]]
 #  define _LIBCPP_LIFETIME_HANDLE(cond) [[_Clang::__lifetime_handle__(cond)]]
 #  define _LIBCPP_LIFETIME_TRUSTED(...) [[_Clang::__lifetime_checked__(__trusted__ __VA_OPT__(, ) __VA_ARGS__)]]
+#  define _LIBCPP_LIFETIME_CHECKED(...) [[_Clang::__lifetime_checked__(__VA_ARGS__)]]
 #else
 #  define _LIBCPP_LIFETIME_REGION(name, cond)
 #  define _LIBCPP_LIFETIME_HANDLE(cond)
 #  define _LIBCPP_LIFETIME_TRUSTED(...)
+#  define _LIBCPP_LIFETIME_CHECKED(...)
 #endif
 
 #if __has_cpp_attribute(_Clang::__lifetimebound__)

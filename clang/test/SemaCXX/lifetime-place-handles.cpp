@@ -15,13 +15,13 @@ struct [[clang::lifetime_handle(__is_integral(T))]] Cursor {
   [[clang::lifetime_checked(trusted, from(this))]]
   int &cursor_field();
 
-  [[clang::lifetime_checked(trusted, from(origin(this)))]]
+  [[clang::lifetime_checked]]
   T &read() const { return *p; }
 
-  [[clang::lifetime_checked(trusted, from(this))]]
+  [[clang::returns_from(this)]]
   Cursor &step() { ++p; return *this; }
 
-  [[clang::lifetime_checked(trusted, same_sequence(a, b))]]
+  [[clang::same_sequence(a, b)]]
   friend bool operator==(Cursor a, Cursor b) { return a.p == b.p; }
 };
 
@@ -53,6 +53,30 @@ Cursor<T> Recorder<T>::replace(Cursor<T> old) {
 }
 
 using R = Recorder<long>;
+
+// Trusted declarations would conceal all three implementation errors.
+struct [[clang::lifetime_handle]] Broken {
+  int *p;
+  [[clang::returns_from(origin(x))]]
+  Broken(int *x, int *y) : p(y) {} // expected-error {{returned borrow is not covered}}
+
+  [[clang::returns_from(origin(this))]]
+  int &read(int &other) const {
+    return other; // expected-error {{returned borrow is not covered}}
+  }
+
+  [[clang::returns_from(this)]]
+  Broken &advance(Broken &other) {
+    return other; // expected-error {{expected a reference to *this}}
+  }
+};
+
+struct [[clang::lifetime_handle]] Ambiguous {
+  int *a, *b;
+  [[clang::lifetime_checked]] int &read() const {
+    return *b; // expected-error {{unsupported MemberExpr}}
+  }
+};
 
 [[clang::lifetime_checked(invalidates(r.tape), from(r.tape))]]
 Cursor<long> reset(R &r) {

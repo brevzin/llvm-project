@@ -376,6 +376,7 @@ public:
     return __data_[size() - 1];
   }
 
+  _LIBCPP_LIFETIME_CHECKED()
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr pointer data() const noexcept { return __data_; }
 
   // [span.iter], span iterator support
@@ -546,6 +547,7 @@ public:
     return __data_[size() - 1];
   }
 
+  _LIBCPP_LIFETIME_CHECKED()
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr pointer data() const noexcept { return __data_; }
 
   // [span.iter], span iterator support

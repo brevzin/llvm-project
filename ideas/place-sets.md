@@ -198,13 +198,13 @@ auto front(std::span<int> s) -> int& {
 }
 
 struct [[clang::lifetime_handle]] iter {
-    [[clang::lifetime_checked(trusted, from(origin(this)))]]
-    int& operator*() const;
+    [[clang::lifetime_checked]]
+    int& operator*() const { return *p; }
 
-    [[clang::lifetime_checked(trusted, from(this))]]
-    iter& operator++();
+    [[clang::returns_from(this)]]
+    iter& operator++() { ++p; return *this; }
 
-    [[clang::lifetime_checked(trusted, same_sequence(a, b))]]
+    [[clang::same_sequence(a, b)]]
     friend bool operator==(iter a, iter b) { return a.p == b.p; }
 
     int* p;
@@ -488,6 +488,23 @@ No blanket trust for `vector<bool>`, bounded iterators, user-defined element
 destructors or custom allocators. Only annotated operations are available to
 checked callers. For now, even a non-reallocating `push_back` conservatively
 kills the whole region. A trusted destructor may retire only its own storage.
+
+### Step 4: verify the iterator
+
+The six operations annotated on `__wrap_iter` (converting constructor,
+dereference, both increments and both equality overloads) now have their
+**bodies checked** on supported instantiations. No `trusted` remains in
+`wrap_iter.h`. Both specializations of `span::data()` use the same rule.
+The checker projects a single incoming origin through the unique pointer
+field. Two pointer fields are ambiguous and rejected. For a converting
+constructor the member initializer must have an allowed origin and the
+body must be empty. A reference to the handle itself must return `*this`,
+not just some iterator with the same origin. See `Broken` in the header-free
+[handle tests](../clang/test/SemaCXX/lifetime-place-handles.cpp).
+
+This verifies **lifetime** effects, not numeric position, equality semantics,
+or bounds. The model still assumes an incoming handle is well formed. The
+owner's allocation and invalidation primitives remain explicitly trusted.
 
 To repeat the dependency test, compile a checked `int first(std::vector<int>& v)`
 returning `*v.begin()` against the Step 1 headers. The Step 2 compiler rejects

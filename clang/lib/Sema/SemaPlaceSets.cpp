@@ -45,6 +45,24 @@ bool supportedHandle(QualType T) {
   return T->isPointerType() ? T->getPointeeType()->isIntegerType() : handle(T);
 }
 
+// A verified single-loan representation has exactly one pointer field. Do not
+// guess which pointer an origin denotes for a more complicated representation.
+const FieldDecl *borrowField(const CXXRecordDecl *D) {
+  if (!D || D->isUnion() || D->getNumBases() ||
+      !D->hasAttr<LifetimeHandleAttr>())
+    return nullptr;
+  const FieldDecl *Result = nullptr;
+  for (auto *F : D->fields()) {
+    QualType T = F->getType();
+    if (T->isIntegerType())
+      continue;
+    if (Result || !T->isPointerType() || !supportedHandle(T))
+      return nullptr;
+    Result = F;
+  }
+  return Result;
+}
+
 // Like attribute names, a region may be spelled __name__ in a header.
 // Normalize at both declaration and use so they produce identical kill keys.
 StringRef regionName(StringRef Name) {
@@ -120,6 +138,23 @@ struct Contract {
   SmallVector<std::pair<Path, Path>, 1> Separate, Same;
   bool Trusted = false;
   bool Contextual = false;
+
+  // A reference to the slot (prefix increment) and a borrow of its target
+  // (dereference) must never be interchangeable.
+  bool namesHandleSlot(const FunctionDecl *F) const {
+    return hasReceiver(F) &&
+           handle(cast<CXXMethodDecl>(F)->getFunctionObjectParameterType()) &&
+           llvm::any_of(
+               From, [](const Path &P) { return P.Param == 0 && !P.Origin; });
+  }
+  bool returnsSelf(const FunctionDecl *F) const {
+    QualType T = F->getReturnType();
+    return namesHandleSlot(F) && From.size() == 1 &&
+           T->isLValueReferenceType() &&
+           F->getASTContext().hasSameUnqualifiedType(
+               T.getNonReferenceType(),
+               cast<CXXMethodDecl>(F)->getFunctionObjectParameterType());
+  }
 
   // Defaults are a signature rule, not an inference from the body. No kills,
   // escapes or separation requirements are ever inferred. A handle class has
@@ -441,6 +476,14 @@ class Checker {
     return V;
   }
 
+  void checkResult(const Expr *E, SourceLocation Loc) {
+    Value V = eval(E);
+    if (V.Sources.empty())
+      error(Loc, "cannot establish result origin");
+    for (Place P : V.Sources)
+      if (!P.external() || !covered(P, Spec.From))
+        error(Loc, "returned borrow is not covered by 'from'");
+  }
   Value eval(const Expr *E);
   Value call(const CallExpr *E);
   Value apply(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc);
@@ -458,6 +501,8 @@ public:
     if (hasReceiver(Function)) {
       Place Self;
       Self.Receiver = true;
+      Self.Incoming = handle(
+          cast<CXXMethodDecl>(Function)->getFunctionObjectParameterType());
       Inputs.emplace_back(Self);
       Slots[nullptr] = Inputs.back();
     }
@@ -467,6 +512,22 @@ public:
       Inputs.emplace_back(Root);
       if (Root.Incoming || P->getType()->isReferenceType())
         Slots[P] = Inputs.back();
+    }
+    if (auto *Ctor = dyn_cast<CXXConstructorDecl>(Function)) {
+      // Constructor initializers execute outside the CompoundStmt. The new
+      // handle's carried loan is the result, even though the return type is
+      // void.
+      auto *Field = borrowField(Ctor->getParent());
+      // A nonempty body could invalidate the loan after we check its source.
+      auto *Body = dyn_cast<CompoundStmt>(Ctor->getBody());
+      if (!Field || !Body || !Body->body_empty() ||
+          Ctor->getNumCtorInitializers() != 1 ||
+          (*Ctor->init_begin())->getMember() != Field) {
+        error(Ctor->getLocation(), "unsupported handle initialization");
+        return;
+      }
+      auto *Init = (*Ctor->init_begin())->getInit();
+      checkResult(Init, Init->getExprLoc());
     }
     statement(Function->getBody());
   }
@@ -503,10 +564,17 @@ Value Checker::eval(const Expr *E) {
     if (!Field ||
         (M->isArrow() &&
          !isa<CXXThisExpr>(M->getBase()->IgnoreParenImpCasts())) ||
-        Field->getType()->isReferenceType() || handle(Field->getType()) ||
-        Field->getParent()->isUnion())
+        Field->getType()->isReferenceType() || Field->getParent()->isUnion())
       return unsupported(E);
     Value V = eval(M->getBase());
+    const auto *Parent = cast<CXXRecordDecl>(Field->getParent());
+    if (Parent->hasAttr<LifetimeHandleAttr>()) {
+      if (Field != borrowField(Parent))
+        return unsupported(E);
+      return V;
+    }
+    if (handle(Field->getType()))
+      return unsupported(E);
     for (Place &P : V.Sources) {
       if (P.Field || !P.Region.empty())
         return unsupported(E);
@@ -683,14 +751,8 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
     QualType Self = cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
     if (!handle(Self) && !region(Self))
       return false;
-    // A handle's own storage is not its origin. The only supported borrow of
-    // the slot is a return of *this by reference (e.g. prefix increment).
-    if (handle(Self) && llvm::any_of(C.From, [](const Path &P) {
-          return P.Param == 0 && !P.Origin;
-        }))
-      return C.From.size() == 1 && T->isLValueReferenceType() &&
-             F->getASTContext().hasSameUnqualifiedType(T.getNonReferenceType(),
-                                                       Self);
+    if (C.namesHandleSlot(F))
+      return C.returnsSelf(F);
   }
   if (T->isReferenceType() && handle(T))
     return false;
@@ -892,17 +954,22 @@ bool Checker::statement(const Stmt *St) {
     return true;
   }
   if (auto *R = dyn_cast<ReturnStmt>(St)) {
-    Value V = eval(R->getRetValue());
     QualType T = Function->getReturnType();
     if (!Calls.empty())
       unsupported(St);
-    else if (handle(T) || T->isReferenceType()) {
-      if (V.Sources.empty())
-        error(R->getReturnLoc(), "cannot establish result origin");
-      for (Place P : V.Sources)
-        if (!P.external() || !covered(P, Spec.From))
-          error(R->getReturnLoc(), "returned borrow is not covered by 'from'");
-    }
+    else if (handle(T) && T->isReferenceType()) {
+      // Returning an equivalent value does not establish slot identity.
+      const auto *Deref =
+          dyn_cast<UnaryOperator>(R->getRetValue()->IgnoreParenImpCasts());
+      if (!Deref || Deref->getOpcode() != UO_Deref ||
+          !isa<CXXThisExpr>(Deref->getSubExpr()->IgnoreParenImpCasts()))
+        error(R->getReturnLoc(), "expected a reference to *this");
+      else
+        eval(Deref);
+    } else if (handle(T) || T->isReferenceType())
+      checkResult(R->getRetValue(), R->getReturnLoc());
+    else
+      eval(R->getRetValue());
     return false;
   }
   if (auto *If = dyn_cast<IfStmt>(St)) {
@@ -995,8 +1062,24 @@ void Sema::CheckPlaceSetFunctions() {
     auto *A = F->getAttr<LifetimeCheckedAttr>();
     SourceLocation Loc = A ? A->getLocation() : F->getLocation();
     Contract C;
+    // A conditional handle model outside its domain must not grant a
+    // contract, nor should its instantiation break ordinary unchecked users.
+    if (F->isTemplateInstantiation()) {
+      auto Inactive = [](QualType T) {
+        const auto *D = record(T);
+        return D && D->hasAttr<LifetimeHandleAttr>() && !handle(T);
+      };
+      if ((isa<CXXMethodDecl>(F) && !cast<CXXMethodDecl>(F)->isStatic() &&
+           Inactive(
+               cast<CXXMethodDecl>(F)->getFunctionObjectParameterType())) ||
+          llvm::any_of(F->parameters(),
+                       [&](auto *P) { return Inactive(P->getType()); }))
+        continue;
+    }
+    auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
     if (F->getPreviousDecl() || F != F->getMostRecentDecl() ||
-        F->isVariadic() || isa<CXXConstructorDecl, CXXDestructorDecl>(F) ||
+        F->isVariadic() || isa<CXXDestructorDecl>(F) ||
+        (Ctor && !handle(Ctor->getFunctionObjectParameterType())) ||
         (isa<CXXMethodDecl>(F) && cast<CXXMethodDecl>(F)->isVirtual())) {
       Diag(Loc, diag::err_place_set) << "unsupported checked declaration";
       continue;
@@ -1013,7 +1096,8 @@ void Sema::CheckPlaceSetFunctions() {
     if (!C.Contextual) {
       C.defaultResult(F);
       auto T = F->getReturnType();
-      bool Borrow = T->isReferenceType() || handle(T);
+      bool Borrow = Ctor || T->isReferenceType() || handle(T);
+      bool SelfRef = C.returnsSelf(F);
       if (llvm::any_of(F->parameters(), [](const ParmVarDecl *P) {
             QualType T = P->getType();
             return handle(T) ? !supportedHandle(T)
@@ -1022,9 +1106,11 @@ void Sema::CheckPlaceSetFunctions() {
         Diag(Loc, diag::err_place_set) << "unsupported parameter type";
         continue;
       }
-      if (F->isDependentContext() || (handle(T) && !supportedHandle(T)) ||
+      if (F->isDependentContext() || (C.namesHandleSlot(F) && !SelfRef) ||
+          (handle(T) && !supportedHandle(T)) ||
           (!T->isVoidType() && !T->isIntegerType() && !Borrow) ||
-          (T->isReferenceType() && !T.getNonReferenceType()->isIntegerType()) ||
+          (T->isReferenceType() && !SelfRef &&
+           !T.getNonReferenceType()->isIntegerType()) ||
           Borrow != !C.From.empty()) {
         Diag(Loc, diag::err_place_set)
             << "unsupported result type or missing/misplaced 'from'";

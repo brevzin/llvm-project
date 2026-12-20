@@ -76,6 +76,15 @@ void unsupported_allocator(std::vector<int, OtherAllocator<int>>& v) {
 namespace [[clang::lifetime_checked]] defaults {
 long& get(V& v, unsigned n) { return v[n]; }
 long& front(std::span<long> s) { return s.front(); }
+long* data(std::span<long> s) { return s.data(); }
+
+long post_increment(V& v) {
+  auto i   = v.begin();
+  auto old = i++;
+  return *old;
+}
+
+bool mixed(V& v) { return v.begin() == v.cend(); }
 
 void double_all(V& v) {
   for (long& x : v)
