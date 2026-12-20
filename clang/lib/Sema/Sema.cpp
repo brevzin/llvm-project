@@ -1343,6 +1343,9 @@ void Sema::ActOnEndOfTranslationUnit() {
     return;
   }
 
+  if (!PlaceSetFunctions.empty() && !Diags.hasErrorOccurred())
+    CheckPlaceSetFunctions();
+
   // Check for #pragma weak identifiers that were never declared
   LoadExternalWeakUndeclaredIdentifiers();
   for (const auto &WeakIDs : WeakUndeclaredIdentifiers) {

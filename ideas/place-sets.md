@@ -1,0 +1,423 @@
+<!-- Copyright Jump Trading LLC -->
+
+# Place sets for C++: what would we have to check?
+
+This fork now has an **opt-in prototype**, not a verified safe dialect.
+[Run the experiment](#experiment-in-this-fork) · [Comparison with P1179R1](place-sets-vs-p1179.md) ·
+[Pre-implementation reviews](place-sets-review.md). The design below is the
+target; the last section describes the much smaller implemented subset.
+
+Let `V` be `std::vector<int>` and `I` its iterator. For a nonempty `V v`,
+I'd like to keep writing this:
+
+```cpp
+auto i = v.begin();
+auto j = i;
+fill(i, v.end(), 42);
+*j = 0;                   // fine, even if fill wrote this very int
+v.clear();                // fine, even though i and j are still in scope
+```
+
+Adding `++j;` at the end must make the program ill-formed. So must hiding the
+`clear` behind a separately compiled function and then using `j`. Conversely,
+if `v` is a vector of `int`, no amount of writing through `i` should invalidate
+`j`. No special iterator-pair object, no change to `auto`, no runtime borrow
+counter, no claim that two mutable references don't alias.
+
+**Target guarantee:** checked, single-threaded code cannot use a borrow after
+its object has died or its region generation has been invalidated. Assume valid
+entry arguments, correct trusted primitives and no unrelated UB. The guarantee
+covers implicit uses and calls out of the current function. It's OK to lose
+precision and reject a program. It isn't OK to lose track of a borrow and
+accept it. This is a temporal guarantee: it doesn't catch `*v.end()`.
+
+A **place** is a compile-time name for an object or part of one. A **place
+set** bounds the possible targets of a borrow. If `p = c ? &x : &y`, the set
+is `{x, y}`. To use `*p` we need **both** alternatives to be live unless we
+can narrow the set. For a vector we need a name for all its elements without
+knowing how many exist. Call it `v.elements`. It can expire independently of
+`v`. That last distinction is what makes a simple outlives relation between
+`v` and an iterator insufficient.
+
+Keep four facts distinct:
+
+| Fact | Example | What it tells us |
+|---|---|---|
+| Interior region | `elements` declared on `V`, instantiated as `a.elements` | What this owner can invalidate independently of itself. It needn't be physically inside `a`. |
+| Place set | `{a.elements, b.elements}` | Where a handle may point. Computed by the checker; can also include ordinary locals and fields. |
+| Generation | `a.elements` before vs. after `clear()` | Which loans have expired. Reusing storage doesn't revive them. |
+| Sequence identity | Both endpoints obtained through the same stable `V& r` | Which positions must belong to the same sequence, even when `r` could denote either vector. |
+
+Declare regions, not sets. A region groups many elements even when we know
+exactly which vector we have. A set can express uncertainty between owners.
+
+Rust's [Polonius](https://github.com/rust-lang/polonius) also tracks sets of
+loans. The departure from Rust's ordinary `&mut` is about which operations
+conflict. Two mutable handles may coexist and access the same
+`int`. Neither handle by itself has the power to resize its enclosing vector.
+
+## What comes from where?
+
+- Carbon's [#8118](https://github.com/carbon-language/carbon-lang/blob/afe180dbe19144f62bf1e66296c147013de15d84/proposals/p008118-memory-safety-intro.md)
+  is an overview, not a finished checker or syntax. Its [temporal safety section](https://github.com/carbon-language/carbon-lang/blob/afe180dbe19144f62bf1e66296c147013de15d84/docs/design/safety/README.md#temporal-safety)
+  puts a set of places on an owner, another on a pointer, and an invalidation
+  effect on operations that may destroy owned storage. The hybrid design uses
+  ownership and type capabilities to bound what effects are possible.
+- The Mojo connection is real. Carbon explicitly credits nmsmith's independent
+  [proposal **for** Mojo](https://gist.github.com/nmsmith/cdaa94aa74e8e0611221e65db8e41f7b),
+  [Ovadia's group borrowing](https://verdagon.dev/blog/group-borrowing), and
+  [Nim write tracking](https://nim-lang.org/araq/writetracking.html) for the
+  effects approach. The earlier non-exclusive borrow design drew on Ante.
+  Mojo 1.0 [shipped experimental interior origins](https://github.com/modular/modular/blob/ffb7cffd3c2aa641f9deff6daf26c51d798e2812/Mojo/docs/site/releases/v1.0.0.md):
+  `list[0]` can borrow a named interior of `list`. The [design notes](https://github.com/modular/modular/blob/ffb7cffd3c2aa641f9deff6daf26c51d798e2812/Mojo/proposals/origin-design.md#deep-dive-on-interior-origins)
+  distinguish generations, and describe the cost of invalidating on any
+  potential mutation of the base. Neither the term nor the whole Carbon model
+  should simply be attributed to Mojo.
+- C++ already has remarkably close prior art. [P1179R1](https://github.com/isocpp/CppCoreGuidelines/blob/5baf9fe252d034e8363217efc6e12c2215f2a442/docs/Lifetime.pdf)
+  has `pset`, `o'` for things owned by `o`, kills, joins, function contracts,
+  and even `lifetime(last,{first})` for iterator pairs (p. 37). §1.3 explicitly
+  excludes some aliasing and checking owner internals. The interesting change
+  is **which facts must be proved before a program is accepted**, not renaming
+  points-to sets. [P3444R0](https://wg21.link/p3444r0) §Exclusivity uses a
+  vector and a possibly aliasing element to motivate exclusive mutable safe
+  references. Let's try to solve that exact example without exclusivity.
+
+## The deciding example: order matters
+
+```cpp
+[[clang::lifetime_checked(invalidates(v.elements))]]
+int before(V& v, int const& x) {
+    int r = x;
+    v.clear();
+    return r;
+}
+
+[[clang::lifetime_checked(invalidates(v.elements))]]
+int after(V& v, int const& x) {
+    v.clear();
+    return x;  // error in the definition: x might be an element of v
+}
+```
+
+`before(v, v[0])` should work for nonempty `v`. If we ban overlapping
+arguments at every call, we lose this as well as `v.push_back(v.front())`.
+If we pretend distinct parameter names name distinct objects, we accept
+`after(v, v[0])`. If we record only what the function invalidates *on return*,
+we miss the error **inside** `after`.
+
+One way to repair `after` is to copy before clearing. Another is to change the
+interface:
+
+```cpp
+[[clang::lifetime_checked(disjoint(x, v.elements), invalidates(v.elements))]]
+int after(V& v, int const& x);
+
+V a{1}, b{2};
+int n = 3;
+after(a, n);      // OK
+after(b, b[0]);   // error here, not in the now-valid definition
+```
+
+No call-site annotation. The caller proves the precondition; the definition
+gets to assume **only** the declared separation. A wrapper passing two unknown
+parameters must in turn prove or propagate it. The implementation can suggest
+this repair, but must not silently strengthen a public interface. The caller
+needn't see the order of operations in the implementation.
+
+There are two different proof obligations here. Inside a function, distinct
+parameters **may** overlap. A kill must account for every such overlap. But
+when validating a summary, the declared effect **must** cover the actual kill:
+
+```cpp
+[[clang::lifetime_checked(invalidates(a.elements))]]
+void wrong(V& a, V& b) { b.clear(); } // error: a and b could be distinct
+```
+
+The same rule applies to `from(x)`: possible aliasing isn't a proof that it's
+safe to return `y`.
+
+## A spelling to try
+
+For the prototype use two Clang attributes. `lifetime_region` declares a
+logical member on a class. `lifetime_checked` on a function requires proof
+of its contract. Bare `[[clang::lifetime_checked]]` means no externally
+visible invalidation, no borrow escaping, no extra precondition. It does
+**not** mean pure. Local destruction is fine.
+
+```cpp
+[[clang::lifetime_checked(from(x, y))]]
+auto choose(bool c, int const& x, int const& y) -> int const& {
+    return c ? x : y;
+}
+
+// Design only: span isn't modeled yet.
+[[clang::lifetime_checked(from(origin(s)))]]
+auto front(std::span<int> s) -> int& {
+    return s.front();
+}
+
+// Declaration-only primitives at the trusted boundary.
+using iter = int*;
+struct [[clang::lifetime_region(elements)]] vec {
+    [[clang::lifetime_checked(trusted, from(v.elements))]]
+    auto begin(this vec& v) -> iter;
+
+    [[clang::lifetime_checked(trusted, from(v.elements))]]
+    auto end(this vec& v) -> iter;
+
+    [[clang::lifetime_checked(trusted, from(v.elements))]]
+    auto front(this vec& v) -> int&;
+
+    [[clang::lifetime_checked(trusted, invalidates(v.elements))]]
+    void clear(this vec& v);
+
+    [[clang::lifetime_checked(trusted, same_sequence(i, v.elements),
+                              invalidates(v.elements), from(v.elements))]]
+    auto erase(this vec& v, iter i) -> iter;
+};
+```
+
+Parse the attribute arguments as a small grammar, **not** C++ expressions.
+Resolve names after collecting parameters, as `lifetime_capture_by` does in
+[`SemaDeclAttr.cpp`](../clang/lib/Sema/SemaDeclAttr.cpp). Normalize parameters
+by index across redeclarations. A region is scoped to the class, adds no data
+member, and is only nameable in contracts. Reject ambiguous field/region names.
+No calls, overloaded operators or conversions run in a contract.
+
+The attribute spelling is a prototype convenience, not the enforcement
+mechanism. In this fork the attribute itself opts in to mandatory diagnostics,
+even under `-w`. Other compilers may silently ignore these tokens; the control
+file guards the opt-in with `__has_cpp_attribute`. A production design needs a
+checked build mode that also catches accidentally missing attributes.
+
+- A place expression names storage, not a value computation. `x` names the
+  referent of a reference, `p.left` an ordinary subobject, `v.elements` a
+  declared ownership domain, `origin(s)` the places borrowed **by the value**
+  of `s` on entry. `from(s)` would refer to the local span object, which dies!
+  Copying a span doesn't borrow the old span. Conversely returning `I&` to an
+  iterator variable is different from returning `I` by value.
+- `from(a,b)` bounds the result's possible sources by their union. At a call,
+  substitute actuals, not just types. Check every return against the bound and
+  check validity through exit cleanups. A local can't be smuggled out by
+  claiming it came from an argument. Preserve a result's sequence identity
+  if all permitted sources provably share it. Thus `find_value` returning
+  either `first` or `last` keeps their common identity, not merely the union
+  of their possible owners. `from` does not make a stale borrow valid.
+- `invalidates(P)` is an upper bound on what the function **may** invalidate,
+  on any path, including exceptions. The caller invalidates old dependents
+  before installing normal results. `from(v.elements)` denotes the surviving
+  owner's **post-call** domain. In contrast `origin(i)` is an incoming loan,
+  not a license to refresh it. The body of `erase` must actually produce a
+  fresh result, not return a saved invalid iterator. The path to the owner
+  must itself survive; fresh interior loans still depend on its ancestors.
+- `disjoint` and `same_sequence` are obligations, not overload constraints,
+  assertions, or UB if false. Prove them after normal overload resolution or
+  diagnose. `disjoint` compares ownership subtrees, including owned storage
+  and subobjects, not just byte ranges. `disjoint(outer, outer[0])` fails.
+  A by-value view needs `origin(s)` to name borrowed storage, not `s`.
+  Contracts must agree across declarations. No new alias assumptions
+  in the optimizer. An erased ABI still needs an ODR/contract consistency rule
+  and a way to prevent a checked declaration from silently binding to an
+  unchecked definition. Initially require a visible verified definition or an
+  explicit trusted import; a declaration alone is not proof.
+
+I'd start with explicit contracts on interfaces and inference for locals. An
+alternative to `from` is named place parameters on types, e.g. `iter<P>`.
+Those are handy for stored borrows, but making `P` an ordinary template
+argument would make `a.begin()` and `b.begin()` have different C++ types,
+affecting deduction, assignment and ABI. A second alternative is parameter
+attributes like `lifetimebound`; they don't naturally describe a union of
+projections, disjointness, or an invalidation. Use erased facts, not ordinary
+template arguments or ignorable hints. No general output-parameter contract
+yet: reject unmodeled borrow stores rather than forget them. For the first
+iterator experiment, model `++i` as a primitive that preserves its origin and
+sequence. Don't infer that behavior from an operator's name.
+
+## Iterator pairs require two different questions
+
+```cpp
+[[clang::lifetime_checked(same_sequence(first, last))]]
+void fill(I first, I last, int value) {
+    for (; first != last; ++first)
+        *first = value;
+}
+
+auto first = c ? a.begin() : b.begin();
+auto last  = c ? b.end()   : a.end();
+fill(first, last, 0);            // never OK
+
+V& r = c ? a : b;
+fill(r.begin(), r.end(), 0);     // always OK
+```
+
+For distinct local vectors, all four iterators have the same possible sources
+`{a.elements, b.elements}`. Even equality of those sets proves nothing about
+pairing. Both pairs are temporally live. We need two separate checks:
+
+1. **May this invalidate me?** Union possible sources at joins. A clear of
+   either `a` or `b` invalidates a subsequent use of any of these iterators.
+2. **Must these be the same sequence?** Keep a symbolic identity for the
+   selected sequence independently of the may-set. `r` is one stable selection;
+   both projections use that same selection. Copies and increments preserve
+   it. Independent selections don't establish equality. At a join keep only
+   equalities true on every incoming edge. In a loop a re-executed selection
+   need not pick the same owner as the previous iteration; a source location
+   is not an identity. Forget a relation rather than guess.
+
+This second check is an *additional* range property. `fill(v.end(), v.begin(),
+0)` on a nonempty vector passes it. Reachability, dereferenceability, bounds
+and the semantics of arbitrary sentinels need their own proofs or hardened
+operations. Start with ordinary vector iterators, not all `input_iterator`s.
+`end()` doesn't refer to a live element; it depends on sequence state even for
+an empty vector. Comparing a stale end is a use. A useful future refinement
+is separate invalidation of past-the-end positions and element references.
+
+The next test is `i = v.erase(i)`: consume valid inputs, kill old dependents,
+then bind a fresh result. `auto old = i;` before the erase must leave `old`
+stale. A cached `last` is also stale. A loop that re-reads `v.end()` and uses
+the returned iterator works. Initially over-invalidate *all* old positions on
+any erase, even when the standard preserves a prefix.
+
+## What a checker has to keep true
+
+Think of a loan as a dependency on a particular lifetime, not just an address.
+At each program point every actual dependency of every tracked handle must be
+covered by its abstract state. If any possible dependency has expired, the
+state must include `invalid`. A concrete implementation needn't count epochs:
+
+| Operation | Transfer / proof obligation |
+|---|---|
+| Borrow | Check source alive. Record root, projected path and dependencies, including owning ancestors. |
+| Copy, project, return, pass, compare, increment, dereference | Require valid inputs; carry all relevant dependencies forward. Include implicit conversions and temporaries. |
+| Invalidate `P` | Mark **every existing** loan that may depend on `P` or its descendants possibly invalid. Include aliases, not just syntactic prefixes. Don't kill the owner when only its interior dies. |
+| Overwrite a handle | Replace facts only for a definitely identified slot, otherwise weakly update every possible target or reject. Old copies keep their invalid bit. Destruction/assignment that observes the old value counts as a use. |
+| Branch / loop | Union possibilities and invalid bits, intersect guarantees; iterate to a fixed point. Reissuing a loan at the same instruction must not revive old copies. |
+| End of lifetime | Invalidate the object and owned descendants. Process actual C++ destruction order, full-expressions, lifetime extension and unwind edges. |
+| Call | Check all legal argument evaluation orders and recheck at entry. Prove preconditions, apply all possible effects, then install results. Unknown target or unsupported operation: error. |
+
+Track a reference to a handle separately from the handle's current value:
+
+```cpp
+auto i = a.begin();
+I const& r = i;       // r refers to slot i, not a snapshot of i's loan
+i = b.begin();
+b.clear();
+return *r;            // error; clearing a instead would be fine
+```
+
+A read through `r` uses the **current** inner state of every possible slot.
+A write through an ambiguous alias must also drop any sequence equalities it
+could invalidate. `const` on `r` does not freeze `i`.
+
+A may-overlap relation must account for ownership as well as address ranges:
+`&v` and `&v[0]` needn't share a byte. A reference to `v` survives `clear`;
+a reference to `v[0]` doesn't. Clearing `p.left` doesn't kill `p.right` if
+these are independently owned vectors. But `V& a, V& b` may denote the same
+vector. Distinct reference names, `const`, `&&`, and different pointers are
+not separation proofs. For nested vectors, destroying an outer element also
+kills its inner storage; mutating an inner vector needn't kill the outer
+iterator. Start by conflating unknown element indices.
+
+The proof argument to try is induction over execution steps. Trusted creation
+introduces only live loans; copying can't remove dependencies; every operation
+that can end a lifetime has a covered kill; checked calls establish this same
+property under substitution for **all** permitted aliases; joins overapproximate
+each predecessor. Then a use requiring absence of `invalid` cannot use a dead
+loan. This is a proof obligation, not a proof for C++: one unmodeled escape,
+implicit call or missing kill breaks the induction.
+
+## Where to try to break it
+
+- **Lying wrapper.** `[[clang::lifetime_checked]] void clear(V& v) { v.clear(); }` is ill-formed
+  even if nobody calls it. The implementation cannot infer a weaker contract
+  than the declaration. `const` member functions can invalidate via `mutable`
+  or indirection. Ordinary writes to `int` are harmless; assigning a `T` may
+  destroy owned state. `std::move` itself is a cast; check the selected move
+  operation. Initially kill affected interiors on moves and swaps rather than
+  guessing which borrows follow the allocation. Reparenting requires proof.
+- **Hidden storage.** `[[clang::lifetime_checked]] void save(int*& out, int& x) { out = &x; }`
+  violates no-escape. So do hidden stores in globals, closure objects and
+  heap nodes. Supporting `pair<string_view,string_view>` needs a dependency
+  per field, and `vector<string_view>` needs dependencies **in addition to**
+  the vector's own storage. Reject unmodeled stores, not just bad returns.
+- **Reentrancy.** `visit(v.begin(), v.end(), [&](int){ v.clear(); })` must
+  fail *inside the iteration*, not merely invalidate the caller's iterators
+  after `visit` returns. Check the instantiated body with the closure's
+  captures and effects, or require a checked callback contract forbidding the
+  conflict. Checking a specialization by type alone is insufficient: map
+  captures to actual places. Clearing an independent `dst` should work, but
+  the caller must see the kill of `dst.elements` too. This applies to
+  comparators, destructors and allocator hooks too.
+  A `const` functor can capture a mutable reference.
+- **Implicit use.** A guard whose destructor reads `*p` is a use at scope exit,
+  even on `throw`. `use(v.front(), (v.clear(), 0))` cannot rely on one chosen
+  evaluation order. A result may be invalidated by a local destructor after
+  its return expression has been evaluated.
+- **Untracked operations.** Byte copies, unions, placement new, explicit
+  lifetime management, raw pointer arithmetic, shared ownership, coroutines,
+  foreign and indirect calls, concurrent access and static teardown need
+  models or explicit rejection. Don't let a cast, type erasure or unannotated
+  template specialization silently discard a contract. Do not accept an
+  arbitrary raw call just because it was wrapped in a function named `checked`.
+
+The first trusted boundary should be small: single-owner integer buffers,
+their checked positions and a few primitives, with no callbacks into user code.
+A region declaration alone cannot prove an allocator implements exclusive
+ownership or authorize inventing a loan. Raw implementation code needs audit;
+ordinary wrappers must be verified. No blanket trust in `std::vector<T, A>`
+for arbitrary `T` and `A`. Calls *from* legacy C++ also don't establish checked
+entry preconditions. This is a subset experiment, not a switch that makes
+legacy callers safe.
+
+## Experiment in this fork
+
+```sh
+# Read the diagnostics, including the invalidating operations. Expect failure.
+build/bin/clang++ -std=c++26 -stdlib=libc++ -fsyntax-only \
+  -DCHECK_PLACES -Wno-dangling-gsl ideas/place-sets.cpp
+
+# Check the language tests without any library headers. Expect success.
+build/bin/clang -cc1 -std=c++26 -fsyntax-only -verify \
+  clang/test/SemaCXX/lifetime-place-sets.cpp
+```
+
+[The implementation](../clang/lib/Sema/SemaPlaceSets.cpp) runs at translation
+unit end, after pending instantiations. It checks structured ASTs rather than
+extending the warning pass. [The annotated libc++ examples](place-sets.cpp)
+exercise 16 negative cases and 10 positive controls. The [comparison](place-sets-vs-p1179.md)
+includes a command that verifies the exact error sites.
+
+- An ordinary checked function needs a single visible definition. Check its
+  body once with symbolic parameters. At a call, use the declared summary.
+  `trusted` instead imports an audited declaration with no body. Neither is
+  inferred from a name or from `const`.
+- `contextual` is a third, experimental option for small void algorithms.
+  Analyze the instantiated body in the caller's state. This is how `visit`
+  sees the actual lambda captures and `retarget` changes the caller's iterator
+  slot. There is no separate verification of an uncalled contextual body.
+  Calls from unchecked code give no guarantees.
+- The library model recognizes a few operations of this libc++'s `vector<int>`
+  with its default allocator and `__wrap_iter`. The header-free tests instead
+  declare abstract regions and use integer pointers as positions. In particular
+  there is **no** spatial check for pointer increments or dereferences.
+- The checker models integer values, simple reference bindings, one field
+  projection, named regions, full-expression and block expiry, branches and
+  structured loops. Unsupported constructs, such as indirect calls, unmodeled
+  cleanups, general writebacks or unsupported jumps, are intended to be hard
+  errors. There are limits on contextual depth, analysis work and loop passes.
+  This isn't an exhaustive audit of C++ ASTs, exception paths, implicit calls,
+  aliasing or the library assumptions.
+
+[Clang's documentation](../clang/docs/LifetimeSafety.rst) explicitly describes
+bug finding. It already has loan propagation and liveness. But
+[`AccessPath`](../clang/include/clang/Analysis/Analyses/LifetimeSafety/Loans.h)
+currently models roots, [fact generation](../clang/lib/Analysis/LifetimeSafety/FactsGenerator.cpp)
+uses recognized invalidating methods and skips some receiver shapes, and the
+[driver](../clang/lib/Analysis/LifetimeSafety/LifetimeSafety.cpp) can skip big
+CFGs. `-Werror` doesn't change any of that.
+
+**Next experiment:** give `retarget` and `visit` separately verifiable
+contracts. Can we express a slot update and a callback's effects without
+replaying the body or losing `copy_out`? Then try a view with two independently
+borrowed fields. These are better tests of composability than adding more
+recognized library method names.

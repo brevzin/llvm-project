@@ -2181,6 +2181,22 @@ def ExplicitInit : InheritableAttr {
   let SimpleHandler = 1;
 }
 
+// Experimental, opt-in place-set checking. Contract names are bound only
+// after the declarator (including its parameter list) is complete.
+def LifetimeRegion : InheritableAttr {
+  let Spellings = [CXX11<"clang", "lifetime_region">];
+  let Subjects = SubjectList<[CXXRecord], ErrorDiag>;
+  let Args = [IdentifierArgument<"Region">];
+  let Documentation = [Undocumented];
+}
+
+def LifetimeChecked : Attr {
+  let Spellings = [CXX11<"clang", "lifetime_checked">];
+  let Subjects = SubjectList<[Function], ErrorDiag>;
+  let Args = [StringArgument<"Contract", 1>];
+  let Documentation = [Undocumented];
+}
+
 def LifetimeBound : DeclOrTypeAttr {
   let Spellings = [Clang<"lifetimebound", 0>];
   let Subjects = SubjectList<[ParmVar, ImplicitObjectParameter], ErrorDiag>;

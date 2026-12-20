@@ -14908,6 +14908,10 @@ public:
   /// but have not yet been performed.
   std::deque<PendingImplicitInstantiation> PendingInstantiations;
 
+  // Check place contracts after instantiating calls, independently of warnings.
+  SmallVector<FunctionDecl *, 0> PlaceSetFunctions;
+  void CheckPlaceSetFunctions();
+
   /// Queue of implicit template instantiations that cannot be performed
   /// eagerly.
   SmallVector<PendingImplicitInstantiation, 1> LateParsedInstantiations;

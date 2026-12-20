@@ -729,6 +729,40 @@ unsigned Parser::ParseClangAttributeArgs(
   default:
     return ParseAttributeArgsCommon(AttrName, AttrNameLoc, Attrs, EndLoc,
                                     ScopeName, ScopeLoc, Form);
+  case ParsedAttr::AT_LifetimeChecked: {
+    // These are place paths, not C++ expressions. In particular, the parameters
+    // named here need not have been declared yet. Preserve token boundaries
+    // after macro expansion and bind the names in the completed declarator.
+    ConsumeParen();
+    std::string Text;
+    unsigned Depth = 0;
+    while (Depth || Tok.isNot(tok::r_paren)) {
+      if (!Tok.isOneOf(tok::identifier, tok::period, tok::comma, tok::l_paren,
+                       tok::r_paren)) {
+        Diag(Tok.getLocation(), diag::err_expected) << tok::identifier;
+        SkipUntil(tok::r_paren, StopAtSemi);
+        return 0;
+      }
+      if (Tok.is(tok::l_paren))
+        ++Depth;
+      else if (Tok.is(tok::r_paren))
+        --Depth;
+      Text += PP.getSpelling(Tok);
+      Text += ' ';
+      ConsumeAnyToken();
+    }
+    SourceLocation End = ConsumeParen();
+    ASTContext &C = Actions.Context;
+    ArgsVector Args;
+    Args.push_back(StringLiteral::Create(
+        C, Text, StringLiteralKind::Ordinary, false,
+        C.getStringLiteralArrayType(C.CharTy, Text.size() + 1), AttrNameLoc));
+    Attrs.addNew(AttrName, SourceRange(ScopeLoc, End),
+                 AttributeScopeInfo(ScopeName, ScopeLoc), Args.data(), 1, Form);
+    if (EndLoc)
+      *EndLoc = End;
+    return 1;
+  }
   case ParsedAttr::AT_ExternalSourceSymbol:
     ParseExternalSourceSymbolAttribute(*AttrName, AttrNameLoc, Attrs, EndLoc,
                                        ScopeName, ScopeLoc, Form);

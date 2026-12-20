@@ -7910,6 +7910,26 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
   case ParsedAttr::AT_Callback:
     handleCallbackAttr(S, D, AL);
     break;
+  case ParsedAttr::AT_LifetimeRegion:
+    if (!AL.isArgIdent(0)) {
+      S.Diag(AL.getLoc(), diag::err_place_set) << "expected a region name";
+      break;
+    }
+    D->addAttr(LifetimeRegionAttr::Create(
+        S.Context, AL.getArgAsIdent(0)->getIdentifierInfo(), AL));
+    break;
+  case ParsedAttr::AT_LifetimeChecked: {
+    StringRef Contract;
+    if (AL.getNumArgs() && !S.checkStringLiteralArgumentAttr(AL, 0, Contract))
+      break;
+    if (D->hasAttr<LifetimeCheckedAttr>()) {
+      S.Diag(AL.getLoc(), diag::err_place_set) << "duplicate lifetime contract";
+      break;
+    }
+    D->addAttr(LifetimeCheckedAttr::Create(S.Context, Contract, AL));
+    S.PlaceSetFunctions.push_back(cast<FunctionDecl>(D));
+    break;
+  }
   case ParsedAttr::AT_LifetimeCaptureBy:
     handleLifetimeCaptureByAttr(S, D, AL);
     break;

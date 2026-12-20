@@ -83,6 +83,7 @@ add_clang_library(clangSema
   SemaOpenMP.cpp
   SemaOverload.cpp
   SemaPPC.cpp
+  SemaPlaceSets.cpp
   SemaPseudoObject.cpp
   SemaReflect.cpp
   SemaRISCV.cpp

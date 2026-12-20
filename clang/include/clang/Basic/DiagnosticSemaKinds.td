@@ -11084,6 +11084,9 @@ def warn_null_ret : Warning<
   "null returned from %select{function|method}0 that requires a non-null return value">,
   InGroup<NonNull>;
 
+def err_place_set : Error<"lifetime check: %0">;
+def note_place_set : Note<"%0">;
+
 def err_lifetimebound_no_object_param : Error<
   "'lifetimebound' attribute cannot be applied; "
   "%select{non-|static |explicit object }0"
