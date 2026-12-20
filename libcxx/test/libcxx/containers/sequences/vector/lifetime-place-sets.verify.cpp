@@ -2,6 +2,7 @@
 // UNSUPPORTED: c++03, c++11, c++14, c++17
 
 #include <memory>
+#include <span>
 #include <vector>
 
 #if __has_cpp_attribute(_Clang::__lifetime_handle__) && !defined(_LIBCPP_ABI_BOUNDED_ITERATORS_IN_VECTOR)
@@ -70,6 +71,34 @@ void unsupported_element(std::vector<Element>& v) {
 void unsupported_allocator(std::vector<int, OtherAllocator<int>>& v) {
   v.clear(); // expected-error {{has no verified lifetime contract}}
 }
+
+#  if __has_cpp_attribute(clang::returns_from)
+namespace [[clang::lifetime_checked]] defaults {
+long& get(V& v, unsigned n) { return v[n]; }
+long& front(std::span<long> s) { return s.front(); }
+
+void double_all(V& v) {
+  for (long& x : v)
+    x *= 2;
+}
+
+long bad() {
+  V v{1, 2};
+  auto& x = get(v, 1);
+  double_all(v);
+  v.clear(); // expected-note {{borrow invalidated here}}
+  return x; // expected-error {{use of invalidated borrow}}
+}
+
+void bad_loop() {
+  V v{1, 2};
+  for (long& x : v) { // expected-error {{use of invalidated borrow}}
+    if (x == 1)
+      v.clear(); // expected-note {{borrow invalidated here}}
+  }
+}
+} // namespace defaults
+#  endif
 
 #else
 // expected-no-diagnostics

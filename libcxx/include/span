@@ -228,7 +228,7 @@ template <class _Sentinel, class _It>
 concept __span_compatible_sentinel_for = sized_sentinel_for<_Sentinel, _It> && !is_convertible_v<_Sentinel, size_t>;
 
 template <typename _Tp, size_t _Extent>
-class span {
+class _LIBCPP_LIFETIME_HANDLE(__is_integral(_Tp)) span {
   _LIBCPP_REFLECT_CONSTANT_DEFAULT
 
 public:
@@ -365,6 +365,7 @@ public:
   }
 #    endif
 
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr reference front() const noexcept {
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(!empty(), "span<T, N>::front() on empty span");
     return __data_[0];
@@ -412,7 +413,7 @@ private:
 };
 
 template <typename _Tp>
-class span<_Tp, dynamic_extent> {
+class _LIBCPP_LIFETIME_HANDLE(__is_integral(_Tp)) span<_Tp, dynamic_extent> {
   _LIBCPP_REFLECT_CONSTANT_DEFAULT
 
 public:
@@ -534,6 +535,7 @@ public:
   }
 #    endif
 
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr reference front() const noexcept {
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(!empty(), "span<T>::front() on empty span");
     return __data_[0];

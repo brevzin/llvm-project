@@ -136,9 +136,49 @@ void wrong(V& a, V& b) { b.clear(); } // error: a and b could be distinct
 The same rule applies to `from(x)`: possible aliasing isn't a proof that it's
 safe to return `y`.
 
-## A spelling to try
+## Step 3: opt in once, state exceptions
 
-The prototype uses three Clang attributes. `lifetime_region` declares a
+```cpp
+namespace [[clang::lifetime_checked]] app {
+    int const& larger(int const& x, int const& y) { return x < y ? y : x; }
+
+    [[clang::returns_from(x)]]
+    int const& first(int const& x, int const& y) { return x; }
+
+    [[clang::invalidates(v.elements)]]
+    void reset(std::vector<int>& v) { v.clear(); }
+}
+```
+
+Use `-flifetime-checking` for non-system C++ definitions or put the marker
+on a namespace definition, class or function. An effect clause on a function
+is also an opt-in. Opaque legacy declarations don't become verified by being
+included in a checked file. A declaration with no checked definition or
+explicit trust cannot be called. Lambdas are still analyzed in context.
+
+There is **no body-based inference**. The default allows no external
+invalidation, escape or extra aliasing precondition. For a borrowed result,
+use the union of compatible reference targets and handle origins, including
+the receiver. Match unqualified scalar targets; a modeled handle can lend
+an integer reference and an owner can lend from any enabled region (neither
+model records an element type). Check returns against that upper bound.
+A reference to an ordinary field depends on its containing object. A borrow
+from an independently invalidatable region still needs that region.
+
+The default deliberately rejects `auto& r = first(n, 0); use(r);` if the
+explicit clause on `first` is removed. `larger` needs the conservative union;
+`first` benefits from a narrower contract. This is the main precision cost so
+far. The [defaults tests](../clang/test/SemaCXX/lifetime-place-defaults.cpp)
+check both cases, including that the implementation can't lie about `x`.
+
+The same [control corpus](place-sets.cpp) went from 34 per-function opt-ins to
+one namespace marker and 7 annotated functions: two sequence constraints,
+three invalidators (one also requires disjointness), two contextual helpers.
+That count excludes the library boundary and the unverified `opaque` declaration.
+
+## Explicit contracts
+
+The prototype uses three core Clang attributes. `lifetime_region` declares a
 logical member on an owner. `lifetime_handle` marks a value carrying one
 borrow. `lifetime_checked` on a function states a contract to verify or
 explicitly trust. Bare `[[clang::lifetime_checked]]` means no externally
@@ -151,7 +191,7 @@ auto choose(bool c, int const& x, int const& y) -> int const& {
     return c ? x : y;
 }
 
-// Design only: span isn't modeled yet.
+// The default suffices for this single handle. Here it is written out.
 [[clang::lifetime_checked(from(origin(s)))]]
 auto front(std::span<int> s) -> int& {
     return s.front();
@@ -408,7 +448,7 @@ includes a command that verifies the exact error sites.
   body once with symbolic parameters. At a call, use the declared summary.
   `trusted` imports a contract **without checking the implementation**, even
   when it is inline. This is how allocator internals enter the experiment.
-  An implicit receiver is currently supported for trusted methods only.
+  Simple checked member functions can also borrow from the implicit receiver.
 - `contextual` is a third, experimental option for small void algorithms.
   Analyze the instantiated body in the caller's state. This is how `visit`
   sees the actual lambda captures and `retarget` changes the caller's iterator

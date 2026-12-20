@@ -7753,6 +7753,8 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   // (handled in CompilerInvocation).
   Args.addOptInFlag(CmdArgs, options::OPT_freflection,
                     options::OPT_fno_reflection);
+  Args.addOptInFlag(CmdArgs, options::OPT_flifetime_checking,
+                    options::OPT_fno_lifetime_checking);
   Args.addOptInFlag(CmdArgs, options::OPT_fentity_proxy_reflection,
                     options::OPT_fno_entity_proxy_reflection);
   // -fconsteval-operations selects the consteval-only operations model; off by

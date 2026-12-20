@@ -2202,8 +2202,10 @@ def LifetimeHandle : InheritableAttr {
 }
 
 def LifetimeChecked : Attr {
-  let Spellings = [CXX11<"clang", "lifetime_checked">];
-  let Subjects = SubjectList<[Function], ErrorDiag>;
+  let Spellings = [CXX11<"clang", "lifetime_checked">,
+                   CXX11<"clang", "returns_from">, CXX11<"clang", "invalidates">,
+                   CXX11<"clang", "disjoint">, CXX11<"clang", "same_sequence">];
+  let Subjects = SubjectList<[Function, Namespace, CXXRecord], ErrorDiag>;
   let Args = [StringArgument<"Contract", 1>];
   let Documentation = [Undocumented];
 }

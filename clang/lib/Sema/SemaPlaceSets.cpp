@@ -7,6 +7,7 @@
 
 #include "clang/AST/Attr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/AST/StmtCXX.h"
 #include "clang/Sema/Sema.h"
 #include "clang/Sema/SemaDiagnostic.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -120,6 +121,50 @@ struct Contract {
   bool Trusted = false;
   bool Contextual = false;
 
+  // Defaults are a signature rule, not an inference from the body. No kills,
+  // escapes or separation requirements are ever inferred. A handle class has
+  // no declared element type, so conservatively include its origin for a
+  // scalar result. Likewise an owner may lend from any enabled region.
+  void defaultResult(const FunctionDecl *F) {
+    QualType R = F->getReturnType();
+    if (!From.empty() || (!R->isReferenceType() && !handle(R)))
+      return;
+    ASTContext &Ctx = F->getASTContext();
+    auto target = [](QualType T) {
+      T = T.getNonReferenceType();
+      return T->isPointerType() ? T->getPointeeType() : T;
+    };
+    QualType Out = target(R);
+    auto add = [&](unsigned Index, QualType T) {
+      if (handle(T)) {
+        if (Ctx.hasSameUnqualifiedType(target(T), Out) ||
+            (record(T) && Out->isIntegerType()))
+          From.push_back({Index, true});
+        return;
+      }
+      if (!T->isReferenceType())
+        return;
+      if (Ctx.hasSameUnqualifiedType(target(T), Out))
+        From.push_back({Index});
+      if (auto *D = record(T)) {
+        if (llvm::any_of(D->fields(), [&](const FieldDecl *Field) {
+              return Ctx.hasSameUnqualifiedType(Field->getType(), Out);
+            }))
+          From.push_back({Index});
+        for (auto *A : D->specific_attrs<LifetimeRegionAttr>())
+          if (enabled(D, A->getCondition()))
+            From.push_back(
+                {Index, false, regionName(A->getRegion()->getName())});
+      }
+    };
+    unsigned Index = 0;
+    if (hasReceiver(F))
+      add(Index++,
+          cast<CXXMethodDecl>(F)->getFunctionObjectParameterReferenceType());
+    for (auto *P : F->parameters())
+      add(Index++, P->getType());
+  }
+
   bool parse(const FunctionDecl *F, const FunctionDecl *Source) {
     if (F->getNumParams() != Source->getNumParams())
       return false;
@@ -216,18 +261,22 @@ struct Place {
   const FieldDecl *Field = nullptr;
   StringRef Region;
   bool Incoming = false;
+  bool Receiver = false;
 
+  bool sameRoot(const Place &P) const {
+    return Root == P.Root && Temporary == P.Temporary &&
+           Incoming == P.Incoming && Receiver == P.Receiver;
+  }
   bool operator==(const Place &P) const {
-    return Root == P.Root && Temporary == P.Temporary && Field == P.Field &&
-           Region == P.Region && Incoming == P.Incoming;
+    return sameRoot(P) && Field == P.Field && Region == P.Region;
   }
   bool external() const {
-    return Incoming || (isa_and_nonnull<ParmVarDecl>(Root) &&
-                        Root->getType()->isReferenceType());
+    return Receiver || Incoming ||
+           (isa_and_nonnull<ParmVarDecl>(Root) &&
+            Root->getType()->isReferenceType());
   }
   bool contains(const Place &P) const {
-    return Root == P.Root && Temporary == P.Temporary &&
-           Incoming == P.Incoming && (!Field || Field == P.Field) &&
+    return sameRoot(P) && (!Field || Field == P.Field) &&
            (Region.empty() || Region == P.Region);
   }
 };
@@ -321,7 +370,7 @@ class Checker {
     return false;
   }
   bool overlaps(Place A, Place B) const {
-    if (A.Root == B.Root && A.Temporary == B.Temporary)
+    if (A.sameRoot(B))
       return A.contains(B) || B.contains(A);
     if (!A.external() || !B.external())
       return false;
@@ -336,9 +385,11 @@ class Checker {
   // May-alias is enough to invalidate, but not enough to justify a contract.
   // In particular, from(v) must not conceal a dependency on v.elements.
   bool covered(Place P, ArrayRef<Path> Allowed) const {
-    for (const Path &X : Allowed)
-      if (bind(X, Inputs).Sources.front() == P)
+    for (const Path &X : Allowed) {
+      Place Bound = bind(X, Inputs).Sources.front();
+      if (Bound == P || (P.Region.empty() && Bound.contains(P)))
         return true;
+    }
     return false;
   }
   void kill(const Value &V, SourceLocation Loc) {
@@ -352,7 +403,7 @@ class Checker {
         for (Place P : Loan.Sources) {
           // Killing an interior spares its own ancestor, but a different
           // parameter might itself refer to an object in that interior.
-          if (K.contains(P) || (K.Root != P.Root && overlaps(K, P))) {
+          if (K.contains(P) || (!K.sameRoot(P) && overlaps(K, P))) {
             Loan.Dead = Loc;
             break;
           }
@@ -394,6 +445,7 @@ class Checker {
   Value call(const CallExpr *E);
   Value apply(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc);
   void declare(const VarDecl *V);
+  void leave(const Stmt *St, SourceLocation End);
   bool statement(const Stmt *St);
   void contextual(const FunctionDecl *F, const CallExpr *E,
                   ArrayRef<Value> Args);
@@ -403,6 +455,12 @@ public:
           const Contract &C)
       : S(S), Specs(Specs), Function(F), Spec(C) {}
   void run() {
+    if (hasReceiver(Function)) {
+      Place Self;
+      Self.Receiver = true;
+      Inputs.emplace_back(Self);
+      Slots[nullptr] = Inputs.back();
+    }
     for (auto *P : Function->parameters()) {
       Place Root{P};
       Root.Incoming = handle(P->getType());
@@ -421,6 +479,13 @@ Value Checker::eval(const Expr *E) {
     error(E->getExprLoc(), "analysis step limit exceeded");
     return {};
   }
+  if (isa<CXXThisExpr>(E)) {
+    auto Self = Slots.find(nullptr);
+    if (Self == Slots.end() || !Calls.empty())
+      return unsupported(E);
+    use(Self->second, E->getExprLoc());
+    return Self->second;
+  }
   if (auto *D = dyn_cast<DeclRefExpr>(E)) {
     const auto *V = slot(D);
     if (!V || !V->hasLocalStorage())
@@ -435,8 +500,11 @@ Value Checker::eval(const Expr *E) {
   }
   if (auto *M = dyn_cast<MemberExpr>(E)) {
     auto *Field = dyn_cast<FieldDecl>(M->getMemberDecl());
-    if (!Field || M->isArrow() || Field->getType()->isReferenceType() ||
-        handle(Field->getType()) || Field->getParent()->isUnion())
+    if (!Field ||
+        (M->isArrow() &&
+         !isa<CXXThisExpr>(M->getBase()->IgnoreParenImpCasts())) ||
+        Field->getType()->isReferenceType() || handle(Field->getType()) ||
+        Field->getParent()->isUnion())
       return unsupported(E);
     Value V = eval(M->getBase());
     for (Place &P : V.Sources) {
@@ -528,7 +596,8 @@ Value Checker::eval(const Expr *E) {
   if (auto *B = dyn_cast<BinaryOperator>(E)) {
     if (B->getOpcode() == BO_Assign)
       return assign(B->getLHS(), B->getRHS());
-    if (!B->isComparisonOp() && !B->isAdditiveOp())
+    if (!B->isComparisonOp() && !B->isAdditiveOp() &&
+        !(B->isCompoundAssignmentOp() && B->getType()->isIntegerType()))
       return unsupported(E);
     unsigned Before = Mutations;
     Value L = eval(B->getLHS());
@@ -787,6 +856,16 @@ static void join(State &Into, const State &Other) {
       V.merge(I->second);
 }
 
+void Checker::leave(const Stmt *St, SourceLocation End) {
+  if (auto *DS = dyn_cast_or_null<DeclStmt>(St))
+    for (auto *D : DS->decls())
+      if (auto *V = dyn_cast<VarDecl>(D)) {
+        expire(V, End);
+        Slots.erase(V);
+        Aliases.erase(V);
+      }
+}
+
 // Structured control flow only. Return whether the statement can fall through.
 // Unmodeled control transfers are errors, never silently dropped CFG edges.
 bool Checker::statement(const Stmt *St) {
@@ -800,13 +879,7 @@ bool Checker::statement(const Stmt *St) {
         break;
     }
     for (auto *Child : Block->body())
-      if (auto *DS = dyn_cast<DeclStmt>(Child))
-        for (auto *D : DS->decls())
-          if (auto *V = dyn_cast<VarDecl>(D)) {
-            expire(V, Block->getRBracLoc());
-            Slots.erase(V);
-            Aliases.erase(V);
-          }
+      leave(Child, Block->getRBracLoc());
     return FallsThrough;
   }
   if (auto *DS = dyn_cast<DeclStmt>(St)) {
@@ -848,32 +921,49 @@ bool Checker::statement(const Stmt *St) {
       join(Slots, Entry);
     return Then || Else;
   }
-  if (isa<WhileStmt, ForStmt>(St)) {
+  if (isa<WhileStmt, ForStmt, CXXForRangeStmt>(St)) {
     const Expr *Cond, *Inc = nullptr;
-    const Stmt *Body;
-    if (auto *W = dyn_cast<WhileStmt>(St)) {
+    const Stmt *Body, *LoopVar = nullptr;
+    SmallVector<const Stmt *, 4> Init;
+    if (auto *R = dyn_cast<CXXForRangeStmt>(St)) {
+      Init = {R->getInit(), R->getRangeStmt(), R->getBeginStmt(),
+              R->getEndStmt()};
+      Cond = R->getCond();
+      Inc = R->getInc();
+      LoopVar = R->getLoopVarStmt();
+      Body = R->getBody();
+    } else if (auto *W = dyn_cast<WhileStmt>(St)) {
       if (W->getConditionVariable())
         unsupported(St);
       Cond = W->getCond();
       Body = W->getBody();
     } else {
       auto *F = cast<ForStmt>(St);
-      if (F->getInit() || F->getConditionVariable())
+      Init.push_back(F->getInit());
+      if (F->getConditionVariable())
         unsupported(St);
       Cond = F->getCond();
       Body = F->getBody();
       Inc = F->getInc();
     }
+    for (auto *I : Init)
+      statement(I);
     ++LoopDepth;
-    llvm::scope_exit Exit([&] { --LoopDepth; });
+    llvm::scope_exit Exit([&] {
+      --LoopDepth;
+      for (auto *I : llvm::reverse(Init))
+        leave(I, St->getEndLoc());
+    });
     for (unsigned N = 0; N != 64 && !Failed; ++N) {
       State Header = Slots;
       statement(Cond);
       State After = Slots;
+      statement(LoopVar);
       if (!statement(Body)) {
         Slots = std::move(After);
         return true;
       }
+      leave(LoopVar, Body->getEndLoc());
       statement(Inc);
       State Next = Header;
       join(Next, Slots);
@@ -903,27 +993,25 @@ void Sema::CheckPlaceSetFunctions() {
     if (F->isInvalidDecl())
       continue;
     auto *A = F->getAttr<LifetimeCheckedAttr>();
+    SourceLocation Loc = A ? A->getLocation() : F->getLocation();
     Contract C;
     if (F->getPreviousDecl() || F != F->getMostRecentDecl() ||
-        F->isVariadic() ||
-        (isa<CXXMethodDecl>(F) &&
-         cast<CXXMethodDecl>(F)->isImplicitObjectMemberFunction())) {
-      Diag(A->getLocation(), diag::err_place_set)
-          << "expected a single non-variadic declaration with no implicit "
-             "object parameter";
+        F->isVariadic() || isa<CXXConstructorDecl, CXXDestructorDecl>(F) ||
+        (isa<CXXMethodDecl>(F) && cast<CXXMethodDecl>(F)->isVirtual())) {
+      Diag(Loc, diag::err_place_set) << "unsupported checked declaration";
       continue;
     }
-    if (!C.parse(F, F) || C.Trusted) {
-      Diag(A->getLocation(), diag::err_place_set)
-          << "invalid lifetime contract";
+    if (A && (!C.parse(F, F) || C.Trusted)) {
+      Diag(Loc, diag::err_place_set) << "invalid lifetime contract";
       continue;
     }
     if (!F->doesThisDeclarationHaveABody()) {
-      Diag(A->getLocation(), diag::err_place_set)
+      Diag(Loc, diag::err_place_set)
           << "checked function requires a definition";
       continue;
     }
     if (!C.Contextual) {
+      C.defaultResult(F);
       auto T = F->getReturnType();
       bool Borrow = T->isReferenceType() || handle(T);
       if (llvm::any_of(F->parameters(), [](const ParmVarDecl *P) {
@@ -931,15 +1019,14 @@ void Sema::CheckPlaceSetFunctions() {
             return handle(T) ? !supportedHandle(T)
                              : !T->isReferenceType() && !T->isIntegerType();
           })) {
-        Diag(A->getLocation(), diag::err_place_set)
-            << "unsupported parameter type";
+        Diag(Loc, diag::err_place_set) << "unsupported parameter type";
         continue;
       }
       if (F->isDependentContext() || (handle(T) && !supportedHandle(T)) ||
           (!T->isVoidType() && !T->isIntegerType() && !Borrow) ||
           (T->isReferenceType() && !T.getNonReferenceType()->isIntegerType()) ||
           Borrow != !C.From.empty()) {
-        Diag(A->getLocation(), diag::err_place_set)
+        Diag(Loc, diag::err_place_set)
             << "unsupported result type or missing/misplaced 'from'";
         continue;
       }

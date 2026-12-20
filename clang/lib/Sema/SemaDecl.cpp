@@ -17651,6 +17651,29 @@ Decl *Sema::ActOnFinishFunctionBody(Decl *dcl, Stmt *Body, bool IsInstantiation,
   if (FD)
     CheckImmediateEscalatingFunctionDefinition(FD, getCurFunction());
 
+  // Only opt definitions in. An opaque declaration in a checked scope is
+  // not evidence of a verified implementation. Lambda calls are checked in
+  // their calling context, including the bindings of reference captures.
+  if (LangOpts.CPlusPlus && FD && Body && !FD->isImplicit() &&
+      !isLambdaCallOperator(FD) && !FD->isDependentContext()) {
+    if (auto *A = FD->getAttr<LifetimeCheckedAttr>()) {
+      // Ordinary explicit definitions were registered with their attribute.
+      // Template bodies are checked only after substitution.
+      if (FD->isTemplateInstantiation() &&
+          !A->getContract().starts_with("trusted ") &&
+          !A->getContract().starts_with("contextual "))
+        PlaceSetFunctions.push_back(FD);
+    } else {
+      bool Checked = LangOpts.LifetimeChecking &&
+                     !SourceMgr.isInSystemHeader(FD->getLocation());
+      for (auto *DC = FD->getDeclContext(); !Checked && !DC->isTranslationUnit();
+           DC = DC->getParent())
+        Checked = Decl::castFromDeclContext(DC)->hasAttr<LifetimeCheckedAttr>();
+      if (Checked)
+        PlaceSetFunctions.push_back(FD);
+    }
+  }
+
   if (!IsInstantiation)
     PopDeclContext();
 

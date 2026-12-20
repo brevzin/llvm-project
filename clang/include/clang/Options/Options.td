@@ -2034,6 +2034,13 @@ defm bounds_safety : BoolFOption<
   BothFlags<[], [CC1Option],
           " experimental bounds safety extension for C">>;
 
+defm lifetime_checking : BoolFOption<"lifetime-checking",
+    LangOpts<"LifetimeChecking">, DefaultFalse,
+    PosFlag<SetTrue, [], [ClangOption, CC1Option], "Enable">,
+    NegFlag<SetFalse, [], [ClangOption, CC1Option], "Disable">,
+    BothFlags<[], [ClangOption, CC1Option],
+              " experimental place-set checking of non-system C++ definitions">>;
+
 defm debug_run_lifetime_safety : BoolFOption<
   "debug-run-lifetime-safety",
   LangOpts<"DebugRunLifetimeSafety">, DefaultFalse,

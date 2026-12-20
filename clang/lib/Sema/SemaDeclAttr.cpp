@@ -7927,15 +7927,43 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
     StringRef Contract;
     if (AL.getNumArgs() && !S.checkStringLiteralArgumentAttr(AL, 0, Contract))
       break;
-    if (D->hasAttr<LifetimeCheckedAttr>()) {
-      S.Diag(AL.getLoc(), diag::err_place_set) << "duplicate lifetime contract";
+    // Normalize separate clauses to the same representation as the combined
+    // spelling. This also makes a clause on its own opt in its definition.
+    StringRef Name = AL.getAttrName()->getName();
+    if (Name.starts_with("__") && Name.ends_with("__"))
+      Name = Name.drop_front(2).drop_back(2);
+    std::string Clause;
+    if (Name != "lifetime_checked") {
+      if (Contract.empty()) {
+        S.Diag(AL.getLoc(), diag::err_place_set) << "empty lifetime clause";
+        break;
+      }
+      if (Name == "returns_from")
+        Name = "from";
+      Clause = (Name + " ( " + Contract + ") ").str();
+      Contract = Clause;
+    }
+    auto *FD = dyn_cast<FunctionDecl>(D);
+    if (!FD && !Contract.empty()) {
+      S.Diag(AL.getLoc(), diag::err_place_set) << "a scope cannot specify lifetime effects";
+      break;
+    }
+    if (auto *Prev = D->getAttr<LifetimeCheckedAttr>()) {
+      StringRef Old = Prev->getContract();
+      if (Contract.empty() || Old.starts_with("trusted ") ||
+          Contract.starts_with("trusted ")) {
+        S.Diag(AL.getLoc(), diag::err_place_set) << "duplicate lifetime contract";
+        break;
+      }
+      Prev->setContract(S.Context, Old.empty() ? Contract.str() :
+                        (Old + ", " + Contract).str());
       break;
     }
     D->addAttr(LifetimeCheckedAttr::Create(S.Context, Contract, AL));
     // Imported contracts are bound on use, after template substitution.
-    // Merely including a library header shouldn't schedule any body checks.
-    if (!Contract.starts_with("trusted "))
-      S.PlaceSetFunctions.push_back(cast<FunctionDecl>(D));
+    if (FD && !Contract.starts_with("trusted ") &&
+        (!FD->isDependentContext() || Contract.starts_with("contextual ")))
+      S.PlaceSetFunctions.push_back(FD);
     break;
   }
   case ParsedAttr::AT_LifetimeCaptureBy:
