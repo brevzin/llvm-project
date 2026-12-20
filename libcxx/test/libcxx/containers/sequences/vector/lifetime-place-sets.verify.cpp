@@ -99,6 +99,27 @@ long bad() {
   return x; // expected-error {{use of invalidated borrow}}
 }
 
+struct Cursors {
+  V::iterator i;
+  V::iterator j;
+};
+
+long independent_fields() {
+  V a{1}, b{2};
+  Cursors c{a.begin(), b.begin()};
+  a.clear();
+  return *c.j;
+}
+
+long copied_field() {
+  V a{1}, b{2};
+  Cursors c{a.begin(), b.begin()};
+  auto old = c;
+  c.i      = b.begin();
+  a.clear(); // expected-note {{borrow invalidated here}}
+  return *old.i; // expected-error {{use of invalidated borrow}}
+}
+
 void bad_loop() {
   V v{1, 2};
   for (long& x : v) { // expected-error {{use of invalidated borrow}}

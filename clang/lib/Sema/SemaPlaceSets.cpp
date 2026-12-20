@@ -293,8 +293,8 @@ struct Contract {
 struct Place {
   const VarDecl *Root = nullptr;
   const Expr *Temporary = nullptr;
-  const FieldDecl *Field = nullptr;
-  StringRef Region;
+  SmallVector<const FieldDecl *, 2> Fields;
+  SmallVector<StringRef, 2> Regions;
   bool Incoming = false;
   bool Receiver = false;
 
@@ -303,7 +303,7 @@ struct Place {
            Incoming == P.Incoming && Receiver == P.Receiver;
   }
   bool operator==(const Place &P) const {
-    return sameRoot(P) && Field == P.Field && Region == P.Region;
+    return sameRoot(P) && Fields == P.Fields && Regions == P.Regions;
   }
   bool external() const {
     return Receiver || Incoming ||
@@ -311,8 +311,14 @@ struct Place {
             Root->getType()->isReferenceType());
   }
   bool contains(const Place &P) const {
-    return sameRoot(P) && (!Field || Field == P.Field) &&
-           (Region.empty() || Region == P.Region);
+    return sameRoot(P) &&
+           (Regions.empty()
+                ? ArrayRef<const FieldDecl *>(P.Fields)
+                      .take_front(Fields.size())
+                      .equals(Fields)
+                : Fields == P.Fields && ArrayRef<StringRef>(P.Regions)
+                                            .take_front(Regions.size())
+                                            .equals(Regions));
   }
 };
 
@@ -346,12 +352,15 @@ struct Value {
   Value project(StringRef R) const {
     Value Result = *this;
     for (Place &P : Result.Sources)
-      P.Region = R;
+      P.Regions.push_back(R);
     return Result;
   }
 };
 
-using State = std::map<const VarDecl *, Value>;
+// The state of a local borrow aggregate is the product of its field states.
+// A slot is storage holding a handle; a Place is what the handle refers to.
+using Slot = std::pair<const VarDecl *, const FieldDecl *>;
+using State = std::map<Slot, Value>;
 using Contracts = llvm::DenseMap<const FunctionDecl *, Contract>;
 
 class Checker {
@@ -362,7 +371,7 @@ class Checker {
   SmallVector<Value, 4> Inputs;
   State Slots;
   // A reference to an iterator designates the slot, not a copy of the loan.
-  llvm::DenseMap<const VarDecl *, const VarDecl *> Aliases;
+  llvm::DenseMap<const VarDecl *, Slot> Aliases;
   bool Failed = false;
   unsigned Steps = 0;
   unsigned Mutations = 0;
@@ -394,8 +403,11 @@ class Checker {
   bool same(const Value &A, const Value &B) const {
     if (A.Sources.empty() || B.Sources.empty())
       return false;
+    // Even a singleton outer.rows.items may describe several different rows.
+    // Require a stable selection for positions in a nested region.
     if (A.Sources == B.Sources &&
-        (A.Sources.size() == 1 || (A.Selection && A.Selection == B.Selection)))
+        ((A.Sources.size() == 1 && A.Sources.front().Regions.size() <= 1) ||
+         (A.Selection && A.Selection == B.Selection)))
       return true;
     for (auto &[X, Y] : Spec.Same) {
       auto L = bind(X, Inputs), R = bind(Y, Inputs);
@@ -422,7 +434,7 @@ class Checker {
   bool covered(Place P, ArrayRef<Path> Allowed) const {
     for (const Path &X : Allowed) {
       Place Bound = bind(X, Inputs).Sources.front();
-      if (Bound == P || (P.Region.empty() && Bound.contains(P)))
+      if (Bound == P || (P.Regions.empty() && Bound.contains(P)))
         return true;
     }
     return false;
@@ -452,21 +464,28 @@ class Checker {
         if (P.Root == Root && !P.external() && !V.Dead.isValid())
           V.Dead = Loc;
   }
-  const VarDecl *slot(const Expr *E) const {
-    if (auto *Ref = dyn_cast<DeclRefExpr>(E->IgnoreParenImpCasts()))
+  Slot slot(const Expr *E) const {
+    E = E->IgnoreParenImpCasts();
+    if (auto *Ref = dyn_cast<DeclRefExpr>(E)) {
       if (auto *D = dyn_cast<VarDecl>(Ref->getDecl())) {
-        if (auto *Alias = Aliases.lookup(D))
-          return Alias;
-        return D;
+        auto I = Aliases.find(D);
+        return I == Aliases.end() ? Slot{D, nullptr} : I->second;
       }
-    return nullptr;
+    }
+    if (auto *M = dyn_cast<MemberExpr>(E)) {
+      auto *Base = dyn_cast<DeclRefExpr>(M->getBase()->IgnoreParenImpCasts());
+      auto *Field = dyn_cast<FieldDecl>(M->getMemberDecl());
+      if (Base && Field && !M->isArrow())
+        return {dyn_cast<VarDecl>(Base->getDecl()), Field};
+    }
+    return {};
   }
   Value assign(const Expr *LHS, const Expr *RHS) {
     Value V = eval(RHS);
     if (!handle(LHS->getType()))
       return eval(LHS); // Built-in assignment yields the left-hand lvalue.
-    const auto *D = slot(LHS);
-    if (!D || !Slots.count(D) || D->getType()->isReferenceType() ||
+    Slot D = slot(LHS);
+    if (!D.first || !Slots.count(D) || D.first->getType()->isReferenceType() ||
         V.Sources.empty()) {
       error(LHS->getExprLoc(), "unmodeled write through a borrow slot");
       return {};
@@ -487,6 +506,7 @@ class Checker {
   Value eval(const Expr *E);
   Value call(const CallExpr *E);
   Value apply(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc);
+  bool declareAggregate(const VarDecl *V);
   void declare(const VarDecl *V);
   void leave(const Stmt *St, SourceLocation End);
   bool statement(const Stmt *St);
@@ -504,14 +524,14 @@ public:
       Self.Incoming = handle(
           cast<CXXMethodDecl>(Function)->getFunctionObjectParameterType());
       Inputs.emplace_back(Self);
-      Slots[nullptr] = Inputs.back();
+      Slots[{}] = Inputs.back();
     }
     for (auto *P : Function->parameters()) {
       Place Root{P};
       Root.Incoming = handle(P->getType());
       Inputs.emplace_back(Root);
       if (Root.Incoming || P->getType()->isReferenceType())
-        Slots[P] = Inputs.back();
+        Slots[{P, nullptr}] = Inputs.back();
     }
     if (auto *Ctor = dyn_cast<CXXConstructorDecl>(Function)) {
       // Constructor initializers execute outside the CompoundStmt. The new
@@ -541,17 +561,18 @@ Value Checker::eval(const Expr *E) {
     return {};
   }
   if (isa<CXXThisExpr>(E)) {
-    auto Self = Slots.find(nullptr);
+    auto Self = Slots.find({});
     if (Self == Slots.end() || !Calls.empty())
       return unsupported(E);
     use(Self->second, E->getExprLoc());
     return Self->second;
   }
   if (auto *D = dyn_cast<DeclRefExpr>(E)) {
-    const auto *V = slot(D);
+    Slot Key = slot(D);
+    const auto *V = Key.first;
     if (!V || !V->hasLocalStorage())
       return unsupported(E);
-    if (auto I = Slots.find(V); I != Slots.end()) {
+    if (auto I = Slots.find(Key); I != Slots.end()) {
       use(I->second, E->getExprLoc());
       return I->second;
     }
@@ -560,6 +581,11 @@ Value Checker::eval(const Expr *E) {
     return Value(Place{V});
   }
   if (auto *M = dyn_cast<MemberExpr>(E)) {
+    Slot Key = slot(M);
+    if (Key.first && Slots.count(Key)) {
+      use(Slots.at(Key), E->getExprLoc());
+      return Slots.at(Key);
+    }
     auto *Field = dyn_cast<FieldDecl>(M->getMemberDecl());
     if (!Field ||
         (M->isArrow() &&
@@ -576,9 +602,9 @@ Value Checker::eval(const Expr *E) {
     if (handle(Field->getType()))
       return unsupported(E);
     for (Place &P : V.Sources) {
-      if (P.Field || !P.Region.empty())
+      if (!P.Regions.empty())
         return unsupported(E);
-      P.Field = Field;
+      P.Fields.push_back(Field);
     }
     return V;
   }
@@ -758,7 +784,8 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
     return false;
   if (T->isReferenceType() || supportedHandle(T))
     return !C.From.empty() &&
-           (supportedHandle(T) || T.getNonReferenceType()->isIntegerType());
+           (supportedHandle(T) || T.getNonReferenceType()->isIntegerType() ||
+            region(T));
   return (T->isIntegerType() || T->isVoidType()) && C.From.empty();
 }
 
@@ -807,6 +834,9 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     }
     Result.merge(V);
   }
+  // A call selecting a subowner does not identify which element was chosen.
+  if (F->getReturnType()->isReferenceType() && region(F->getReturnType()))
+    Result.Selection = nullptr;
   return Result;
 }
 
@@ -825,19 +855,19 @@ void Checker::contextual(const FunctionDecl *F, const CallExpr *E,
   for (unsigned I = 0; I < Args.size(); ++I) {
     auto *P = F->getParamDecl(I);
     QualType T = P->getType();
-    if (Slots.count(P) || Aliases.count(P)) {
+    if (Slots.count({P, nullptr}) || Aliases.count(P)) {
       error(Loc, "recursive contextual call");
       return;
     }
     if (T->isReferenceType()) {
-      auto *D = slot(E->getArg(I + Offset));
-      if (!supportedHandle(T) || !D || !Slots.count(D)) {
+      Slot D = slot(E->getArg(I + Offset));
+      if (!supportedHandle(T) || !D.first || !Slots.count(D)) {
         error(Loc, "expected a single tracked handle slot");
         return;
       }
       Aliases[P] = D;
     } else if (supportedHandle(T) || Args[I].Callback)
-      Slots[P] = Args[I];
+      Slots[{P, nullptr}] = Args[I];
     else if (!T->isIntegerType()) {
       error(Loc, "unsupported contextual argument");
       return;
@@ -847,7 +877,7 @@ void Checker::contextual(const FunctionDecl *F, const CallExpr *E,
   statement(F->getBody());
   Calls.pop_back();
   for (auto *P : F->parameters()) {
-    Slots.erase(P);
+    Slots.erase({P, nullptr});
     Aliases.erase(P);
     expire(P, Loc);
   }
@@ -868,6 +898,61 @@ bool supportedObject(QualType T) {
   return true;
 }
 
+// A local product of borrows has no single origin. Copy the actual loans,
+// not the lifetime of the aggregate, and keep siblings independently usable.
+bool Checker::declareAggregate(const VarDecl *V) {
+  QualType T = V->getType();
+  auto *D = record(T);
+  if (!D || handle(T) || region(T) || D->isUnion() || !D->isAggregate() ||
+      !D->isTriviallyCopyable() || !D->hasTrivialDestructor() ||
+      D->getNumBases())
+    return false;
+  auto IsBorrow = [](const FieldDecl *F) {
+    QualType T = F->getType();
+    return T->isReferenceType() ? T.getNonReferenceType()->isIntegerType()
+                                : supportedHandle(T);
+  };
+  if (!llvm::any_of(D->fields(), IsBorrow))
+    return false;
+  auto *Init = V->getInit();
+  if (auto *Clean = dyn_cast_or_null<ExprWithCleanups>(Init))
+    Init = Clean->getSubExpr();
+  auto *List = dyn_cast_or_null<InitListExpr>(Init);
+  auto *Copy = dyn_cast_or_null<CXXConstructExpr>(Init);
+  Slot Source;
+  if (Copy && Copy->getConstructor()->isTrivial() &&
+      Copy->getConstructor()->isCopyOrMoveConstructor() &&
+      Copy->getNumArgs() == 1)
+    Source = slot(Copy->getArg(0));
+  if ((!List || List->getNumInits() !=
+                    std::distance(D->field_begin(), D->field_end())) &&
+      (!Source.first || Source.second)) {
+    error(V->getLocation(), "unsupported borrow aggregate initialization");
+    return true;
+  }
+  unsigned I = 0;
+  for (auto *Field : D->fields()) {
+    Value Loan;
+    if (List)
+      Loan = eval(List->getInit(I++));
+    if (Field->getType()->isIntegerType())
+      continue;
+    if (!List) {
+      if (auto Pos = Slots.find({Source.first, Field}); Pos != Slots.end()) {
+        Loan = Pos->second;
+        use(Loan, Init->getExprLoc());
+      }
+    }
+    if (!IsBorrow(Field) || Loan.Sources.empty()) {
+      error(V->getLocation(), "cannot establish stored borrow origin");
+      return true;
+    }
+    Slots[{V, Field}] = Loan;
+  }
+  expire(nullptr, V->getEndLoc());
+  return true;
+}
+
 void Checker::declare(const VarDecl *D) {
   QualType T = D->getType();
   if (!D->hasLocalStorage() || isa<DecompositionDecl>(D) ||
@@ -875,9 +960,11 @@ void Checker::declare(const VarDecl *D) {
     error(D->getLocation(), "unsupported storage");
     return;
   }
+  if (!T->isReferenceType() && declareAggregate(D))
+    return;
   if (T->isReferenceType() && handle(T)) {
-    auto *Target = D->hasInit() ? slot(D->getInit()) : nullptr;
-    if (!Target && D->hasInit()) {
+    Slot Target = D->hasInit() ? slot(D->getInit()) : Slot{};
+    if (!Target.first && D->hasInit()) {
       // Check the call before using the from(this) guarantee above. A
       // reference bound to ++i must follow later assignments to i.
       const Expr *Init = D->getInit()->IgnoreParenImpCasts();
@@ -891,7 +978,7 @@ void Checker::declare(const VarDecl *D) {
           Target = slot(Op->getArg(0));
       }
     }
-    if (!Target || !Slots.count(Target))
+    if (!Target.first || !Slots.count(Target))
       error(D->getLocation(), "expected a single tracked handle slot");
     else
       Aliases[D] = Target;
@@ -903,10 +990,10 @@ void Checker::declare(const VarDecl *D) {
       error(D->getLocation(), "cannot establish borrow origin");
     // A declaration inside a loop or a contextual callee may execute again
     // with a different selection. Its AST identity is not a stable witness.
-    if (T->isReferenceType() && V.Sources.size() > 1 && !LoopDepth &&
-        Calls.empty() && !V.Selection)
+    if (T->isReferenceType() && (V.Sources.size() > 1 || region(T)) &&
+        !LoopDepth && Calls.empty() && !V.Selection)
       V.Selection = D;
-    Slots[D] = V;
+    Slots[{D, nullptr}] = V;
   } else if (!supportedObject(T))
     error(D->getLocation(), "unsupported local object type");
   expire(nullptr, D->getEndLoc());
@@ -923,7 +1010,11 @@ void Checker::leave(const Stmt *St, SourceLocation End) {
     for (auto *D : DS->decls())
       if (auto *V = dyn_cast<VarDecl>(D)) {
         expire(V, End);
-        Slots.erase(V);
+        for (auto I = Slots.begin(); I != Slots.end();)
+          if (I->first.first == V)
+            I = Slots.erase(I);
+          else
+            ++I;
         Aliases.erase(V);
       }
 }

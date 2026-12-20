@@ -461,8 +461,8 @@ includes a command that verifies the exact error sites.
   exercises the same rules with different names, representations and methods.
   An unannotated `clear()` gets no special treatment. There is **no** spatial
   check for pointer increments or dereferences.
-- The checker models integer values, simple reference bindings, one field
-  projection, named regions, full-expression and block expiry, branches and
+- The checker models integer values, simple reference bindings, field
+  projections, named regions, full-expression and block expiry, branches and
   structured loops. Unsupported constructs, such as indirect calls, unmodeled
   cleanups, general writebacks or unsupported jumps, are intended to be hard
   errors. There are limits on contextual depth, analysis work and loop passes.
@@ -518,6 +518,25 @@ currently models roots, [fact generation](../clang/lib/Analysis/LifetimeSafety/F
 uses recognized invalidating methods and skips some receiver shapes, and the
 [driver](../clang/lib/Analysis/LifetimeSafety/LifetimeSafety.cpp) can skip big
 CFGs. `-Werror` doesn't change any of that.
+
+### Step 5: storing borrows and borrowing from nested owners
+
+A local `struct Cursors { I i, j; };` has two independently tracked slots.
+Rebinding `c.i` does not change `c.j` or an earlier copy's `i`. An alias to a
+slot follows the new value. Invalidating one target doesn't prevent reading a
+live sibling. This works for simple aggregate initialization and trivial copy
+construction, not arbitrary record constructors, aggregate return values or
+storage through an opaque reference. Unmodeled writes are rejected.
+
+A region path is now a sequence, not a single tag. For `auto& r = m.row(0);`
+and `auto i = r.start();`, the two loans depend on `m.rows` and
+`m.rows.items` respectively. Invalidation kills the matching prefix and its
+descendants. **Even a singleton path isn't always one sequence**: both rows
+of `m` have the same abstract path. A stable row binding proves the two
+endpoints match; independent row selections do not. We still conservatively
+conflate arbitrary indices for invalidation. The [storage tests](../clang/test/SemaCXX/lifetime-place-storage.cpp)
+use a small `Matrix` model, not an assertion that `vector<vector<int>>` is
+already supported by libc++'s integral-element contracts.
 
 **Next experiment:** give `retarget` and `visit` separately verifiable
 contracts. Can we express a slot update and a callback's effects without
