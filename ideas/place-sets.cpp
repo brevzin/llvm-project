@@ -142,15 +142,15 @@ int stale_copy() {
 }
 
 template<class F>
-EFFECT(lifetime_checked(contextual))
+EFFECT(same_sequence(first, last), lifetime_checked(invokes(f, origin(first))))
 void visit(I first, I last, F f) {
-    for (; first != last; ++first)  // place-error {{use of invalidated borrow}}
+    for (; first != last; ++first)
         f(*first);
 }
 
 void reentrant() {
     V v{1, 2};
-    visit(v.begin(), v.end(), [&](int) { v.clear(); }); // place-note {{in checked call here}}
+    visit(v.begin(), v.end(), [&](int) { v.clear(); }); // place-error {{callback may invalidate the protected sequence}}
 }
 
 void copy_out() {
@@ -183,7 +183,8 @@ int behind_ref_live() {
     return *r;                      // OK: no longer depends on a
 }
 
-EFFECT(lifetime_checked(contextual)) void retarget(I& out, I other) {
+EFFECT(lifetime_checked(rebinds(out, origin(other))))
+void retarget(I& out, I other) {
     out = other;                    // update the caller's slot
 }
 

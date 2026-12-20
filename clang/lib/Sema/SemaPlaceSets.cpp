@@ -138,6 +138,8 @@ struct Contract {
   SmallVector<std::pair<Path, Path>, 1> Separate, Same;
   bool Trusted = false;
   bool Contextual = false;
+  bool External = false;
+  std::optional<std::pair<Path, Path>> Rebind, Invoke;
 
   // A reference to the slot (prefix increment) and a borrow of its target
   // (dereference) must never be interchangeable.
@@ -212,7 +214,7 @@ struct Contract {
       return true;
     };
     const unsigned Offset = hasReceiver(F);
-    auto path = [&](Path &P) {
+    auto path = [&](Path &P, bool Callable = false) {
       P.Origin = Text.consume_front("origin ( ");
       QualType T;
       if (Offset && take("this")) {
@@ -230,6 +232,10 @@ struct Contract {
         if (T.isNull())
           return false;
       }
+      if (Callable) {
+        auto *D = record(T);
+        return !P.Origin && !T->isReferenceType() && D && D->isLambda();
+      }
       if (P.Origin)
         return handle(T) && take(")");
       if (take(".")) {
@@ -242,8 +248,9 @@ struct Contract {
     };
     if (Text.empty())
       return true;
-    if (take("trusted")) {
-      Trusted = true;
+    Trusted = take("trusted");
+    External = !Trusted && take("external");
+    if (Trusted || External) {
       if (Text.empty())
         return true;
       if (!take(","))
@@ -274,6 +281,34 @@ struct Contract {
             Kills.push_back(P);
           }
         } while (take(","));
+      } else if (Op == "rebinds" || Op == "invokes") {
+        Path A, B;
+        if (Trusted || isa<CXXMethodDecl>(F) || Invoke || Rebind ||
+            !F->getReturnType()->isVoidType() || !path(A, Op == "invokes") ||
+            !take(",") || !path(B) || A.Origin || !A.Region.empty() ||
+            !B.Origin)
+          return false;
+        QualType AT = F->getParamDecl(A.Param)->getType();
+        QualType BT = F->getParamDecl(B.Param)->getType();
+        if (BT->isReferenceType())
+          return false;
+        if (Op == "invokes") {
+          if (External)
+            return false;
+          Invoke.emplace(A, B);
+        } else {
+          if (!AT->isLValueReferenceType() ||
+              AT.getNonReferenceType().isConstQualified() ||
+              !F->getASTContext().hasSameUnqualifiedType(
+                  AT.getNonReferenceType(), BT))
+            return false;
+          Rebind.emplace(A, B);
+        }
+        // Other formal slots must not alias a writeback target. Keep the
+        // callback abstraction limited to by-value handles and scalars.
+        for (auto *P : F->parameters())
+          if (P != F->getParamDecl(A.Param) && P->getType()->isReferenceType())
+            return false;
       } else if (Op == "same_sequence" || Op == "disjoint") {
         Path A, B;
         if (!path(A) || !take(",") || !path(B))
@@ -284,7 +319,7 @@ struct Contract {
       if (!take(")"))
         return false;
     } while (take(","));
-    return Text.empty();
+    return Text.empty() && (!(Rebind || Invoke) || Kills.empty());
   }
 };
 
@@ -361,6 +396,7 @@ struct Value {
 // A slot is storage holding a handle; a Place is what the handle refers to.
 using Slot = std::pair<const VarDecl *, const FieldDecl *>;
 using State = std::map<Slot, Value>;
+static void join(State &Into, const State &Other);
 using Contracts = llvm::DenseMap<const FunctionDecl *, Contract>;
 
 class Checker {
@@ -484,8 +520,14 @@ class Checker {
     Value V = eval(RHS);
     if (!handle(LHS->getType()))
       return eval(LHS); // Built-in assignment yields the left-hand lvalue.
+    return store(LHS, V);
+  }
+  Value store(const Expr *LHS, Value V) {
     Slot D = slot(LHS);
-    if (!D.first || !Slots.count(D) || D.first->getType()->isReferenceType() ||
+    bool Output = Spec.Rebind &&
+                  D.first == Function->getParamDecl(Spec.Rebind->first.Param);
+    if (!D.first || !Slots.count(D) ||
+        (D.first->getType()->isReferenceType() && !Output) ||
         V.Sources.empty()) {
       error(LHS->getExprLoc(), "unmodeled write through a borrow slot");
       return {};
@@ -505,7 +547,18 @@ class Checker {
   }
   Value eval(const Expr *E);
   Value call(const CallExpr *E);
-  Value apply(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc);
+  Value apply(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc,
+              const CallExpr *Call = nullptr);
+  void applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
+                     const LambdaExpr *L, Value Protected);
+  void checkExit(SourceLocation Loc) {
+    if (!Spec.Rebind || Failed)
+      return;
+    auto [Out, Source] = *Spec.Rebind;
+    auto *P = Function->getParamDecl(Out.Param);
+    if (!(Slots.at({P, nullptr}) == bind(Source, Inputs)))
+      error(Loc, "writeback does not establish the declared origin");
+  }
   bool declareAggregate(const VarDecl *V);
   void declare(const VarDecl *V);
   void leave(const Stmt *St, SourceLocation End);
@@ -549,7 +602,8 @@ public:
       auto *Init = (*Ctor->init_begin())->getInit();
       checkResult(Init, Init->getExprLoc());
     }
-    statement(Function->getBody());
+    if (statement(Function->getBody()))
+      checkExit(Function->getBody()->getEndLoc());
   }
 };
 
@@ -748,6 +802,19 @@ Value Checker::call(const CallExpr *E) {
   if (Before != Mutations)
     return unsupported(E);
 
+  if (Spec.Invoke && Op && Op->getOperator() == OO_Call && !Args.empty() &&
+      slot(Op->getArg(0)).first ==
+          Function->getParamDecl(Spec.Invoke->first.Param)) {
+    // Check the algorithm without replaying the closure. The only incoming
+    // loans known to survive are those in the protected sequence.
+    Value Protected = bind(Spec.Invoke->second, Inputs);
+    for (auto &[D, Loan] : Slots)
+      if (llvm::any_of(Loan.Sources, [](Place P) { return P.external(); }) &&
+          !same(Loan, Protected))
+        Loan.Dead = Loc;
+    ++Mutations;
+    return {};
+  }
   if (Op && Op->getOperator() == OO_Call && !Args.empty() &&
       Args.front().Callback && Args.front().Callback->getCallOperator() == F) {
     contextual(F, E, ArrayRef<Value>(Args).drop_front());
@@ -759,7 +826,7 @@ Value Checker::call(const CallExpr *E) {
     contextual(F, E, Args);
     return {};
   }
-  return apply(F, Args, Loc);
+  return apply(F, Args, Loc, E);
 }
 
 // Bind a trusted template's contract on the selected specialization. Use the
@@ -790,9 +857,9 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
 }
 
 Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
-                     SourceLocation Loc) {
+                     SourceLocation Loc, const CallExpr *Call) {
   Contract Trusted;
-  auto I = Specs.find(F);
+  auto I = Specs.find(F->getCanonicalDecl());
   if (I == Specs.end() && !trustedContract(F, Trusted)) {
     error(Loc, "call to '" + F->getNameAsString() +
                    "' has no verified lifetime contract");
@@ -825,6 +892,12 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     }
     kill(K, Loc);
   }
+  if (C.Rebind && Call)
+    store(Call->getArg(C.Rebind->first.Param), bind(C.Rebind->second, Args));
+  if (C.Invoke && Call)
+    applyCallback(Call, F->getParamDecl(C.Invoke->first.Param),
+                  Args[C.Invoke->first.Param].Callback,
+                  bind(C.Invoke->second, Args));
   Value Result;
   for (const Path &P : C.From) {
     Value V = bind(P, Args);
@@ -838,6 +911,49 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   if (F->getReturnType()->isReferenceType() && region(F->getReturnType()))
     Result.Selection = nullptr;
   return Result;
+}
+
+// A call may run the callback zero or more times. Evaluate its effects in the
+// caller, where captures are bound, and keep a witness to test disjointness.
+void Checker::applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
+                            const LambdaExpr *L, Value Protected) {
+  SourceLocation Loc = Call->getExprLoc();
+  if (!L || !Calls.empty() || Protected.Sources.empty() ||
+      L->isGenericLambda()) {
+    error(Loc, "expected a direct callback with known captures");
+    return;
+  }
+  auto *Op = L->getCallOperator();
+  if (Op->getNumParams() != 1 ||
+      !Op->getParamDecl(0)->getType()->isIntegerType() ||
+      !Op->getReturnType()->isVoidType()) {
+    error(Loc, "expected a void callback taking one integer by value");
+    return;
+  }
+  // Use the callback parameter itself as storage for the protected loan in
+  // this frame. It isn't a variable in the calling function.
+  Slot Witness{Callback, nullptr};
+  if (Slots.count(Witness)) {
+    error(Loc, "recursive callback contract");
+    return;
+  }
+  Slots[Witness] = Protected;
+  llvm::scope_exit Exit([&] { Slots.erase(Witness); });
+  for (unsigned N = 0; N != 64 && !Failed; ++N) {
+    State Before = Slots;
+    contextual(Op, Call, {Value{}});
+    if (auto Kill = Slots.at(Witness).Dead; Kill.isValid() && !Failed) {
+      error(Loc, "callback may invalidate the protected sequence");
+      S.Diag(Kill, diag::note_place_set) << "borrow invalidated here";
+      return;
+    }
+    State Next = Before;
+    join(Next, Slots);
+    Slots = std::move(Next);
+    if (Slots == Before)
+      return;
+  }
+  error(Loc, "callback analysis did not converge");
 }
 
 // Analyze a small void algorithm in the caller's state. Reference parameters
@@ -1061,6 +1177,7 @@ bool Checker::statement(const Stmt *St) {
       checkResult(R->getRetValue(), R->getReturnLoc());
     else
       eval(R->getRetValue());
+    checkExit(R->getReturnLoc());
     return false;
   }
   if (auto *If = dyn_cast<IfStmt>(St)) {
@@ -1152,6 +1269,12 @@ void Sema::CheckPlaceSetFunctions() {
       continue;
     auto *A = F->getAttr<LifetimeCheckedAttr>();
     SourceLocation Loc = A ? A->getLocation() : F->getLocation();
+    auto *First = F->getCanonicalDecl();
+    auto *Interface = First->getAttr<LifetimeCheckedAttr>();
+    bool External =
+        Interface && Interface->getContract().starts_with("external ");
+    if (External && First != F && !A)
+      continue; // the declaration already schedules the definition
     Contract C;
     // A conditional handle model outside its domain must not grant a
     // contract, nor should its instantiation break ordinary unchecked users.
@@ -1168,7 +1291,13 @@ void Sema::CheckPlaceSetFunctions() {
         continue;
     }
     auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
-    if (F->getPreviousDecl() || F != F->getMostRecentDecl() ||
+    if (F->getPreviousDecl() || (!External && F != F->getMostRecentDecl()) ||
+        (External && llvm::any_of(F->redecls(),
+                                  [F](const FunctionDecl *D) {
+                                    return D->hasAttr<AsmLabelAttr>() ||
+                                           (D != F &&
+                                            D->hasAttr<LifetimeCheckedAttr>());
+                                  })) ||
         F->isVariadic() || isa<CXXDestructorDecl>(F) ||
         (Ctor && !handle(Ctor->getFunctionObjectParameterType())) ||
         (isa<CXXMethodDecl>(F) && cast<CXXMethodDecl>(F)->isVirtual())) {
@@ -1179,7 +1308,7 @@ void Sema::CheckPlaceSetFunctions() {
       Diag(Loc, diag::err_place_set) << "invalid lifetime contract";
       continue;
     }
-    if (!F->doesThisDeclarationHaveABody()) {
+    if (!C.External && !F->doesThisDeclarationHaveABody()) {
       Diag(Loc, diag::err_place_set)
           << "checked function requires a definition";
       continue;
@@ -1189,7 +1318,9 @@ void Sema::CheckPlaceSetFunctions() {
       auto T = F->getReturnType();
       bool Borrow = Ctor || T->isReferenceType() || handle(T);
       bool SelfRef = C.returnsSelf(F);
-      if (llvm::any_of(F->parameters(), [](const ParmVarDecl *P) {
+      if (llvm::any_of(F->parameters(), [&](const ParmVarDecl *P) {
+            if (C.Invoke && F->getParamDecl(C.Invoke->first.Param) == P)
+              return false;
             QualType T = P->getType();
             return handle(T) ? !supportedHandle(T)
                              : !T->isReferenceType() && !T->isIntegerType();
@@ -1213,7 +1344,8 @@ void Sema::CheckPlaceSetFunctions() {
   for (auto *F : PlaceSetFunctions) {
     auto I = Specs.find(F);
     if (I != Specs.end() && !I->second.Contextual)
-      Checker(*this, Specs, F, I->second).run();
+      if (auto *Definition = F->getDefinition())
+        Checker(*this, Specs, Definition, I->second).run();
   }
   PlaceSetFunctions.clear();
 }

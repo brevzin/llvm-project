@@ -173,7 +173,8 @@ check both cases, including that the implementation can't lie about `x`.
 
 The same [control corpus](place-sets.cpp) went from 34 per-function opt-ins to
 one namespace marker and 7 annotated functions: two sequence constraints,
-three invalidators (one also requires disjointness), two contextual helpers.
+three invalidators (one also requires disjointness), two helpers with
+writeback or callback effects (originally `contextual`).
 That count excludes the library boundary and the unverified `opaque` declaration.
 
 ## Explicit contracts
@@ -433,9 +434,7 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -fsyntax-only \
   -DCHECK_PLACES -Wno-dangling-gsl ideas/place-sets.cpp
 
 # Check the language tests without any library headers. Expect success.
-for test in clang/test/SemaCXX/lifetime-place-{sets,handles}.cpp; do
-  build/bin/clang -cc1 -std=c++26 -fsyntax-only -verify "$test"
-done
+(cd build && ./bin/llvm-lit -sv ../clang/test/SemaCXX/lifetime-place-*.cpp)
 ```
 
 [The implementation](../clang/lib/Sema/SemaPlaceSets.cpp) runs at translation
@@ -450,9 +449,8 @@ includes a command that verifies the exact error sites.
   when it is inline. This is how allocator internals enter the experiment.
   Simple checked member functions can also borrow from the implicit receiver.
 - `contextual` is a third, experimental option for small void algorithms.
-  Analyze the instantiated body in the caller's state. This is how `visit`
-  sees the actual lambda captures and `retarget` changes the caller's iterator
-  slot. There is no separate verification of an uncalled contextual body.
+  Analyze the instantiated body in the caller's state. Step 6 removes its
+  use from the corpus. There is no verification of an uncalled contextual body.
   Calls from unchecked code give no guarantees.
 - Step 1 recognized `vector<int>` and `__wrap_iter` in Clang. Step 2 moves
   the contracts into [vector.h](../libcxx/include/__vector/vector.h) and
@@ -538,8 +536,56 @@ conflate arbitrary indices for invalidation. The [storage tests](../clang/test/S
 use a small `Matrix` model, not an assertion that `vector<vector<int>>` is
 already supported by libc++'s integral-element contracts.
 
-**Next experiment:** give `retarget` and `visit` separately verifiable
-contracts. Can we express a slot update and a callback's effects without
-replaying the body or losing `copy_out`? Then try a view with two independently
-borrowed fields. These are better tests of composability than adding more
-recognized library method names.
+### Step 6: modular effects
+
+```cpp
+[[clang::lifetime_checked(rebinds(out, origin(src)))]]
+void retarget(I& out, I src) { out = src; }
+
+template<class I, class F>
+[[clang::same_sequence(i, end), clang::lifetime_checked(invokes(f, origin(i)))]]
+void visit(I i, I end, F f) {
+    for (; i != end; ++i) f(*i);
+}
+```
+
+`rebinds` is a postcondition: every normal exit must leave the slot with
+`src`'s incoming origin. A conditional assignment that can leave `out`
+unchanged fails in the definition. It doesn't promise that the position is
+unchanged, only the borrow. The caller updates the actual slot, not copies.
+
+`invokes` permits zero or more calls to a callback that preserves the named
+sequence. Inside the specialization, the checker assumes all other incoming
+loans might be invalidated. The [negative definition test](../clang/test/SemaCXX/lifetime-place-effects.cpp)
+fails even when instantiated with a no-op lambda. At the call site we check
+the actual closure against the protected loan, iterating its effects to a
+fixed point. A callback may clear a separate output vector, but old iterators
+into that vector are then invalid in the caller. We no longer replay the
+algorithm body in the caller. This is **not** general effect polymorphism:
+these clauses support one effect on a void free function, other arguments
+by value, direct lambdas taking one integer by value and returning void,
+and only simple reference captures. The lambda body must be visible.
+
+### Step 6: separate compilation experiment
+
+```cpp
+// shared header (Itanium C++ ABI only)
+[[clang::lifetime_checked(external, invalidates(v.elements))]]
+void clear(V& v);
+
+// provider includes the header
+void clear(V& x) { x.clear(); }
+```
+
+A bare opaque declaration is still not a proof. `external` explicitly opts
+into a **different symbol name** for a non-template free function. Put the
+entire contract on its first declaration. The provider checks the definition
+against that declaration by parameter index; the client uses only its summary.
+A compiler-generated ABI tag includes the canonical return type, parameter
+names in order and the tokenized contract. This is deliberately conservative:
+use one shared header; even equivalent rewritten contracts can fail to link.
+A mismatched or unannotated provider doesn't normally export the requested
+symbol. [The codegen test](../clang/test/SemaCXX/lifetime-place-external.cpp)
+compares client, provider and legacy symbols. Ordinary checking has no new
+mangling. This isn't protection against deliberately forged symbols, bad
+trusted imports, inconsistent type definitions or other ODR violations.

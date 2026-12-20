@@ -7951,13 +7951,38 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
     if (auto *Prev = D->getAttr<LifetimeCheckedAttr>()) {
       StringRef Old = Prev->getContract();
       if (Contract.empty() || Old.starts_with("trusted ") ||
-          Contract.starts_with("trusted ")) {
+          Contract.starts_with("trusted ") || Old.starts_with("external ") ||
+          Contract.starts_with("external ")) {
         S.Diag(AL.getLoc(), diag::err_place_set) << "duplicate lifetime contract";
         break;
       }
       Prev->setContract(S.Context, Old.empty() ? Contract.str() :
                         (Old + ", " + Contract).str());
       break;
+    }
+    if (FD && Contract.starts_with("external ")) {
+      // Experimental cross-TU opt-in: a declaration must not silently bind to
+      // an unchecked definition. Include the return type (not generally in an
+      // Itanium mangling) and the complete tokenized contract. Use a reversible
+      // encoding, not a potentially colliding hash. Share the declaration.
+      if (!S.Context.getTargetInfo().getCXXABI().isItaniumFamily() ||
+          !FD->getDeclContext()->isFileContext() || FD->isExternC() ||
+          FD->isMain() || FD->isDependentContext() || FD->getReturnType()->isUndeducedType()) {
+        S.Diag(AL.getLoc(), diag::err_place_set) << "unsupported external contract";
+        break;
+      }
+      std::string Contents = FD->getReturnType().getCanonicalType().getAsString();
+      // Two parameters with identical types can swap names without changing
+      // the native function type, which changes the meaning of a named path.
+      for (const auto *P : FD->parameters()) {
+        Contents += ':';
+        Contents += P->getName();
+      }
+      Contents += ':';
+      Contents += Contract;
+      std::string Name = "places1_" + llvm::toHex(Contents);
+      StringRef Tag = Name;
+      FD->addAttr(AbiTagAttr::CreateImplicit(S.Context, &Tag, 1, AL.getRange()));
     }
     D->addAttr(LifetimeCheckedAttr::Create(S.Context, Contract, AL));
     // Imported contracts are bound on use, after template substitution.

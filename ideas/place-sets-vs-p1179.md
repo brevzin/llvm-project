@@ -98,4 +98,4 @@ Count cases, not warnings: there are two warnings on `dangling_temp` and four an
 
 ## What this does not establish
 
-P1179 aims for broad coverage of existing code, has output-parameter machinery and models constructs this prototype simply rejects. Our prototype requires annotations, rejects many well-formed programs, and uses call-site body analysis for two examples (`visit`, `retarget`) rather than modular effects. The warning pass is already stronger than the paper's loop rule. The next useful test is to replace those two contextual checks with separately verifiable contracts **without** losing the positive controls.
+P1179 aims for broad coverage of existing code, has output-parameter machinery and models constructs this prototype simply rejects. Our prototype requires annotations and rejects many well-formed programs. The warning pass is already stronger than the paper's loop rule. Step 6 replaced the contextual checks on `visit` and `retarget` with explicit effect contracts, keeping the positive controls. It still analyzes the actual lambda at the call site.
