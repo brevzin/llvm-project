@@ -744,6 +744,13 @@ Value Checker::eval(const Expr *E) {
   if (auto *B = dyn_cast<BinaryOperator>(E)) {
     if (B->getOpcode() == BO_Assign)
       return assign(B->getLHS(), B->getRHS());
+    if (B->isLogicalOp()) {
+      eval(B->getLHS());
+      State Skipped = Slots;
+      eval(B->getRHS());
+      join(Slots, Skipped);
+      return {};
+    }
     if (!B->isComparisonOp() && !B->isAdditiveOp() &&
         !(B->isCompoundAssignmentOp() && B->getType()->isIntegerType()))
       return unsupported(E);
@@ -760,11 +767,16 @@ Value Checker::eval(const Expr *E) {
   if (auto *U = dyn_cast<UnaryOperator>(E)) {
     if (U->getOpcode() == UO_AddrOf && handle(U->getSubExpr()->getType()))
       return unsupported(E);
+    if (U->getOpcode() == UO_Minus || U->getOpcode() == UO_Plus) {
+      eval(U->getSubExpr());
+      return {};
+    }
     if (U->getOpcode() == UO_LNot || U->getOpcode() == UO_Deref ||
         U->getOpcode() == UO_AddrOf || U->isIncrementDecrementOp())
       return eval(U->getSubExpr());
   }
-  if (isa<IntegerLiteral, CXXBoolLiteralExpr, ImplicitValueInitExpr>(E))
+  if (isa<IntegerLiteral, CharacterLiteral, CXXBoolLiteralExpr,
+          ImplicitValueInitExpr>(E))
     return {};
   return unsupported(E);
 }

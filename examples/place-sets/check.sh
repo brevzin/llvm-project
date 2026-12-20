@@ -1,0 +1,59 @@
+set -euo pipefail
+# Copyright Jump Trading LLC
+# Run with bash after building clang, count and libc++.
+cd "$(dirname "$0")/../.."
+export LC_ALL=C
+mkdir -p "$HOME/tmp"
+d=$(mktemp -d "$HOME/tmp/place-programs.XXXXXXXX")
+trap 'rm -rf -- "$d"' EXIT
+cxx=(build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -Wall -Wextra -Werror)
+for tool in count uniq; do
+    "${cxx[@]}" "examples/place-sets/$tool.cpp" \
+        -Wl,-rpath,"$PWD/build/lib/$(build/bin/clang++ -dumpmachine)" -o "$d/$tool"
+done
+
+compare() {
+    local n
+    n=$(wc -l < "$d/input")
+    build/bin/count "$n" < "$d/input"
+    "$d/count" "$n" < "$d/input"
+    uniq -c < "$d/input" > "$d/expected"
+    "$d/uniq" < "$d/input" > "$d/actual"
+    cmp "$d/expected" "$d/actual"
+}
+
+: > "$d/input"
+compare
+printf 'one\none\non\n\n\none\na\0b\na\0b\n\377\nlast' > "$d/input"
+compare
+for n in 4095 4096 4097 65536; do
+    head -c "$n" /dev/zero | tr '\0' x > "$d/input"
+    compare
+    printf '\nend\n' >> "$d/input"
+    compare
+done
+for tool in build/bin/count "$d/count"; do
+    status=0
+    "$tool" 123 < "$d/input" 2> "$d/error" || status=$?
+    test "$status" = 1
+    grep -q 'Expected 123 lines, got 2.' "$d/error"
+    status=0
+    "$tool" 12x < "$d/input" 2> "$d/error" || status=$?
+    test "$status" = 2
+done
+
+# The same operations in the wrong order must fail even with warnings off.
+"${cxx[@]}" -w -fsyntax-only -Xclang -verify -Iexamples/place-sets -x c++ - <<'EOF'
+#include "uniq.cpp"
+void misplaced_replacement() {
+    Line prev{1}, line{2};
+    auto first = prev.cbegin(), last = prev.cend();
+    replace(prev, line); // expected-note {{borrow invalidated here}}
+    print_run(first, last, 1); // expected-error {{use of invalidated borrow}}
+}
+void mixed_endpoints() {
+    Line prev{1}, line{2};
+    print_run(prev.cbegin(), line.cend(), 1); // expected-error {{cannot prove arguments belong to the same sequence}}
+}
+EOF
+printf 'count, uniq -c and lifetime diagnostics passed\n'

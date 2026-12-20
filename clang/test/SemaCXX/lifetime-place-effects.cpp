@@ -70,6 +70,19 @@ void unjustified(int *p, int *q, F f) {
   *q = 1; // expected-error {{use of invalidated borrow}}
 }
 
+[[clang::invalidates(v.items)]]
+bool discard(Buffer &v) {
+  v.clear();
+  return true;
+}
+
+int short_circuit(bool b) {
+  Buffer v;
+  auto p = v.start();
+  if (b && discard(v)) {} // expected-note {{borrow invalidated here}}
+  return *p; // expected-error {{use of invalidated borrow}}
+}
+
 void instantiate() {
   Buffer a, b;
   // The body must be valid for *every* callback meeting its contract,

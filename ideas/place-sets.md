@@ -589,3 +589,30 @@ symbol. [The codegen test](../clang/test/SemaCXX/lifetime-place-external.cpp)
 compares client, provider and legacy symbols. Ordinary checking has no new
 mangling. This isn't protection against deliberately forged symbols, bad
 trusted imports, inconsistent type definitions or other ODR violations.
+
+### Step 7: two command-line programs
+
+Run `bash examples/place-sets/check.sh` after building Clang, libc++ and
+`count`. The script uses `-flifetime-checking`, runs the programs and compares
+to `build/bin/count` and the system `uniq -c`. It also compiles two negative
+cases with warnings disabled. No test runs a dangling dereference.
+
+- [count.cpp](../examples/place-sets/count.cpp) ports the line-counting core
+  of [LLVM's count](../llvm/utils/count/count.c) to a reusable vector. It
+  needed **no lifetime annotations on the counting loop or its function**.
+  The `fread` bridge and command-line/error handling are trusted. In
+  particular we have not verified the capacity passed to `fread`.
+- [uniq.cpp](../examples/place-sets/uniq.cpp) implements the streaming `-c`
+  behavior on stdin in the C locale, not the full set of GNU options. Its
+  `main` needs no annotations. Four stdio adapters are trusted. Four checked
+  helpers need effects: input and replacement invalidate the destination;
+  replacement also requires a separate source; equality and printing require
+  paired endpoints. Swapping the order of replacement and printing invalidates
+  the saved iterators. Mixing endpoints of the two live buffers is a different
+  error. Both are diagnosed.
+
+The cases include empty lines, embedded NUL and non-ASCII bytes, a missing
+final newline and reads on either side of a 4096-byte boundary. These examples
+exposed a need to join the two paths through short-circuit expressions. They
+also show where the trusted boundary still is: storage management and C I/O,
+not ordinary iteration.
