@@ -11086,6 +11086,8 @@ def warn_null_ret : Warning<
 
 def err_place_set : Error<"lifetime check: %0">;
 def note_place_set : Note<"%0">;
+def remark_place_set_contract : Remark<"inferred lifetime contract for %0: %1">,
+    InGroup<DiagGroup<"lifetime-contract">>;
 
 def err_lifetimebound_no_object_param : Error<
   "'lifetimebound' attribute cannot be applied; "

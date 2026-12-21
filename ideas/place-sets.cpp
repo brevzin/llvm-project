@@ -18,7 +18,6 @@ namespace example {
 using V = std::vector<int>;
 using I = V::iterator;
 
-EFFECT(same_sequence(first, last))
 void fill(I first, I last, int value) {
     for (; first != last; ++first)
         *first = value;
@@ -39,7 +38,6 @@ int direct() {
     return *i;                      // place-error {{use of invalidated borrow}}
 }
 
-EFFECT(invalidates(v.elements))
 void empty_out(V& v) { v.clear(); }
 
 int wrapped() {
@@ -73,7 +71,6 @@ int sibling() {
     return *i;                      // OK
 }
 
-EFFECT(invalidates(v.elements))
 int read_before_clear(V& v, int const& x) {
     int result = x;
     v.clear();
@@ -85,7 +82,6 @@ int allowed_overlap() {
     return read_before_clear(v, v[0]); // OK: the order matters
 }
 
-EFFECT(disjoint(x, v.elements), invalidates(v.elements))
 int read_after_clear(V& v, int const& x) {
     v.clear();
     return x;                       // needs a disjointness requirement
@@ -93,7 +89,7 @@ int read_after_clear(V& v, int const& x) {
 
 int overlapping_call() {
     V v{1, 2};
-    return read_after_clear(v, v[0]); // place-error {{cannot prove arguments are disjoint}}
+    return read_after_clear(v, v[0]); // place-error {{argument may be invalidated before use}}
 }
 
 int disjoint_call() {
@@ -196,7 +192,6 @@ int hidden_retarget() {
     return *i;                      // place-error {{use of invalidated borrow}}
 }
 
-EFFECT(same_sequence(first, last))
 I find_value(I first, I last, int x) {
     for (; first != last; ++first)
         if (*first == x)

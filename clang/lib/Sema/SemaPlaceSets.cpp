@@ -15,6 +15,7 @@
 #include "clang/Sema/SemaDiagnostic.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Support/raw_ostream.h"
 #include <map>
 #include <vector>
 
@@ -85,16 +86,6 @@ using Projection =
                        const LifetimeOwnsAttr *>;
 using RegionPath = SmallVector<Projection, 2>;
 using RegionPack = SmallVector<const LifetimeOwnsAttr *, 2>;
-
-bool isPackElement(Projection P) {
-  auto *A = dyn_cast<const LifetimeOwnsAttr *>(P);
-  return A && A->getPackIndex() >= 0;
-}
-
-bool hasRegionPack(const CXXRecordDecl *D) {
-  return D &&
-         llvm::any_of(D->specific_attrs<LifetimeOwnsAttr>(), isPackElement);
-}
 
 RegionPack lookupPack(const CXXRecordDecl *D, StringRef Name) {
   RegionPack Pack;
@@ -240,6 +231,15 @@ struct Path {
   bool Destroys = false;
   // A terminal .any names a subtree, even if its root type is incomplete.
   QualType Any;
+  // A wildcard already bound inside a visible definition must not be
+  // narrowed again when the result crosses another call boundary.
+  bool BoundAny = false;
+
+  bool operator==(const Path &P) const {
+    return Param == P.Param && Origin == P.Origin &&
+           Projections == P.Projections && Destroys == P.Destroys &&
+           Any == P.Any && BoundAny == P.BoundAny;
+  }
 };
 
 // For a visible specialization, append the closure's reference captures to
@@ -251,6 +251,7 @@ struct Inference {
   struct Requirement {
     Path Kill, Use;
     SourceLocation Where;
+    bool Callback;
   };
   SmallVector<Requirement, 2> Requires;
 };
@@ -316,18 +317,20 @@ struct Contract {
   }
 
   bool deduce(const FunctionDecl *F) {
-    if (isa<CXXMethodDecl>(F) || !F->getReturnType()->isVoidType())
+    // Destruction is checked against the local-cleanup protocol, and a
+    // handle constructor has to establish its declared representation.
+    if (isa<CXXDestructorDecl>(F) ||
+        (isa<CXXConstructorDecl>(F) &&
+         handle(cast<CXXConstructorDecl>(F)->getFunctionObjectParameterType())))
       return false;
-    bool PackInput = false;
     for (auto *P : F->parameters()) {
       QualType T = P->getType();
       auto *D = record(T);
-      PackInput |= T->isReferenceType() && hasRegionPack(D);
       if (!D || !D->isLambda())
         continue;
-      if (!F->isTemplateInstantiation() || Infer || T->isReferenceType() ||
-          D->isGenericLambda() || !D->isTriviallyCopyable() ||
-          !D->hasTrivialDestructor())
+      if (isa<CXXMethodDecl>(F) || !F->isTemplateInstantiation() || Infer ||
+          T->isReferenceType() || D->isGenericLambda() ||
+          !D->isTriviallyCopyable() || !D->hasTrivialDestructor())
         return false;
       auto *Op = D->getLambdaCallOperator();
       if (Op->getNumParams() || !Op->getReturnType()->isVoidType())
@@ -341,9 +344,9 @@ struct Contract {
         Infer->Captures.push_back(V);
       }
     }
-    if (!Infer && PackInput)
+    if (!Infer)
       Infer.emplace();
-    return Infer.has_value();
+    return true;
   }
 
   // A reference to the slot (prefix increment) and a borrow of its target
@@ -719,8 +722,21 @@ struct Place {
   }
 };
 
+// A potential cross-input invalidation belongs to the specific live loan,
+// not to the whole function. It crosses joins and loop back edges with that
+// loan, and disappears on rebinding. Only a later use exports an obligation.
+struct Conflict {
+  Place Kill, Loan;
+  bool Destroys, Callback;
+  bool operator==(const Conflict &C) const {
+    return Kill == C.Kill && Loan == C.Loan && Destroys == C.Destroys &&
+           Callback == C.Callback;
+  }
+};
+
 struct Value {
   SmallVector<Place, 2> Sources;
+  std::vector<Conflict> Conflicts;
   // A stable reference can select one of several owners. Equal may-sets
   // alone do not imply that two positions have the same sequence.
   const VarDecl *Selection = nullptr;
@@ -737,7 +753,8 @@ struct Value {
   explicit Value(Place P) : Sources{P} {}
   bool operator==(const Value &V) const {
     return Sources == V.Sources && Selection == V.Selection && Dead == V.Dead &&
-           Callback == V.Callback && Captures == V.Captures;
+           Callback == V.Callback && Captures == V.Captures &&
+           Conflicts == V.Conflicts;
   }
   bool hasUniquePath() const {
     return Sources.size() == 1 && Sources.front().identifiesSequence();
@@ -752,6 +769,9 @@ struct Value {
     for (Place P : V.Sources)
       if (!llvm::is_contained(Sources, P))
         Sources.push_back(P);
+    for (const auto &C : V.Conflicts)
+      if (!llvm::is_contained(Conflicts, C))
+        Conflicts.push_back(C);
     if (!Dead.isValid())
       Dead = V.Dead;
   }
@@ -847,8 +867,13 @@ class Checker {
   }
   Path inputPath(const Place &P, SourceLocation Loc) {
     for (unsigned I = 0; I < Inputs.size(); ++I)
-      if (P.sameRoot(Inputs[I].Sources.front()) && !P.Any)
-        return {I, false, P.Path};
+      if (P.sameRoot(Inputs[I].Sources.front())) {
+        bool Origin =
+            P.Incoming && I < Function->getNumParams() + hasReceiver(Function);
+        Path Result{I, Origin, P.Path};
+        Result.BoundAny = P.Any;
+        return Result;
+      }
     error(Loc, "cannot express a dependent lifetime requirement");
     return {0};
   }
@@ -856,7 +881,7 @@ class Checker {
   // A caller can discharge a survival requirement, propagate it through
   // another summary, or reject the call. A known overlap cannot be deferred.
   void requireSurvival(const Place &K, bool Destroys, const Place &Loan,
-                       SourceLocation Loc, SourceLocation Use) {
+                       SourceLocation Loc, SourceLocation Use, bool Callback) {
     if (Failed)
       return;
     if (K.sameRoot(Loan)) {
@@ -865,18 +890,26 @@ class Checker {
     } else if (!overlaps(K, Loan)) {
       return;
     } else if (Spec.Infer) {
+      Path Kill = inputPath(K, Loc), Used = inputPath(Loan, Loc);
+      Kill.Destroys = Destroys;
+      if (llvm::any_of(Spec.Infer->Requires, [&](const auto &R) {
+            return R.Kill == Kill && R.Use == Used;
+          }))
+        return;
       if (Spec.Infer->Requires.size() >= 4096) {
         error(Loc, "too many dependent lifetime requirements");
         return;
       }
-      Path Kill = inputPath(K, Loc);
-      Kill.Destroys = Destroys;
-      Spec.Infer->Requires.push_back({Kill, inputPath(Loan, Loc), Use});
+      Spec.Infer->Requires.push_back({Kill, Used, Use, Callback});
       return;
     }
-    error(Loc, "callback may invalidate a borrow used after invocation");
-    S.Diag(Use, diag::note_place_set)
-        << "borrow must survive the callback for this use";
+    error(Loc, Callback
+                   ? "callback may invalidate a borrow used after invocation"
+                   : "argument may be invalidated before use");
+    if (Loc != Use)
+      S.Diag(Use, diag::note_place_set)
+          << (Callback ? "borrow must survive the callback for this use"
+                       : "borrow must still be valid for this use");
   }
 
   void use(const Value &V, SourceLocation Loc) {
@@ -884,21 +917,13 @@ class Checker {
       error(Loc, "use of invalidated borrow");
       S.Diag(V.Dead, diag::note_place_set) << "borrow invalidated here";
     }
-    if (!Spec.Infer || Failed)
-      return;
-    // A cross-input conflict depends on the caller. Record it only if the
-    // loan is actually used *after* the possible invalidation. Definite kills
-    // of that very input have already been checked by the ordinary dataflow.
-    for (const Path &K : Spec.Kills) {
-      Place Dead = bind(K, Inputs).Sources.front();
-      for (const Place &P : V.Sources)
-        if (!Dead.sameRoot(P))
-          requireSurvival(Dead, K.Destroys, P, Loc, Loc);
-    }
+    for (const auto &C : V.Conflicts)
+      requireSurvival(C.Kill, C.Destroys, C.Loan, Loc, Loc, C.Callback);
   }
   static Value bind(const Path &P, ArrayRef<Value> Args) {
     const Value &V = Args[P.Param];
-    if (!P.Any.isNull() && P.Any->isRecordType() && !handle(P.Any))
+    if (P.BoundAny ||
+        (!P.Any.isNull() && P.Any->isRecordType() && !handle(P.Any)))
       return V.project(P.Projections, true);
     return P.Projections.empty() ? V : V.project(P.Projections);
   }
@@ -946,6 +971,21 @@ class Checker {
     }
     return false;
   }
+  bool requireSame(const Value &A, const Value &B, SourceLocation Loc) {
+    if (same(A, B))
+      return true;
+    // Equal possible sources don't identify which subowner was selected.
+    // Only defer a comparison of two independent, named sequence inputs.
+    if (!Spec.Infer || !A.hasUniquePath() || !B.hasUniquePath())
+      return false;
+    const Place &P = A.Sources.front(), &Q = B.Sources.front();
+    if (!P.external() || !Q.external() || P.sameRoot(Q))
+      return false;
+    auto Pair = std::make_pair(inputPath(P, Loc), inputPath(Q, Loc));
+    if (!llvm::is_contained(Spec.Same, Pair))
+      Spec.Same.push_back(Pair);
+    return true;
+  }
   bool overlaps(Place A, Place B) const {
     if (A.sameRoot(B))
       return A.contains(B) || B.contains(A);
@@ -989,13 +1029,17 @@ class Checker {
   void relocate(const Contract &C, const Value &Base, SourceLocation Loc);
   void invokeOne(const Contract::Choice &C, const FunctionDecl *F,
                  ArrayRef<Value> Args, SourceLocation Loc);
-  bool invalidates(const Place &K, const Value &Loan, bool Destroys) const {
-    return llvm::any_of(Loan.Sources, [&](const Place &P) {
-      return K.sameRoot(P) ? K.retires(P, Destroys) : overlaps(K, P);
-    });
+  void protect(const Place &K, const Value &Loan, bool Destroys,
+               SourceLocation Loc, StringRef Message) {
+    for (const Place &P : Loan.Sources) {
+      if (Spec.Infer && !K.sameRoot(P))
+        requireSurvival(K, Destroys, P, Loc, Loc, false);
+      else if (K.sameRoot(P) ? K.retires(P, Destroys) : overlaps(K, P))
+        error(Loc, Message);
+    }
   }
   void kill(const Value &V, const Path &Effect, SourceLocation Loc,
-            bool Delegated, ArrayRef<Value> Forwarded) {
+            ArrayRef<Value> Forwarded) {
     ++Mutations;
     bool NeedsDestroy = false;
     if (Effect.Destroys) {
@@ -1013,22 +1057,19 @@ class Checker {
       // The forwarding references bind before destruction, but even a
       // by-value constructor parameter is initialized *after* destruction.
       for (const auto &Arg : Forwarded)
-        if (invalidates(K, Arg, Effect.Destroys)) {
-          error(Loc, "construction argument may be invalidated before use");
-          return;
-        }
-      if (ConstructionSite &&
-          invalidates(K, *ConstructionSite, Effect.Destroys)) {
-        error(Loc, "constructor may invalidate its destination storage");
+        protect(K, Arg, Effect.Destroys, Loc,
+                "construction argument may be invalidated before use");
+      if (ConstructionSite)
+        protect(K, *ConstructionSite, Effect.Destroys, Loc,
+                "constructor may invalidate its destination storage");
+      if (Failed)
         return;
-      }
       bool OwnCleanup =
           isa<CXXDestructorDecl>(Function) && K.Receiver && !K.Incoming;
       if (Spec.Infer && K.external() && !Failed) {
         Path P = inputPath(K, Loc);
-        if (P.Param < Function->getNumParams() &&
-            (!Delegated || !llvm::any_of(P.Projections, isPackElement))) {
-          error(Loc, "only delegated invalidations can be inferred");
+        if (K.Any) {
+          error(Loc, "cannot infer a wildcard invalidation target");
           return;
         }
         if (!covered(K, Spec.Kills, NeedsDestroy)) {
@@ -1047,11 +1088,16 @@ class Checker {
         for (Place P : Loan.Sources) {
           // Killing an interior spares its own ancestor, but a different
           // parameter might itself refer to an object in that interior.
-          if (K.retires(P, Effect.Destroys) ||
-              (!Spec.Infer && !K.sameRoot(P) && overlaps(K, P))) {
+          if (K.sameRoot(P) ? !K.retires(P, Effect.Destroys) : !overlaps(K, P))
+            continue;
+          if (!Spec.Infer || K.sameRoot(P)) {
             Loan.Dead = Loc;
             break;
           }
+          Conflict C{K, P, Effect.Destroys,
+                     Visiting || Spec.Infer->Callable != nullptr};
+          if (!llvm::is_contained(Loan.Conflicts, C))
+            Loan.Conflicts.push_back(C);
         }
       }
     }
@@ -1099,13 +1145,20 @@ class Checker {
     return V;
   }
 
+  void reportContract() const;
   void checkResult(const Expr *E, SourceLocation Loc) {
     Value V = eval(E);
     if (V.Sources.empty())
       error(Loc, "cannot establish result origin");
-    for (Place P : V.Sources)
-      if (!P.external() || !covered(P, Spec.From))
+    for (Place P : V.Sources) {
+      if (!P.external() || (!Spec.Infer && !covered(P, Spec.From)))
         error(Loc, "returned borrow is not covered by 'from'");
+      else if (Spec.Infer) {
+        Path Source = inputPath(P, Loc);
+        if (!llvm::is_contained(Spec.From, Source))
+          Spec.From.push_back(Source);
+      }
+    }
   }
   Value eval(const Expr *E);
   Value call(const CallExpr *E);
@@ -1144,6 +1197,7 @@ public:
       if (Spec.Infer->Status != Inference::Pending)
         return;
       Spec.Infer->Status = Inference::Computing;
+      Spec.From.clear();
     }
     llvm::scope_exit Finish([&] {
       if (Spec.Infer)
@@ -1203,8 +1257,88 @@ public:
     }
     if (statement(Function->getBody()))
       checkExit(Function->getBody()->getEndLoc());
+    if (Spec.Infer && !Failed) {
+      QualType T = Function->getReturnType();
+      if (Spec.From.empty() && (T->isReferenceType() || handle(T)))
+        error(Function->getLocation(), "cannot infer result origin");
+      else if (!S.getDiagnostics().isIgnored(diag::remark_place_set_contract,
+                                             Function->getLocation()))
+        reportContract();
+    }
   }
 };
+
+void Checker::reportContract() const {
+  std::string Text;
+  llvm::raw_string_ostream OS(Text);
+  auto path = [&](const Path &P) {
+    if (P.Origin)
+      OS << "origin(";
+    if (hasReceiver(Function) && !P.Param)
+      OS << "this";
+    else if (unsigned I = P.Param - hasReceiver(Function);
+             I < Function->getNumParams()) {
+      auto *D = Function->getParamDecl(I);
+      if (D->getIdentifier())
+        OS << D->getName();
+      else
+        OS << "arg" << I;
+    } else {
+      auto *V = Spec.Infer->Captures[I - Function->getNumParams()];
+      OS << Spec.Infer->Callable->getName() << ".capture(" << V->getName()
+         << ')';
+    }
+    if (P.Origin)
+      OS << ')';
+    for (auto X : P.Projections) {
+      OS << '.';
+      if (auto *D = dyn_cast<const FieldDecl *>(X))
+        OS << D->getName();
+      else if (auto *A = dyn_cast<const LifetimeOwnsAttr *>(X)) {
+        OS << regionName(A->getRegion()->getName());
+        if (A->getPackIndex() >= 0)
+          OS << '[' << A->getPackIndex() << ']';
+      } else
+        OS << regionName(
+            cast<const LifetimeRegionAttr *>(X)->getRegion()->getName());
+    }
+    if (P.BoundAny)
+      OS << ".any";
+  };
+  auto clause = [&](StringRef Name, const Path &A, const Path *B = nullptr) {
+    if (!Text.empty())
+      OS << ", ";
+    OS << Name << '(';
+    path(A);
+    if (B) {
+      OS << ", ";
+      path(*B);
+    }
+    OS << ')';
+  };
+  auto effect = [](const Path &P) {
+    return P.Destroys ? "destroys" : "invalidates";
+  };
+  for (const Path &P : Spec.Kills)
+    clause(effect(P), P);
+  for (const auto &[A, B] : Spec.Separate)
+    clause("disjoint", A, &B);
+  for (const auto &[A, B] : Spec.Same)
+    clause("same_sequence", A, &B);
+  for (const auto &R : Spec.Infer->Requires) {
+    if (!Text.empty())
+      OS << ", ";
+    OS << "survives(";
+    path(R.Use);
+    OS << ", " << effect(R.Kill) << '(';
+    path(R.Kill);
+    OS << "))";
+  }
+  for (const Path &P : Spec.From)
+    clause("from", P);
+  S.Diag(Function->getLocation(), diag::remark_place_set_contract)
+      << Function << (Text.empty() ? "none" : Text);
+}
 
 Value Checker::eval(const Expr *E) {
   if (!E || Failed)
@@ -1400,7 +1534,7 @@ Value Checker::eval(const Expr *E) {
     Value R = eval(B->getRHS());
     if (Mutations != Before || handle(B->getType()))
       return unsupported(E);
-    if (handle(B->getLHS()->getType()) && !same(L, R))
+    if (handle(B->getLHS()->getType()) && !requireSame(L, R, E->getExprLoc()))
       error(E->getExprLoc(),
             "cannot prove positions belong to the same sequence");
     return {};
@@ -1615,7 +1749,7 @@ void Checker::relocate(const Contract &C, const Value &Base,
             "'");
     return;
   }
-  kill(Elements, Path{0, false, {C.Construct}}, Loc, Visiting, {});
+  kill(Elements, Path{0, false, {C.Construct}}, Loc, {});
 }
 
 // Bind a trusted template's contract on the selected specialization. Use the
@@ -1820,7 +1954,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       }
       for (const Place &K : Kills.Sources)
         for (const Place &P : Uses.Sources)
-          requireSurvival(K, R.Kill.Destroys, P, Loc, R.Where);
+          requireSurvival(K, R.Kill.Destroys, P, Loc, R.Where, R.Callback);
       if (Failed)
         return {};
     }
@@ -1831,13 +1965,19 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "cannot establish argument origin");
       return {};
     }
-    for (Place P : A.Sources)
-      for (Place Q : B.Sources)
-        if (overlaps(P, Q))
+    for (const Place &P : A.Sources)
+      for (const Place &Q : B.Sources) {
+        if (!overlaps(P, Q))
+          continue;
+        if (!Spec.Infer || P.sameRoot(Q)) {
           error(Loc, "cannot prove arguments are disjoint");
+          return {};
+        }
+        Spec.Separate.emplace_back(inputPath(P, Loc), inputPath(Q, Loc));
+      }
   }
   for (const auto &[X, Y] : C.Same)
-    if (!same(bind(X, Args), bind(Y, Args)))
+    if (!requireSame(bind(X, Args), bind(Y, Args), Loc))
       error(Loc, "cannot prove arguments belong to the same sequence");
   for (const Path &P : C.Kills) {
     Value K = bind(P, Args);
@@ -1845,7 +1985,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "cannot establish invalidation target");
       return {};
     }
-    kill(K, P, Loc, Visiting || C.Infer.has_value(),
+    kill(K, P, Loc,
          C.Construct ? Args.drop_front(hasReceiver(F)) : ArrayRef<Value>());
     if (Failed)
       return {};
@@ -1976,6 +2116,7 @@ void Checker::applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
       S.Diag(Kill, diag::note_place_set) << "borrow invalidated here";
       return;
     }
+    use(Slots.at(Witness), Loc);
     State Next = Before;
     join(Next, Slots);
     Slots = std::move(Next);
@@ -2248,11 +2389,6 @@ bool Checker::statement(const Stmt *St) {
     return Then || Else;
   }
   if (isa<WhileStmt, ForStmt, CXXForRangeStmt>(St)) {
-    if (Spec.Infer) {
-      error(St->getBeginLoc(),
-            "inferred callback loops require an explicit contract");
-      return false;
-    }
     const Expr *Cond, *Inc = nullptr;
     const Stmt *Body, *LoopVar = nullptr;
     SmallVector<const Stmt *, 4> Init;

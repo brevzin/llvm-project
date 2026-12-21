@@ -82,6 +82,43 @@ void append_conflict() {
   append(v, w[0]); // expected-error {{callback may invalidate a borrow used after invocation}}
 }
 
+// Both emplacements can retire either old alternative, even if the index
+// doesn't change. No effect or disjointness annotations on either wrapper.
+void f1(Var& v, int& x) {
+  v.emplace<0>();
+  ++x; // expected-note 2 {{borrow must still be valid for this use}}
+}
+void f2(Var& v, int& x) {
+  v.emplace<1>();
+  ++x; // expected-note 2 {{borrow must still be valid for this use}}
+}
+void from_int_1() {
+  Var v;
+  int& x = v.emplace<0>();
+  f1(v, x); // expected-error {{argument may be invalidated before use}}
+}
+void from_int_2() {
+  Var v;
+  int& x = v.emplace<0>();
+  f2(v, x); // expected-error {{argument may be invalidated before use}}
+}
+void from_vec_1() {
+  Var v;
+  auto& w = v.emplace<1>(1, 42);
+  f1(v, w[0]); // expected-error {{argument may be invalidated before use}}
+}
+void from_vec_2() {
+  Var v;
+  auto& w = v.emplace<1>(1, 42);
+  f2(v, w[0]); // expected-error {{argument may be invalidated before use}}
+}
+void independent_emplace() {
+  Var v;
+  int x = 0;
+  f1(v, x);
+  f2(v, x);
+}
+
 void observe(const Var& v) { v.visit([](auto&) {}); }
 
 void no_invalidation() {

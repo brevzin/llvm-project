@@ -56,7 +56,7 @@ void origin() {
   b.reset(); // expected-note {{borrow invalidated here}}
   ++x; // expected-error {{use of invalidated borrow}}
 }
-void undeclared(Buffer &b) {
+[[clang::lifetime_checked]] void undeclared(Buffer &b) {
   b.reset(); // expected-error {{invalidation is not covered by the function contract}}
 }
 void unknown() {

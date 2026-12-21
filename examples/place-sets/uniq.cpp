@@ -18,7 +18,6 @@ using Cursor = Line::const_iterator;
     return std::ferror(stdin) || std::fflush(stdout) || std::ferror(stdout);
 }
 
-[[clang::invalidates(line.elements)]]
 bool read_line(Line& line) {
     line.clear();
     int c = read_byte();
@@ -31,7 +30,6 @@ bool read_line(Line& line) {
     return true;
 }
 
-[[clang::same_sequence(i, end), clang::same_sequence(j, stop)]]
 bool equal_lines(Cursor i, Cursor end, Cursor j, Cursor stop) {
     while (i != end && j != stop) {
         if (*i != *j)
@@ -42,14 +40,12 @@ bool equal_lines(Cursor i, Cursor end, Cursor j, Cursor stop) {
     return i == end && j == stop;
 }
 
-[[clang::invalidates(dst.elements), clang::disjoint(dst, src)]]
 void replace(Line& dst, Line const& src) {
     dst.clear();
     for (auto c : src)
         dst.push_back(c);
 }
 
-[[clang::same_sequence(first, last)]]
 void print_run(Cursor first, Cursor last, unsigned long n) {
     put_count(n);
     for (; first != last; ++first)

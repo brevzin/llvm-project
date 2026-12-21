@@ -61,7 +61,7 @@ void captures() {
   }, b.front());
 }
 
-void ordinary(Buffer &a, int &x) {
+[[clang::lifetime_checked]] void fixed_empty(Buffer &a, int &x) {
   before(clearer(a), x); // expected-error {{invalidation is not covered by the function contract}}
 }
 

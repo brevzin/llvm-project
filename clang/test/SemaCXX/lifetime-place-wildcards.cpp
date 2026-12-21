@@ -33,7 +33,7 @@ int &unknown_member(B &b, int &x) { return x; }
 #endif
 
 struct Pair { int a, b; };
-int *left(Pair &p) { return &p.a; }
+[[clang::lifetime_checked]] int *left(Pair &p) { return &p.a; }
 int *right(Pair &p) { return &p.b; }
 [[clang::returns_from(p.a)]] int *exact(Pair &p) { return &p.a; }
 [[clang::returns_from(p.b)]] int *other(Pair &p) { return &p.b; }
@@ -101,7 +101,7 @@ struct Both {
   [[clang::returns_from(this.left.items)]] int *get() { return left.get(); }
   [[clang::destroys(this.right.items)]] void reset() { right.clear(); }
 };
-int *broad(Both &b) { return b.left.get(); }
+[[clang::lifetime_checked]] int *broad(Both &b) { return b.left.get(); }
 [[clang::returns_from(b.left.any)]] int *part(Both &b) { return b.left.get(); }
 int sibling() {
   Both b;

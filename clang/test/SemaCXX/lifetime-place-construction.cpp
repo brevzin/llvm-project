@@ -81,7 +81,7 @@ void precondition() {
   slot.put(b, b.front()); // expected-error {{cannot prove arguments are disjoint}}
 }
 
-void hidden_effect(Buffer &b, int &x) {
+[[clang::lifetime_checked]] void hidden_effect(Buffer &b, int &x) {
   Slot<Effect> slot;
   slot.put(b, x); // expected-error {{invalidation is not covered by the function contract}}
 }
@@ -137,11 +137,11 @@ void default_arg() {
 }
 
 struct Liar {
-  Liar(Buffer &b) { b.clear(); } // expected-error {{invalidation is not covered by the function contract}}
+  [[clang::lifetime_checked]] Liar(Buffer &b) { b.clear(); } // expected-error {{invalidation is not covered by the function contract}}
 };
 [[clang::destroys(b.items)]] int clear(Buffer &b) { b.clear(); return 0; }
 struct HiddenInitializer {
   int n;
-  HiddenInitializer(Buffer &b) : n(clear(b)) {} // expected-error {{invalidation is not covered by the function contract}}
+  [[clang::lifetime_checked]] HiddenInitializer(Buffer &b) : n(clear(b)) {} // expected-error {{invalidation is not covered by the function contract}}
 };
 } // namespace app

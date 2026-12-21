@@ -158,24 +158,24 @@ is also an opt-in. Opaque legacy declarations don't become verified by being
 included in a checked file. A declaration with no checked definition or
 explicit trust cannot be called. Lambdas are still analyzed in context.
 
-There is **no body-based inference**. The default allows no external
-invalidation, escape or extra aliasing precondition. For a borrowed result,
+The original signature default (still used for **explicit** function
+contracts without further clauses) allows no external invalidation, escape or
+extra aliasing precondition. Step 16 instead infers summaries for unannotated
+visible definitions inside a checked scope. For a signature-only borrowed result,
 use the union of compatible reference targets and handle origins, including
 the receiver. Match unqualified scalar targets. A record reference contributes
 `p.any`, not a list of fields or regions computed from the definition. This
 is true even for `struct B;` where we know nothing about its representation.
 Check returns against that upper bound. See Step 9 for how the caller uses it.
 
-The default deliberately rejects `auto& r = first(n, 0); use(r);` if the
-explicit clause on `first` is removed. `larger` needs the conservative union;
-`first` benefits from a narrower contract. This is the main precision cost so
-far. The [defaults tests](../clang/test/SemaCXX/lifetime-place-defaults.cpp)
+With a bare function-level marker on `first`, `auto& r = first(n, 0); use(r);`
+is rejected. With either the explicit `returns_from(x)` or inference, it is
+accepted. `larger` still needs the union. The [defaults tests](../clang/test/SemaCXX/lifetime-place-defaults.cpp)
 check both cases, including that the implementation can't lie about `x`.
 
 The same [control corpus](place-sets.cpp) went from 34 per-function opt-ins to
-one namespace marker and 7 annotated functions: two sequence constraints,
-three invalidators (one also requires disjointness), two helpers with
-writeback or callback effects (originally `contextual`).
+one namespace marker and 7 annotated functions in Step 3. After Step 16,
+only the two helpers with writeback or callback effects need clauses.
 That count excludes the library boundary and the unverified `opaque` declaration.
 
 ## Explicit contracts
@@ -597,10 +597,10 @@ cases with warnings disabled. No test runs a dangling dereference.
   particular we have not verified the capacity passed to `fread`.
 - [uniq.cpp](../examples/place-sets/uniq.cpp) implements the streaming `-c`
   behavior on stdin in the C locale, not the full set of GNU options. Its
-  `main` needs no annotations. Four stdio adapters are trusted. Four checked
-  helpers need effects: input and replacement invalidate the destination;
-  replacement also requires a separate source; equality and printing require
-  paired endpoints. Swapping the order of replacement and printing invalidates
+  `main` needs no annotations. Four stdio adapters are trusted. The effects
+  of all four checked helpers are inferred as of Step 16: input and replacement
+  invalidate the destination, replacement must preserve source iteration,
+  and equality and printing require paired endpoints. Swapping the order of replacement and printing invalidates
   the saved iterators. Mixing endpoints of the two live buffers is a different
   error. Both are diagnosed.
 
@@ -698,7 +698,7 @@ int* pick(Pair& p, bool c) { return c ? &p.a : &p.b; }
   field of an arbitrary collection element need not belong to the same array
   as the corresponding field of another element.
 
-For `int& field(B& b, int& x)`, the default is `from(b.any, x.any)` in **every**
+For `int& field(B& b, int& x)`, the signature default is `from(b.any, x.any)` in **every**
 translation unit. Previously an incomplete `B` silently disappeared from the
 set. A wrapper promising only `from(x)` could compile and link even when the
 provider returned `b.i`. The [cross-TU regression](../clang/test/SemaCXX/lifetime-place-wildcards.cpp)
@@ -946,6 +946,48 @@ This removes the repeated decision, not the entire trusted boundary.
 fresh result explicitly. Its branching storage algorithm is not a single
 forwarded call. In particular, `effects_of` is not a license to scan a body
 for one interesting call and ignore the others.
+
+### Step 16: infer ordinary definitions
+
+Inside a checked namespace or class, or with `-flifetime-checking`, omit
+the function attribute to infer the effects of a visible definition. Use
+`-Rlifetime-contract` to see the summary. For example:
+
+```cpp
+void before(V& v, int& x) { ++x; v.clear(); }
+// destroys(v.elements)
+void after(V& v, int& x) { v.clear(); ++x; }
+// destroys(v.elements), survives(x, destroys(v.elements))
+```
+
+`survives` is inspection notation, not an attribute. It tests whether the
+particular kill retires that loan. For an `int&` into the vector, this fails.
+An explicit `disjoint(x, v.elements)` suffices, but is stronger in general:
+a reference to the vector itself survives retirement of its elements.
+
+- A definite stale use is still diagnosed in the body. When two symbolic
+  inputs might alias, attach the possible invalidation to the current loan.
+  A use on a path carrying that loan exports a survival requirement. A fresh
+  binding doesn't inherit a kill that preceded it. Merging this information
+  with the slots at joins and loop back edges matters even when the origins
+  themselves don't change.
+- Compose kills, survival requirements, explicit separation and sequence
+  requirements, and result origins at callers. Distinct local objects can't
+  be made members of the same sequence by inventing a caller precondition.
+  Recursive inference is rejected; use a fixed interface to break the cycle.
+- A function-level contract remains fixed. In particular a bare
+  `[[clang::lifetime_checked]]` on a function is not equivalent to a marker
+  on its enclosing scope. `external` declarations still use signature-based
+  defaults. Explicit `trusted` primitives are assumptions, not body proofs.
+  Destructors and handle constructors retain their separate representation
+  checks. General stored writebacks and callback protocols are not inferred.
+
+The [deduction tests](../clang/test/SemaCXX/lifetime-place-deduction.cpp)
+cover methods, non-void wrappers, returns, control flow and inspection. The
+[variant tests](../libcxx/test/libcxx/utilities/variant/lifetime-place-sets.verify.cpp)
+include Peter's `f1` and `f2`: both `emplace<0>()` and `emplace<1>()` retire
+all possible old alternatives. The subsequent `++x` therefore requires that
+`x` survive both kills, regardless of which new alternative is created.
 
 ### Open question: virtual dispatch
 

@@ -11,8 +11,8 @@ int const& outside(int const& x) { return x; }
 
 namespace [[clang::lifetime_checked]] checked {
 int const& larger(int const& x, int const& y) { return x < y ? y : x; }
-int const& first(int const& x, int const&) { return x; }
-[[clang::returns_from(x)]] int const& precise(int const& x, int const&) { return x; }
+[[clang::lifetime_checked]] int const& first(int const& x, int const&) { return x; }
+int const& precise(int const& x, int const&) { return x; }
 
 int dangling() {
   int x = 42;
@@ -48,7 +48,7 @@ struct [[clang::lifetime_region(items)]] Buffer {
 };
 
 int& get(Buffer& v, int) { return v.get(); }
-void undeclared_effect(Buffer& v) {
+[[clang::lifetime_checked]] void undeclared_effect(Buffer& v) {
   v.clear(); // common-error {{invalidation is not covered}}
 }
 
@@ -87,11 +87,17 @@ void unknown() {
 }
 
 void global(checked::Buffer& v) {
-  v.clear(); // flag-error {{invalidation is not covered}}
+  v.clear(); // inferred when checking is enabled
+}
+void flag_control() {
+  checked::Buffer v;
+  int& x = v.get();
+  global(v); // flag-note {{borrow invalidated here}}
+  ++x; // flag-error {{use of invalidated borrow}}
 }
 
 struct [[clang::lifetime_checked]] Group {
-  static void bad(checked::Buffer& v) {
+  [[clang::lifetime_checked]] static void bad(checked::Buffer& v) {
     v.clear(); // common-error {{invalidation is not covered}}
   }
 };
