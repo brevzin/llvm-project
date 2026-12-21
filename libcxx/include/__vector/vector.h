@@ -307,9 +307,8 @@ public:
   }
 #endif // !_LIBCPP_CXX03_LANG
 
-  // Until loans can follow an allocation to a new owner, conservatively
-  // retire references to the source elements on transfer.
-  _LIBCPP_VECTOR_SCALAR_OPERATION _LIBCPP_LIFETIME_TRUSTED(__invalidates__(__x.__elements__))
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR
+  _LIBCPP_LIFETIME_TRUSTED(__transfers__(__x.__elements__, this.__elements__))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector(vector&& __x)
 #if _LIBCPP_STD_VER >= 17
       noexcept;
@@ -319,8 +318,8 @@ public:
 
   _LIBCPP_CONSTEXPR_SINCE_CXX20
   _LIBCPP_HIDE_FROM_ABI vector(vector&& __x, const __type_identity_t<allocator_type>& __a);
-  _LIBCPP_VECTOR_SCALAR_OPERATION
-  _LIBCPP_LIFETIME_TRUSTED(__destroys__(this.__elements__), __invalidates__(__x.__elements__), __from__(this))
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR
+  _LIBCPP_LIFETIME_TRUSTED(__transfers__(__x.__elements__, this.__elements__), __from__(this))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector& operator=(vector&& __x)
       _NOEXCEPT_(__noexcept_move_assign_container<_Allocator, __alloc_traits>::value) {
     __move_assign(__x, integral_constant<bool, __alloc_traits::propagate_on_container_move_assignment::value>());
@@ -619,7 +618,9 @@ public:
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI void resize(size_type __sz);
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI void resize(size_type __sz, const_reference __x);
 
-  _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI void swap(vector&)
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR
+  _LIBCPP_LIFETIME_TRUSTED(__exchanges__(__x.__elements__, this.__elements__))
+  _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI void swap(vector& __x)
 #if _LIBCPP_STD_VER >= 14
       _NOEXCEPT;
 #else
@@ -1007,7 +1008,7 @@ vector<_Tp, _Allocator>::__construct_at_end(_InputIterator __first, _Sentinel __
 }
 
 template <class _Tp, class _Allocator>
-_LIBCPP_VECTOR_SCALAR_OPERATION
+_LIBCPP_VECTOR_DEFAULT_ALLOCATOR
 _LIBCPP_CONSTEXPR_SINCE_CXX20 inline _LIBCPP_HIDE_FROM_ABI vector<_Tp, _Allocator>::vector(vector&& __x)
 #if _LIBCPP_STD_VER >= 17
     noexcept
@@ -1437,6 +1438,7 @@ _LIBCPP_CONSTEXPR_SINCE_CXX20 void vector<_Tp, _Allocator>::resize(size_type __n
 }
 
 template <class _Tp, class _Allocator>
+_LIBCPP_VECTOR_DEFAULT_ALLOCATOR
 _LIBCPP_CONSTEXPR_SINCE_CXX20 void vector<_Tp, _Allocator>::swap(vector& __x)
 #if _LIBCPP_STD_VER >= 14
     _NOEXCEPT

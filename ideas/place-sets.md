@@ -1029,14 +1029,56 @@ contained vector. The first arm selects the actual assignment operator with
 Sema; the constructor needn't have the same effects. See the [independent
 storage test](../clang/test/SemaCXX/lifetime-place-assignment.cpp).
 
-This is not yet a general transfer model. Move construction and assignment of
-vectors with arithmetic elements and the default allocator conservatively
-invalidate source loans rather than tracking them into the destination.
-Move assignment also destroys the destination's old elements. A converting
+At Step 17, move construction and assignment conservatively invalidated
+source loans. Step 18 refines that rule for independent owners. Move
+assignment still destroys the destination's old elements. A converting
 variant assignment that might construct an intermediate temporary and then
 move it needs a third operation and has no contract yet. Copying the variant
 itself, hidden argument conversions, and exceptional continuations are outside
 this experiment.
+
+### Step 18: storage identity across moves and swaps
+
+The representation and the operation make **different** promises. `disjoint`
+on `owns` says the region is separately allocated. An operation must also
+promise to hand over that allocation without ending its elements' lifetimes.
+For example, the [vector contracts](../libcxx/include/__vector/vector.h)
+for the default allocator are equivalent to:
+
+```cpp
+[[clang::lifetime_checked(trusted, transfers(src.elements, this.elements))]]
+vector(vector&& src);
+[[clang::lifetime_checked(trusted, transfers(src.elements, this.elements), from(this))]]
+vector& operator=(vector&& src);
+[[clang::lifetime_checked(trusted, exchanges(other.elements, this.elements))]]
+void swap(vector& other);
+```
+
+`std::move` still just supplies a reference. When the selected operation
+transfers storage, the checker renames the allocation in every live loan to
+its new owner, preserving the rest of the path. This is a representation of
+storage identity, not a persistent ID for each runtime allocation. References
+to the old owner itself don't follow the allocation. Reusing that owner
+creates no aliases to the transferred storage. A swap exchanges both names
+simultaneously. Assignment kills old destination loans **before** the rename;
+self-move conservatively invalidates them, whereas self-swap is a no-op.
+
+```cpp
+std::vector<int> a{42};
+int& x = a[0];
+std::vector<int> b(std::move(a));
+a.clear();
+++x;       // OK
+b.clear();
+++x;       // error
+```
+
+Precise transfer initially requires individually identified local owners.
+An ordinary summary crossing a function boundary can't yet express a transfer,
+so the checker can instead publish deep invalidations. Likewise when moving
+one unknown member of a collection, it must not silently move all siblings.
+See the [generic tests](../clang/test/SemaCXX/lifetime-place-transfer.cpp)
+and [libc++ tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-transfer.verify.cpp).
 
 ### Open question: virtual dispatch
 

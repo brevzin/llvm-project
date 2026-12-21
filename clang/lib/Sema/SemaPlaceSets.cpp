@@ -286,6 +286,11 @@ struct Effects {
 
 struct Contract : Effects {
   SmallVector<Path, 2> From;
+  struct Transfer {
+    Path Source, Target;
+    bool Exchange;
+  };
+  std::optional<Transfer> Storage;
   SmallVector<Effects, 0> Outcomes;
   std::optional<ProjectedCall> Project;
   const LambdaExpr *Factory = nullptr;
@@ -637,7 +642,31 @@ struct Contract : Effects {
       StringRef Op = word();
       if (!take(Op) || !take("("))
         return false;
-      if (Op == "one_of") {
+      if (Op == "transfers" || Op == "exchanges") {
+        // The constructor's `this` names the object being initialized, not
+        // an input. Never infer transfer just from an rvalue reference.
+        if (!Trusted || Storage || F->getNumParams() != 1 ||
+            (!Offset && (!isa<CXXConstructorDecl>(F) || Op == "exchanges")))
+          return false;
+        auto &Move = Storage.emplace();
+        Move.Exchange = Op == "exchanges";
+        if (!path(Move.Source) || Move.Source.Param != Offset || !take(",") ||
+            word() != "this" || !path(Move.Target, Construction) ||
+            Move.Source.Projections.size() != 1 ||
+            Move.Target.Projections.size() != 1 || !Move.Source.Any.isNull() ||
+            !Move.Target.Any.isNull())
+          return false;
+        auto *Src = typedRegion(Move.Source.Projections);
+        auto *Dst = typedRegion(Move.Target.Projections);
+        QualType Arg = F->getParamDecl(0)->getType();
+        if (!Src || !Dst || !Src->getLayout() || !Dst->getLayout() ||
+            !Arg->isReferenceType() ||
+            Arg.getNonReferenceType().isConstQualified() ||
+            !F->getASTContext().hasSameType(Src->getElement(),
+                                            Dst->getElement()))
+          return false;
+        Move.Source.Destroys = Move.Target.Destroys = true;
+      } else if (Op == "one_of") {
         if (!Trusted || !Offset || !Outcomes.empty())
           return false;
         do {
@@ -726,7 +755,9 @@ struct Contract : Effects {
         return false;
     } while (take(","));
     return Text.empty() && (!ForwardPack || Construct) &&
-           (Outcomes.empty() || (!Construct && !Assign && Kills.empty())) &&
+           (!Storage || Outcomes.empty()) &&
+           ((!Storage && Outcomes.empty()) ||
+            (!Construct && !Assign && Kills.empty())) &&
            (!(Rebind || Invoke || RelocationSource) || Kills.empty());
   }
 };
@@ -838,6 +869,31 @@ struct Value {
         Conflicts.push_back(C);
     if (!Dead.isValid())
       Dead = V.Dead;
+  }
+  // A live allocation is named by its current owner. Change that name on
+  // all outstanding loans simultaneously; the old owner can then acquire
+  // fresh storage without reviving a loan or acquiring one of these aliases.
+  void transfer(const Place &Src, const Place &Dst, bool Exchange,
+                SourceLocation Loc) {
+    if (Dead.isValid())
+      return;
+    for (Place &P : Sources) {
+      if (P.Any && (P.contains(Src) || (Exchange && P.contains(Dst)))) {
+        Dead = Loc; // A wildcard can straddle the ownership boundary.
+        return;
+      }
+      bool Forward = Src.contains(P);
+      if (!Forward && !(Exchange && Dst.contains(P)))
+        continue;
+      const auto &From = Forward ? Src : Dst;
+      Place To = Forward ? Dst : Src;
+      To.Path.append(P.Path.begin() + From.Path.size(), P.Path.end());
+      To.Any = P.Any;
+      P = std::move(To);
+      Selection = nullptr;
+    }
+    for (Value &Capture : Captures)
+      Capture.transfer(Src, Dst, Exchange, Loc);
   }
   Value project(ArrayRef<Projection> R, bool Any = false) const {
     Value Result = *this;
@@ -1250,10 +1306,12 @@ class Checker {
       }
     }
   }
-  Value eval(const Expr *E);
+  void transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
+                const Value *Object, bool Initializing, SourceLocation Loc);
+  Value eval(const Expr *E, const Value *Init = nullptr);
   Value call(const CallExpr *E);
   Value apply(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc,
-              const CallExpr *Call = nullptr);
+              const CallExpr *Call = nullptr, const Value *Init = nullptr);
   void applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
                      const Value &Closure, Value Protected);
   void checkExit(SourceLocation Loc) {
@@ -1430,7 +1488,7 @@ void Checker::reportContract() const {
       << Function << (Text.empty() ? "none" : Text);
 }
 
-Value Checker::eval(const Expr *E) {
+Value Checker::eval(const Expr *E, const Value *Init) {
   if (!E || Failed)
     return {};
   if (++Steps > 100000) {
@@ -1500,22 +1558,23 @@ Value Checker::eval(const Expr *E) {
     return V.project(Projection(Field));
   }
   if (auto *M = dyn_cast<MaterializeTemporaryExpr>(E)) {
-    Value V = eval(M->getSubExpr());
+    Value Temp(Place{dyn_cast_or_null<VarDecl>(M->getExtendingDecl()), M});
+    Value V = eval(M->getSubExpr(), &Temp);
     if (handle(M->getType()) || V.Callback)
       return V;
-    return Value(Place{dyn_cast_or_null<VarDecl>(M->getExtendingDecl()), M});
+    return Temp;
   }
   if (auto *C = dyn_cast<ExprWithCleanups>(E))
-    return eval(C->getSubExpr());
+    return eval(C->getSubExpr(), Init);
   if (auto *B = dyn_cast<CXXBindTemporaryExpr>(E)) {
     // A lifetime-extended aggregate temporary can run an arbitrary destructor
     // without any constructor or explicit call appearing in its initializer.
     if (!canDestroy(B->getType()))
       return unsupported(E);
-    return eval(B->getSubExpr());
+    return eval(B->getSubExpr(), Init);
   }
   if (auto *P = dyn_cast<ParenExpr>(E))
-    return eval(P->getSubExpr());
+    return eval(P->getSubExpr(), Init);
   if (auto *C = dyn_cast<CXXStaticCastExpr>(E)) {
     if (C->getType()->isIntegerType() &&
         C->getSubExpr()->getType()->isIntegerType()) {
@@ -1526,13 +1585,14 @@ Value Checker::eval(const Expr *E) {
   }
   if (auto *C = dyn_cast<CXXFunctionalCastExpr>(E)) {
     if (C->getCastKind() == CK_ConstructorConversion)
-      return eval(C->getSubExpr());
+      return eval(C->getSubExpr(), Init);
     return unsupported(E);
   }
   if (auto *C = dyn_cast<ImplicitCastExpr>(E)) {
     switch (C->getCastKind()) {
     case CK_NoOp:
     case CK_ConstructorConversion:
+      return eval(C->getSubExpr(), Init);
     case CK_LValueToRValue:
     case CK_IntegralCast:
     case CK_IntegralToBoolean:
@@ -1563,7 +1623,7 @@ Value Checker::eval(const Expr *E) {
       Args.push_back(eval(A));
     if (Mutations != Before)
       return unsupported(E);
-    return apply(Ctor, Args, E->getExprLoc());
+    return apply(Ctor, Args, E->getExprLoc(), nullptr, Init);
   }
   if (auto *L = dyn_cast<CXXStdInitializerListExpr>(E))
     return eval(L->getSubExpr());
@@ -2038,8 +2098,37 @@ void Checker::applyEffects(const Effects &E, const FunctionDecl *F,
   }
 }
 
+void Checker::transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
+                       const Value *Object, bool Initializing,
+                       SourceLocation Loc) {
+  Value Src = bind(Move.Source, Args);
+  Value Dst = Object ? Object->project(Move.Target.Projections) : Value();
+  if (Src.Sources.empty() || (Object && Dst.Sources.empty())) {
+    error(Loc, "unknown storage transfer endpoint");
+    return;
+  }
+  // The caller of an opaque summary may have additional loans that are not
+  // present in this frame. Publish deep kills until we can export the move.
+  auto local = [](const Value &V) {
+    return V.hasUniquePath() && !V.Sources.front().external();
+  };
+  bool Exact = local(Src) && local(Dst);
+  if (Exact && Src.Sources == Dst.Sources && Move.Exchange)
+    return;
+  if (!Initializing && (!Move.Exchange || !Exact))
+    kill(Dst, Move.Target, Loc, {});
+  if (!Exact || overlaps(Src.Sources.front(), Dst.Sources.front())) {
+    kill(Src, Move.Source, Loc, {});
+    return;
+  }
+  ++Mutations;
+  for (auto &[Key, Loan] : Slots)
+    Loan.transfer(Src.Sources.front(), Dst.Sources.front(), Move.Exchange, Loc);
+}
+
 Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
-                     SourceLocation Loc, const CallExpr *Call) {
+                     SourceLocation Loc, const CallExpr *Call,
+                     const Value *Init) {
   Contract Trusted;
   auto I = Specs.find(F->getCanonicalDecl());
   if (I == Specs.end() && !trustedContract(F, Trusted)) {
@@ -2143,7 +2232,12 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "cannot prove arguments belong to the same sequence");
   if (Failed)
     return {};
-  if (C.Outcomes.empty()) {
+  if (C.Storage) {
+    bool Initializing = isa<CXXConstructorDecl>(F);
+    const Value *Object =
+        Initializing ? (Init ? Init : Destination) : &Args.front();
+    transfer(*C.Storage, Args, Object, Initializing, Loc);
+  } else if (C.Outcomes.empty()) {
     applyEffects(C, F, Args, Loc);
     if (C.RelocationSource && !Failed)
       relocate(C, Args.front(), Loc);
@@ -2427,7 +2521,8 @@ void Checker::declare(const VarDecl *D) {
       Aliases[D] = Target;
     return;
   }
-  Value V = eval(D->getInit());
+  Value Local(Place{D});
+  Value V = eval(D->getInit(), T->isReferenceType() ? nullptr : &Local);
   if (V.Callback && !T->isReferenceType() &&
       record(T) == V.Callback->getLambdaClass()) {
     if (V.Captures.size() != V.Callback->capture_size())
