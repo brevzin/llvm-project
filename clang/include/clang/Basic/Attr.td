@@ -2202,6 +2202,14 @@ def LifetimeOwns : InheritableAttr {
   let Documentation = [Undocumented];
 }
 
+// A trusted sum representation. The type pack names the inline alternatives.
+def LifetimeAlternatives : InheritableAttr {
+  let Spellings = [CXX11<"clang", "lifetime_alternatives">];
+  let Subjects = SubjectList<[CXXRecord], ErrorDiag>;
+  let SimpleHandler = 1;
+  let Documentation = [Undocumented];
+}
+
 def LifetimePointsInto : InheritableAttr {
   let Spellings = [CXX11<"clang", "points_into">];
   let Subjects = SubjectList<[Field], ErrorDiag>;

@@ -708,6 +708,72 @@ An independent [scope fix](../clang/test/SemaCXX/lifetime-place-storage.cpp)
 closes a declaration's implicit block in an unbraced `if`, `else`, or loop
 body before the join, increment or next iteration.
 
+### Step 11: conditional effects and closed dispatch
+
+[Step 10](place-sets-effects.md) asks what to publish about a callback.
+[Step 11a](place-sets-effects.md#step-11a-what-the-checker-now-infers) checks
+`after(fn, x)` and `before(fn, x)` by deriving a summary per specialization
+and substituting the **value** of the closure, including the actual places it
+captures. It doesn't recheck the template body per caller.
+
+Peter Dimov's example provides the complementary case: the closure has
+**no captures**. Its argument supplies all the effects. In a checked scope:
+
+```cpp
+using Var = std::variant<int, std::vector<int>>;
+
+void f(Var& v, int& x) {
+    v.visit([](auto& e) {
+        if constexpr (requires { e.clear(); })
+            e.clear();
+    });
+    ++x;
+}
+
+void example() {
+    Var v;
+    auto& w = v.emplace<1>();
+    w.push_back(42);
+    f(v, w[0]); // error here; note on ++x
+}
+```
+
+The [libc++ test](../libcxx/test/libcxx/utilities/variant/lifetime-place-sets.verify.cpp)
+uses real `variant` and `vector`. The [header-free test](../clang/test/SemaCXX/lifetime-place-alternatives.cpp)
+uses a different type and API. Clang doesn't look up either library by name.
+
+1. `[[clang::lifetime_alternatives]]` trusts a sum's representation and cleanup:
+   it owns one of its type pack's indexed inline regions `alt0`, `alt1`, ...,
+   or none. Equal types at different indices still have different lifetimes.
+   Check destruction of **every** alternative rather than trusting element code.
+2. `trusted, replaces()` on a zero-argument member template retires all
+   possible old alternatives and their descendants, including separate
+   allocations. The first template argument selects the new region, and the
+   return type has to match. Here `w` borrows `v.alt1`; `w[0]` borrows
+   `v.alt1.elements`. The vector default constructor must itself be trusted.
+3. `trusted, visits()` promises a synchronous invocation on the active
+   alternative, not that the visitor is safe. Each arm starts from the same
+   state. Bind its parameter to that region and check its instantiated body,
+   including only the selected branch of `if constexpr`. Join the exits: the
+   integer arm has no effect; the vector arm can destroy `v.alt1.elements`.
+4. For a visible, unannotated void function with a sum reference in a checked
+   scope, infer delegated effects just as for the callback template. Here the
+   summary requires `x` to survive destruction of `v.alt1.elements`. An
+   independent integer passes; `w[0]` does not. Moving `++x` before the visit
+   removes that requirement but leaves the caller's old element borrows stale.
+   `w` itself survives. An explicit contract still has to cover the effects
+   and supply any needed disjointness; `destroys(v.alt1.elements)` alone
+   cannot justify the later `++x`.
+
+This doesn't track the active index. Even after selecting the integer arm,
+we must allow the vector effect. The first library slice covers scalar-first
+construction, argument-free indexed emplacement of arithmetic types or
+modeled owners with an audited default constructor, and the C++26 lvalue
+member visit with a captureless generic void lambda and exact reference
+bindings. Other constructors, conversions, visitors returning borrows,
+multiple sums and exceptional continuations need more contracts. The finite
+set of arms is what makes this different from unknown virtual overrides.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

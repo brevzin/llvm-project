@@ -6,6 +6,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "clang/AST/Attr.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/StmtCXX.h"
 #include "clang/Sema/Sema.h"
@@ -79,12 +80,38 @@ StringRef regionName(StringRef Name) {
 // field access produce exactly the same path, including across nested owners.
 using Projection =
     llvm::PointerUnion<const FieldDecl *, const LifetimeRegionAttr *,
-                       const LifetimeOwnsAttr *>;
+                       const LifetimeOwnsAttr *, const TemplateArgument *>;
 using RegionPath = SmallVector<Projection, 2>;
+
+// The pack entries themselves identify the inline regions, even for repeated
+// types. A trusted sum has no other externally visible ownership or cleanup.
+ArrayRef<TemplateArgument> alternatives(const CXXRecordDecl *D) {
+  auto *Sum = dyn_cast_or_null<ClassTemplateSpecializationDecl>(D);
+  if (!Sum || !Sum->hasAttr<LifetimeAlternativesAttr>() ||
+      Sum->getTemplateArgs().size() != 1)
+    return {};
+  const auto &Pack = Sum->getTemplateArgs()[0];
+  if (Pack.getKind() != TemplateArgument::Pack ||
+      !llvm::all_of(Pack.pack_elements(), [](const TemplateArgument &A) {
+        return A.getKind() == TemplateArgument::Type &&
+               A.getAsType()->isObjectType();
+      }))
+    return {};
+  return Pack.pack_elements();
+}
 
 const LifetimeOwnsAttr *typedRegion(const RegionPath &Path) {
   return Path.empty() ? nullptr
                       : dyn_cast<const LifetimeOwnsAttr *>(Path.back());
+}
+
+QualType regionElement(const RegionPath &Path) {
+  if (auto *A = typedRegion(Path))
+    return A->getElement();
+  if (!Path.empty())
+    if (auto *Alt = dyn_cast<const TemplateArgument *>(Path.back()))
+      return Alt->getAsType();
+  return {};
 }
 
 RegionPath lookupRegion(const CXXRecordDecl *D, StringRef Name,
@@ -92,6 +119,13 @@ RegionPath lookupRegion(const CXXRecordDecl *D, StringRef Name,
   if (!D || D->hasAttr<LifetimeHandleAttr>() || Depth >= 32)
     return {};
   RegionPath Result;
+  if (auto Alts = alternatives(D); !Alts.empty()) {
+    unsigned I;
+    if (Name.consume_front("alt") && !Name.getAsInteger(10, I) &&
+        I < Alts.size())
+      return {&Alts[I]};
+    return {};
+  }
   for (auto *F : D->fields())
     if (F->getName() == Name)
       return {};
@@ -133,7 +167,8 @@ bool region(QualType T) {
   auto *D = record(T);
   if (!D || D->hasAttr<LifetimeHandleAttr>())
     return false;
-  if (D->hasAttr<LifetimeOwnsAttr>() || D->hasAttr<LifetimeRegionAliasAttr>())
+  if (D->hasAttr<LifetimeOwnsAttr>() || D->hasAttr<LifetimeRegionAliasAttr>() ||
+      !alternatives(D).empty())
     return true;
   for (auto *A : D->specific_attrs<LifetimeRegionAttr>())
     if (enabled(D, A->getCondition()))
@@ -194,7 +229,7 @@ struct Path {
 // For a visible specialization, append the closure's reference captures to
 // its formal inputs. The *places* filling those inputs vary from call to call.
 struct Inference {
-  unsigned Callable;
+  const ParmVarDecl *Callable = nullptr;
   SmallVector<const VarDecl *, 2> Captures;
   enum { Pending, Computing, Complete, Invalid } Status = Pending;
   struct Requirement {
@@ -222,6 +257,7 @@ struct Contract {
   std::optional<Inference> Infer;
   SmallVector<std::pair<Path, Path>, 1> Separate, Same;
   bool Trusted = false;
+  bool Visits = false;
   bool Contextual = false;
   bool External = false;
   std::optional<std::pair<Path, Path>> Rebind, Invoke;
@@ -249,22 +285,24 @@ struct Contract {
   }
 
   bool deduce(const FunctionDecl *F) {
-    if (!F->isTemplateInstantiation() || isa<CXXMethodDecl>(F) ||
-        !F->getReturnType()->isVoidType())
+    if (isa<CXXMethodDecl>(F) || !F->getReturnType()->isVoidType())
       return false;
-    for (unsigned I = 0; I < F->getNumParams(); ++I) {
-      QualType T = F->getParamDecl(I)->getType();
+    bool SumInput = false;
+    for (auto *P : F->parameters()) {
+      QualType T = P->getType();
       auto *D = record(T);
+      SumInput |= T->isReferenceType() && !alternatives(D).empty();
       if (!D || !D->isLambda())
         continue;
-      if (Infer || T->isReferenceType() || D->isGenericLambda() ||
-          !D->isTriviallyCopyable() || !D->hasTrivialDestructor())
+      if (!F->isTemplateInstantiation() || Infer || T->isReferenceType() ||
+          D->isGenericLambda() || !D->isTriviallyCopyable() ||
+          !D->hasTrivialDestructor())
         return false;
       auto *Op = D->getLambdaCallOperator();
       if (Op->getNumParams() || !Op->getReturnType()->isVoidType())
         return false;
       Infer.emplace();
-      Infer->Callable = I;
+      Infer->Callable = P;
       for (auto &Capture : D->captures()) {
         auto *V = captureRoot(Capture);
         if (!V)
@@ -272,6 +310,8 @@ struct Contract {
         Infer->Captures.push_back(V);
       }
     }
+    if (!Infer && SumInput)
+      Infer.emplace();
     return Infer.has_value();
   }
 
@@ -393,10 +433,9 @@ struct Contract {
           P.Projections.append(R.begin(), R.end());
           if (word() != ".")
             return true;
-          auto *A = typedRegion(R);
-          if (!A)
+          T = regionElement(R);
+          if (T.isNull())
             return false;
-          T = A->getElement();
         }
       }
       if (!P.Projections.empty())
@@ -418,6 +457,13 @@ struct Contract {
       Contextual = true;
       return Text.empty() && F->getReturnType()->isVoidType();
     }
+    if (Trusted && Text.trim() == "visits ( )") {
+      Visits = true;
+      return F->getNumParams() == 2 && !Offset &&
+             F->getReturnType()->isVoidType() &&
+             F->getParamDecl(0)->getType()->isLValueReferenceType() &&
+             !alternatives(record(F->getParamDecl(0)->getType())).empty();
+    }
     do {
       StringRef Op = word();
       if (!take(Op) || !take("("))
@@ -438,7 +484,7 @@ struct Contract {
             P.Destroys = Op == "destroys";
             if (P.Projections.empty() || !P.Any.isNull() ||
                 isa<const FieldDecl *>(P.Projections.back()) ||
-                (P.Destroys && !typedRegion(P.Projections)))
+                (P.Destroys && regionElement(P.Projections).isNull()))
               return false;
             Kills.push_back(P);
           }
@@ -530,7 +576,7 @@ struct Place {
       return false;
     // A shallow invalidation may relocate the elements, but does not destroy
     // independently allocated descendants. Legacy untyped effects stay deep.
-    if (!Any && !Destroy && typedRegion(Path)) {
+    if (!Any && !Destroy && !regionElement(Path).isNull()) {
       for (auto X : ArrayRef<Projection>(P.Path).drop_front(Path.size())) {
         if (auto *A = dyn_cast<const LifetimeOwnsAttr *>(X);
             A && A->getLayout())
@@ -612,6 +658,10 @@ bool localDestruction(QualType T, const Contracts &Specs,
     return false;
   if (!Seen.insert(D).second)
     return true;
+  if (auto Alts = alternatives(D); !Alts.empty())
+    return llvm::all_of(Alts, [&](const TemplateArgument &A) {
+      return localDestruction(A.getAsType(), Specs, Seen);
+    });
   if (!D->hasTrivialDestructor() && D->hasUserDeclaredDestructor()) {
     auto *Dtor = D->getDestructor();
     if (!Dtor || Dtor->isDeleted() || Dtor->isVirtual() || !available(Dtor))
@@ -675,6 +725,32 @@ class Checker {
     return {0};
   }
 
+  // A caller can discharge a survival requirement, propagate it through
+  // another summary, or reject the call. A known overlap cannot be deferred.
+  void requireSurvival(const Place &K, bool Destroys, const Place &Loan,
+                       SourceLocation Loc, SourceLocation Use) {
+    if (Failed)
+      return;
+    if (K.sameRoot(Loan)) {
+      if (!K.retires(Loan, Destroys))
+        return;
+    } else if (!overlaps(K, Loan)) {
+      return;
+    } else if (Spec.Infer) {
+      if (Spec.Infer->Requires.size() >= 4096) {
+        error(Loc, "too many dependent lifetime requirements");
+        return;
+      }
+      Path Kill = inputPath(K, Loc);
+      Kill.Destroys = Destroys;
+      Spec.Infer->Requires.push_back({Kill, inputPath(Loan, Loc), Use});
+      return;
+    }
+    error(Loc, "callback may invalidate a borrow used after invocation");
+    S.Diag(Use, diag::note_place_set)
+        << "borrow must survive the callback for this use";
+  }
+
   void use(const Value &V, SourceLocation Loc) {
     if (V.Dead.isValid() && !Failed) {
       error(Loc, "use of invalidated borrow");
@@ -688,8 +764,8 @@ class Checker {
     for (const Path &K : Spec.Kills) {
       Place Dead = bind(K, Inputs).Sources.front();
       for (const Place &P : V.Sources)
-        if (!Dead.sameRoot(P) && overlaps(Dead, P))
-          Spec.Infer->Requires.push_back({K, inputPath(P, Loc), Loc});
+        if (!Dead.sameRoot(P))
+          requireSurvival(Dead, K.Destroys, P, Loc, Loc);
     }
   }
   static Value bind(const Path &P, ArrayRef<Value> Args) {
@@ -775,11 +851,14 @@ class Checker {
   bool owner(QualType T) const { return region(T) && canDestroy(T); }
   bool supportedObject(QualType T) const;
 
-  void kill(const Value &V, const Path &Effect, SourceLocation Loc) {
+  bool Visiting = false;
+  void visit(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc);
+  void kill(const Value &V, const Path &Effect, SourceLocation Loc,
+            bool Delegated) {
     ++Mutations;
     bool NeedsDestroy = false;
     if (Effect.Destroys) {
-      QualType Element = typedRegion(Effect.Projections)->getElement();
+      QualType Element = regionElement(Effect.Projections);
       if (!canDestroy(Element)) {
         error(Loc, "element destruction is not known to be confined to its "
                    "ownership tree");
@@ -794,12 +873,19 @@ class Checker {
           isa<CXXDestructorDecl>(Function) && K.Receiver && !K.Incoming;
       if (Spec.Infer && K.external() && !Failed) {
         Path P = inputPath(K, Loc);
-        if (P.Param < Function->getNumParams()) {
+        if (P.Param < Function->getNumParams() &&
+            (!Delegated || !llvm::any_of(
+                               P.Projections,
+                               [](Projection X) {
+                                 return isa<const TemplateArgument *>(X);
+                               }))) {
           error(Loc, "only delegated invalidations can be inferred");
           return;
         }
-        P.Destroys = Effect.Destroys;
-        Spec.Kills.push_back(P);
+        if (!covered(K, Spec.Kills, NeedsDestroy)) {
+          P.Destroys = Effect.Destroys;
+          Spec.Kills.push_back(P);
+        }
       }
       if (K.external() && !OwnCleanup && !covered(K, Spec.Kills, NeedsDestroy))
         error(Loc,
@@ -929,7 +1015,7 @@ public:
       if (Root.Incoming || P->getType()->isReferenceType())
         Slots[{P, nullptr}] = Inputs.back();
     }
-    if (Spec.Infer) {
+    if (Spec.Infer && Spec.Infer->Callable) {
       Value Closure;
       for (auto *V : Spec.Infer->Captures) {
         Place Capture{V};
@@ -938,7 +1024,7 @@ public:
         Slots[{V, nullptr}] = Inputs.back();
         Closure.capture(Inputs.back());
       }
-      Slots[{Function->getParamDecl(Spec.Infer->Callable), nullptr}] = Closure;
+      Slots[{Spec.Infer->Callable, nullptr}] = Closure;
     }
     if (auto *Ctor = dyn_cast<CXXConstructorDecl>(Function)) {
       // Constructor initializers execute outside the CompoundStmt. The new
@@ -1206,9 +1292,9 @@ Value Checker::call(const CallExpr *E) {
   if (Before != Mutations)
     return unsupported(E);
 
-  if (Spec.Infer && Op && Op->getOperator() == OO_Call && Args.size() == 1 &&
-      slot(Op->getArg(0)).first ==
-          Function->getParamDecl(Spec.Infer->Callable)) {
+  if (Spec.Infer && Spec.Infer->Callable && Op &&
+      Op->getOperator() == OO_Call && Args.size() == 1 &&
+      slot(Op->getArg(0)).first == Spec.Infer->Callable) {
     if (!F->hasBody() || !Calls.empty())
       return unsupported(E);
     Calls.push_back(Loc);
@@ -1243,13 +1329,64 @@ Value Checker::call(const CallExpr *E) {
   return apply(F, Args, Loc, E);
 }
 
+bool trustedContract(const FunctionDecl *F, Contract &C);
+
+// replaces() destroys whichever alternative was active and default constructs
+// the one selected by the first template argument. Check the element operation
+// separately: trusting the storage primitive does not trust arbitrary user
+// code.
+bool replacement(const CXXMethodDecl *F, Contract &C) {
+  if (!hasReceiver(F) || F->getNumParams() ||
+      !F->getReturnType()->isLValueReferenceType())
+    return false;
+  auto Alts = alternatives(F->getParent());
+  auto *Args = F->getTemplateSpecializationArgs();
+  if (!Args || !Args->size() ||
+      (*Args)[0].getKind() != TemplateArgument::Integral)
+    return false;
+  auto Index = (*Args)[0].getAsIntegral().getLimitedValue();
+  if (Index >= Alts.size())
+    return false;
+  QualType T = Alts[Index].getAsType();
+  if (!F->getASTContext().hasSameType(T,
+                                      F->getReturnType().getNonReferenceType()))
+    return false;
+  if (!T->isArithmeticType()) {
+    if (!region(T))
+      return false;
+    const CXXConstructorDecl *Default = nullptr;
+    for (auto *Ctor : record(T)->ctors()) {
+      if (!Ctor->isDefaultConstructor())
+        continue;
+      if (Default || Ctor->getNumParams())
+        return false;
+      Default = Ctor;
+    }
+    Contract Init;
+    if (!Default || !trustedContract(Default, Init) || !Init.Kills.empty())
+      return false;
+  }
+  for (const auto &A : Alts)
+    C.Kills.push_back({0, false, {&A}, true});
+  C.From.push_back({0, false, {&Alts[Index]}});
+  return true;
+}
+
 // Bind a trusted template's contract on the selected specialization. Use the
 // parameter names on the annotated declaration, not an out-of-line definition.
 bool trustedContract(const FunctionDecl *F, Contract &C) {
   if (isa<CXXDestructorDecl>(F) || F->isVariadic() || !available(F))
     return false;
   const FunctionDecl *Source = contractSource(F);
-  if (!Source || !C.parse(F, Source) || !C.Trusted)
+  if (!Source)
+    return false;
+  // The source can have an empty argument pack. There are no parameter
+  // names to bind for this primitive, only the selected template index.
+  if (auto *M = dyn_cast<CXXMethodDecl>(F);
+      M && Source->getAttr<LifetimeCheckedAttr>()->getContract().trim() ==
+               "trusted , replaces ( )")
+    return replacement(M, C);
+  if (!C.parse(F, Source) || !C.Trusted)
     return false;
   if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(F))
     return handle(Ctor->getFunctionObjectParameterType()) == !C.From.empty();
@@ -1284,6 +1421,10 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     error(Loc, "unsupported call argument list");
     return {};
   }
+  if (C.Visits) {
+    visit(F, Args, Loc);
+    return {};
+  }
   if (C.Factory) {
     Value Closure;
     Closure.Callback = C.Factory;
@@ -1306,15 +1447,19 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "recursive or invalid inferred lifetime contract");
       return {};
     }
-    const auto &Env = Args[C.Infer->Callable].Captures;
+    ArrayRef<Value> Env;
+    if (auto *P = C.Infer->Callable)
+      Env = Args[P->getFunctionScopeIndex()].Captures;
     if (Env.size() != C.Infer->Captures.size() ||
         llvm::any_of(Env, [](const Value &V) { return V.Sources.empty(); })) {
       error(Loc, "unknown closure environment");
       return {};
     }
-    Actuals.append(Args.begin(), Args.end());
-    Actuals.append(Env.begin(), Env.end());
-    Args = Actuals;
+    if (!Env.empty()) {
+      Actuals.append(Args.begin(), Args.end());
+      Actuals.append(Env.begin(), Env.end());
+      Args = Actuals;
+    }
     for (const auto &R : C.Infer->Requires) {
       Value Kills = bind(R.Kill, Args), Uses = bind(R.Use, Args);
       if (Kills.Sources.empty() || Uses.Sources.empty()) {
@@ -1322,20 +1467,10 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
         return {};
       }
       for (const Place &K : Kills.Sources)
-        for (const Place &P : Uses.Sources) {
-          if (K.sameRoot(P) ? !K.retires(P, R.Kill.Destroys) : !overlaps(K, P))
-            continue;
-          if (Spec.Infer && !K.sameRoot(P)) {
-            auto Kill = inputPath(K, Loc);
-            Kill.Destroys = R.Kill.Destroys;
-            Spec.Infer->Requires.push_back({Kill, inputPath(P, Loc), R.Where});
-            continue;
-          }
-          error(Loc, "callback may invalidate a borrow used after invocation");
-          S.Diag(R.Where, diag::note_place_set)
-              << "borrow must survive the callback for this use";
-          return {};
-        }
+        for (const Place &P : Uses.Sources)
+          requireSurvival(K, R.Kill.Destroys, P, Loc, R.Where);
+      if (Failed)
+        return {};
     }
   }
   for (const auto &[X, Y] : C.Separate) {
@@ -1358,7 +1493,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "cannot establish invalidation target");
       return {};
     }
-    kill(K, P, Loc);
+    kill(K, P, Loc, Visiting || C.Infer.has_value());
   }
   if (C.Rebind && Call)
     store(Call->getArg(C.Rebind->first.Param), bind(C.Rebind->second, Args));
@@ -1378,6 +1513,64 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   if (F->getReturnType()->isReferenceType() && region(F->getReturnType()))
     Result.Selection = nullptr;
   return Result;
+}
+
+// Match only an already-instantiated generic lambda with an exact reference
+// binding. No conversions, overload sets or new instantiations during checking.
+static const FunctionDecl *visitorArm(const LambdaExpr *L, QualType T) {
+  auto *Template = L->getLambdaClass()->getDependentLambdaCallOperator();
+  if (!Template || Template->getTemplateParameters()->size() != 1 ||
+      !Template->getTemplateParameters()->getParam(0)->isImplicit())
+    return nullptr;
+  const FunctionDecl *Match = nullptr;
+  for (auto *Op : Template->specializations()) {
+    if (Op->isVariadic() || Op->getNumParams() != 1 ||
+        !Op->getASTContext().hasSameType(Op->getParamDecl(0)->getType(), T))
+      continue;
+    if (Match || !Op->hasBody() || !Op->getReturnType()->isVoidType())
+      return nullptr;
+    Match = Op;
+  }
+  return Match;
+}
+
+void Checker::visit(const FunctionDecl *F, ArrayRef<Value> Args,
+                    SourceLocation Loc) {
+  const auto *L = Args[1].Callback;
+  if (Visiting || !L || !L->isGenericLambda() || L->capture_size() ||
+      Args[0].Sources.empty()) {
+    error(Loc, "expected a captureless generic visitor and a known alternative "
+               "source");
+    return;
+  }
+  QualType Self = F->getParamDecl(0)->getType().getNonReferenceType();
+  State Entry = Slots;
+  State Exits;
+  Visiting = true;
+  llvm::scope_exit Finish([&] { Visiting = false; });
+  for (const auto &Alt : alternatives(record(Self))) {
+    QualType T =
+        S.Context.getQualifiedType(Alt.getAsType(), Self.getQualifiers());
+    auto *Op = visitorArm(L, S.Context.getLValueReferenceType(T));
+    if (!Op || (!T->isArithmeticType() && !region(T))) {
+      error(Loc, "cannot verify every visitor alternative");
+      return;
+    }
+    Slots = Entry;
+    Slot Param{Op->getParamDecl(0), nullptr};
+    Slots[Param] = Args[0].project(Projection(&Alt));
+    Calls.push_back(Loc);
+    statement(Op->getBody());
+    Calls.pop_back();
+    if (Failed)
+      return;
+    Slots.erase(Param);
+    if (Exits.empty())
+      Exits = Slots;
+    else
+      join(Exits, Slots);
+  }
+  Slots = std::move(Exits);
 }
 
 // A call may run the callback zero or more times. Evaluate its effects in the
@@ -1673,6 +1866,8 @@ bool Checker::statement(const Stmt *St) {
       unsupported(St);
       return false;
     }
+    if (auto Arm = If->getNondiscardedCase(S.Context))
+      return substatement(*Arm);
     statement(If->getCond());
     State Entry = Slots;
     bool Then = substatement(If->getThen());
@@ -1828,7 +2023,7 @@ void Sema::CheckPlaceSetFunctions() {
       bool SelfRef = C.returnsSelf(F);
       if (llvm::any_of(F->parameters(), [&](const ParmVarDecl *P) {
             if ((C.Invoke && F->getParamDecl(C.Invoke->first.Param) == P) ||
-                (C.Infer && F->getParamDecl(C.Infer->Callable) == P))
+                (C.Infer && C.Infer->Callable == P))
               return false;
             QualType T = P->getType();
             return handle(T) ? !supportedHandle(T)
