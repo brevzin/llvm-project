@@ -184,8 +184,10 @@ bool hasReceiver(const FunctionDecl *F) {
 struct Path {
   unsigned Param;
   bool Origin = false;
-  RegionPath Region;
+  RegionPath Projections;
   bool Destroys = false;
+  // A terminal .any names a subtree, even if its root type is incomplete.
+  QualType Any;
 };
 struct Contract {
   SmallVector<Path, 2> From, Kills;
@@ -200,8 +202,9 @@ struct Contract {
   bool namesHandleSlot(const FunctionDecl *F) const {
     return hasReceiver(F) &&
            handle(cast<CXXMethodDecl>(F)->getFunctionObjectParameterType()) &&
-           llvm::any_of(
-               From, [](const Path &P) { return P.Param == 0 && !P.Origin; });
+           llvm::any_of(From, [](const Path &P) {
+             return P.Param == 0 && !P.Origin && P.Any.isNull();
+           });
   }
   bool returnsSelf(const FunctionDecl *F) const {
     QualType T = F->getReturnType();
@@ -212,10 +215,9 @@ struct Contract {
                cast<CXXMethodDecl>(F)->getFunctionObjectParameterType());
   }
 
-  // Defaults are a signature rule, not an inference from the body. No kills,
-  // escapes or separation requirements are ever inferred. A handle class has
-  // no declared element type, so conservatively include its origin for a
-  // scalar result. Likewise an owner may lend from any enabled region.
+  // Keep the interface independent of which record definitions happen to be
+  // visible in this TU. In particular a forward-declared record is not an
+  // empty set of sources. Only refine a wildcard when using a call result.
   void defaultResult(const FunctionDecl *F) {
     QualType R = F->getReturnType();
     if (!From.empty() || (!R->isReferenceType() && !handle(R)))
@@ -227,43 +229,19 @@ struct Contract {
     };
     QualType Out = target(R);
     auto add = [&](unsigned Index, QualType T) {
-      if (handle(T)) {
+      QualType Object = T.getNonReferenceType();
+      if (T->isReferenceType() && Object->isRecordType()) {
+        Path P{Index};
+        P.Any = Object;
+        From.push_back(P);
+      } else if (Object->isPointerType() || Object->isRecordType()) {
+        // Supported by-value records are single-loan handles.
         if (Ctx.hasSameUnqualifiedType(target(T), Out) ||
-            (record(T) && Out->isArithmeticType()))
+            (Object->isRecordType() && Out->isArithmeticType()))
           From.push_back({Index, true});
-        return;
-      }
-      if (!T->isReferenceType())
-        return;
-      if (Ctx.hasSameUnqualifiedType(target(T), Out))
+      } else if (T->isReferenceType() &&
+                 Ctx.hasSameUnqualifiedType(Object, Out))
         From.push_back({Index});
-      if (auto *D = record(T)) {
-        if (llvm::any_of(D->fields(), [&](const FieldDecl *Field) {
-              return Ctx.hasSameUnqualifiedType(Field->getType(), Out);
-            }))
-          From.push_back({Index});
-        auto addRegion = [&](const auto *A) {
-          RegionPath Path =
-              lookupRegion(D, regionName(A->getRegion()->getName()));
-          if (Path.empty())
-            return;
-          if (auto *Owns = typedRegion(Path)) {
-            QualType Target = Out;
-            if (auto *Field = borrowField(record(Out)))
-              Target = Field->getType()->getPointeeType();
-            if (!record(Target) &&
-                !Ctx.hasSameUnqualifiedType(Target, Owns->getElement()))
-              return;
-          }
-          From.push_back({Index, false, std::move(Path)});
-        };
-        for (auto *A : D->specific_attrs<LifetimeRegionAttr>())
-          addRegion(A);
-        for (auto *A : D->specific_attrs<LifetimeOwnsAttr>())
-          addRegion(A);
-        for (auto *A : D->specific_attrs<LifetimeRegionAliasAttr>())
-          addRegion(A);
-      }
     };
     unsigned Index = 0;
     if (hasReceiver(F))
@@ -309,10 +287,42 @@ struct Contract {
       }
       if (P.Origin)
         return handle(T) && take(")");
-      if (take(".")) {
-        P.Region = lookupRegion(record(T), regionName(word()));
-        return !P.Region.empty() && take(word());
+      while (take(".")) {
+        if (take("any")) {
+          P.Any = T.getNonReferenceType();
+          return true;
+        }
+        const auto *D = record(T);
+        if (!D || D->isUnion() || handle(T))
+          return false;
+        StringRef Name = word();
+        if (!take(Name))
+          return false;
+        auto Fields = D->fields();
+        auto I = llvm::find_if(Fields, [&](const FieldDecl *Field) {
+          return Field->getIdentifier() && Field->getName() == Name;
+        });
+        if (I != Fields.end()) {
+          // A stored pointer's target is not a subobject of its container.
+          T = (*I)->getType();
+          if ((*I)->isBitField() || T->isReferenceType() || handle(T))
+            return false;
+          P.Projections.push_back(*I);
+        } else {
+          RegionPath R = lookupRegion(D, regionName(Name));
+          if (R.empty())
+            return false;
+          P.Projections.append(R.begin(), R.end());
+          if (word() != ".")
+            return true;
+          auto *A = typedRegion(R);
+          if (!A)
+            return false;
+          T = A->getElement();
+        }
       }
+      if (!P.Projections.empty())
+        return true;
       if (auto *D = record(T); D && D->hasAttr<LifetimeHandleAttr>())
         return handle(T);
       return P.Param < Offset || T->isReferenceType() || handle(T);
@@ -342,13 +352,15 @@ struct Contract {
           if (Op == "from") {
             if (!P.Origin && P.Param >= Offset) {
               QualType T = F->getParamDecl(P.Param - Offset)->getType();
-              if (!T->isReferenceType() || handle(T))
+              if (!T->isReferenceType() || (handle(T) && P.Any.isNull()))
                 return false;
             }
             From.push_back(P);
           } else {
             P.Destroys = Op == "destroys";
-            if (P.Region.empty() || (P.Destroys && !typedRegion(P.Region)))
+            if (P.Projections.empty() || !P.Any.isNull() ||
+                isa<const FieldDecl *>(P.Projections.back()) ||
+                (P.Destroys && !typedRegion(P.Projections)))
               return false;
             Kills.push_back(P);
           }
@@ -357,8 +369,8 @@ struct Contract {
         Path A, B;
         if (Trusted || isa<CXXMethodDecl>(F) || Invoke || Rebind ||
             !F->getReturnType()->isVoidType() || !path(A, Op == "invokes") ||
-            !take(",") || !path(B) || A.Origin || !A.Region.empty() ||
-            !B.Origin)
+            !take(",") || !path(B) || A.Origin || !A.Projections.empty() ||
+            !A.Any.isNull() || !B.Origin)
           return false;
         QualType AT = F->getParamDecl(A.Param)->getType();
         QualType BT = F->getParamDecl(B.Param)->getType();
@@ -383,7 +395,8 @@ struct Contract {
             return false;
       } else if (Op == "same_sequence" || Op == "disjoint") {
         Path A, B;
-        if (!path(A) || !take(",") || !path(B))
+        if (!path(A) || !take(",") || !path(B) || !A.Any.isNull() ||
+            !B.Any.isNull())
           return false;
         (Op == "same_sequence" ? Same : Separate).emplace_back(A, B);
       } else
@@ -403,13 +416,14 @@ struct Place {
   RegionPath Path;
   bool Incoming = false;
   bool Receiver = false;
+  bool Any = false;
 
   bool sameRoot(const Place &P) const {
     return Root == P.Root && Temporary == P.Temporary &&
            Incoming == P.Incoming && Receiver == P.Receiver;
   }
   bool operator==(const Place &P) const {
-    return sameRoot(P) && Path == P.Path;
+    return sameRoot(P) && Path == P.Path && Any == P.Any;
   }
   bool external() const {
     return Receiver || Incoming ||
@@ -420,16 +434,25 @@ struct Place {
     return sameRoot(P) &&
            ArrayRef<Projection>(P.Path).take_front(Path.size()).equals(Path);
   }
-  unsigned regionDepth() const {
-    return llvm::count_if(
-        Path, [](Projection X) { return !isa<const FieldDecl *>(X); });
+  // A field of an element and a region owned by an element both require
+  // selecting *which* element. A singleton may-path isn't proof of that.
+  bool identifiesSequence() const {
+    return !Any &&
+           (Path.empty() || llvm::all_of(ArrayRef<Projection>(Path).drop_back(),
+                                         [](Projection X) {
+                                           return isa<const FieldDecl *>(X);
+                                         }));
   }
   bool retires(const Place &P, bool Destroy) const {
+    // A loan summarized by b.any might be inside b.v.elements. It must
+    // participate in kills below b, not just kills of b itself.
+    if (P.Any && P.contains(*this))
+      return true;
     if (!contains(P))
       return false;
     // A shallow invalidation may relocate the elements, but does not destroy
     // independently allocated descendants. Legacy untyped effects stay deep.
-    if (!Destroy && typedRegion(Path)) {
+    if (!Any && !Destroy && typedRegion(Path)) {
       for (auto X : ArrayRef<Projection>(P.Path).drop_front(Path.size())) {
         if (auto *A = dyn_cast<const LifetimeOwnsAttr *>(X);
             A && A->getLayout())
@@ -454,23 +477,31 @@ struct Value {
     return Sources == V.Sources && Selection == V.Selection && Dead == V.Dead &&
            Callback == V.Callback;
   }
+  bool hasUniquePath() const {
+    return Sources.size() == 1 && Sources.front().identifiesSequence();
+  }
   void merge(const Value &V) {
     if (Sources.empty()) {
       *this = V;
       return;
     }
+    if (Selection != V.Selection || Sources != V.Sources)
+      Selection = nullptr;
     for (Place P : V.Sources)
       if (!llvm::is_contained(Sources, P))
         Sources.push_back(P);
     if (!Dead.isValid())
       Dead = V.Dead;
-    if (Selection != V.Selection)
-      Selection = nullptr;
   }
-  Value project(ArrayRef<Projection> R) const {
+  Value project(ArrayRef<Projection> R, bool Any = false) const {
     Value Result = *this;
-    for (Place &P : Result.Sources)
-      P.Path.append(R.begin(), R.end());
+    for (Place &P : Result.Sources) {
+      if (!P.Any)
+        P.Path.append(R.begin(), R.end());
+      if (P.Any || Any)
+        Result.Selection = nullptr;
+      P.Any |= Any;
+    }
     return Result;
   }
 };
@@ -560,16 +591,46 @@ class Checker {
   }
   static Value bind(const Path &P, ArrayRef<Value> Args) {
     const Value &V = Args[P.Param];
-    return P.Region.empty() ? V : V.project(P.Region);
+    if (!P.Any.isNull() && P.Any->isRecordType() && !handle(P.Any))
+      return V.project(P.Projections, true);
+    return P.Projections.empty() ? V : V.project(P.Projections);
+  }
+  // A wildcard is still a wildcard when we can bound its storage more
+  // precisely. For a closed representation consisting solely of pointers
+  // into typed scalar regions, only the matching regions can lend a scalar.
+  // Otherwise (in particular for an incomplete class) keep the entire tree.
+  Value bindResult(const Path &P, ArrayRef<Value> Args, QualType Result) const {
+    if (P.Any.isNull())
+      return bind(P, Args);
+    const auto *D = record(P.Any);
+    if (!D || !D->hasAttr<LifetimeOwnsAttr>() || D->getNumBases() ||
+        D->hasAttr<LifetimeRegionAttr>() ||
+        D->hasAttr<LifetimeRegionAliasAttr>() ||
+        !llvm::all_of(D->fields(), [](const FieldDecl *F) {
+          return F->getType()->isPointerType() &&
+                 F->hasAttr<LifetimePointsIntoAttr>();
+        }))
+      return bind(P, Args);
+    QualType Target = Result.getNonReferenceType();
+    if (Target->isPointerType())
+      Target = Target->getPointeeType();
+    if (!Target->isArithmeticType())
+      return bind(P, Args);
+    Value Base = Args[P.Param].project(P.Projections);
+    Value Narrow;
+    for (auto *A : D->specific_attrs<LifetimeOwnsAttr>()) {
+      if (!A->getElement()->isArithmeticType())
+        return bind(P, Args);
+      if (S.Context.hasSameUnqualifiedType(Target, A->getElement()))
+        Narrow.merge(Base.project(Projection(A), true));
+    }
+    return Narrow.Sources.empty() ? bind(P, Args) : Narrow;
   }
   bool same(const Value &A, const Value &B) const {
     if (A.Sources.empty() || B.Sources.empty())
       return false;
-    // Even a singleton outer.rows.items may describe several different rows.
-    // Require a stable selection for positions in a nested region.
     if (A.Sources == B.Sources &&
-        ((A.Sources.size() == 1 && A.Sources.front().regionDepth() <= 1) ||
-         (A.Selection && A.Selection == B.Selection)))
+        (A.hasUniquePath() || (A.Selection && A.Selection == B.Selection)))
       return true;
     for (auto &[X, Y] : Spec.Same) {
       auto L = bind(X, Inputs), R = bind(Y, Inputs);
@@ -599,7 +660,7 @@ class Checker {
       if (NeedsDestroy && !X.Destroys)
         continue;
       Place Bound = bind(X, Inputs).Sources.front();
-      if (Bound == P || ((X.Destroys || !P.regionDepth()) && Bound.contains(P)))
+      if (Bound == P || ((X.Destroys || Bound.Any) && Bound.contains(P)))
         return true;
     }
     return false;
@@ -615,7 +676,7 @@ class Checker {
     ++Mutations;
     bool NeedsDestroy = false;
     if (Effect.Destroys) {
-      QualType Element = typedRegion(Effect.Region)->getElement();
+      QualType Element = typedRegion(Effect.Projections)->getElement();
       if (!canDestroy(Element)) {
         error(Loc, "element destruction is not known to be confined to its "
                    "ownership tree");
@@ -717,6 +778,14 @@ class Checker {
   void declare(const VarDecl *V);
   void leave(const Stmt *St, SourceLocation End);
   bool statement(const Stmt *St);
+  bool substatement(const Stmt *St) {
+    bool FallsThrough = statement(St);
+    // A declaration used as a controlled statement has an implicit block
+    // scope. Close it before merging with the other arm or the back edge.
+    if (isa_and_nonnull<DeclStmt>(St))
+      leave(St, St->getEndLoc());
+    return FallsThrough;
+  }
   void contextual(const FunctionDecl *F, const CallExpr *E,
                   ArrayRef<Value> Args);
 
@@ -828,9 +897,7 @@ Value Checker::eval(const Expr *E) {
     }
     if (handle(Field->getType()))
       return unsupported(E);
-    for (Place &P : V.Sources)
-      P.Path.push_back(Field);
-    return V;
+    return V.project(Projection(Field));
   }
   if (auto *M = dyn_cast<MaterializeTemporaryExpr>(E)) {
     Value V = eval(M->getSubExpr());
@@ -1102,7 +1169,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
                   bind(C.Invoke->second, Args));
   Value Result;
   for (const Path &P : C.From) {
-    Value V = bind(P, Args);
+    Value V = bindResult(P, Args, F->getReturnType());
     if (V.Sources.empty()) {
       error(Loc, "cannot establish result origin");
       return {};
@@ -1308,8 +1375,8 @@ void Checker::declare(const VarDecl *D) {
       error(D->getLocation(), "cannot establish borrow origin");
     // A declaration inside a loop or a contextual callee may execute again
     // with a different selection. Its AST identity is not a stable witness.
-    if (T->isReferenceType() && (V.Sources.size() > 1 || region(T)) &&
-        !LoopDepth && Calls.empty() && !V.Selection)
+    if (!LoopDepth && Calls.empty() && !V.Selection &&
+        (!V.hasUniquePath() || (T->isReferenceType() && region(T))))
       V.Selection = D;
     Slots[{D, nullptr}] = V;
   } else if (!supportedObject(T))
@@ -1389,9 +1456,9 @@ bool Checker::statement(const Stmt *St) {
     }
     statement(If->getCond());
     State Entry = Slots;
-    bool Then = statement(If->getThen());
+    bool Then = substatement(If->getThen());
     std::swap(Entry, Slots);
-    bool Else = statement(If->getElse());
+    bool Else = substatement(If->getElse());
     if (!Else)
       Slots = std::move(Entry);
     else if (Then)
@@ -1436,7 +1503,7 @@ bool Checker::statement(const Stmt *St) {
       statement(Cond);
       State After = Slots;
       statement(LoopVar);
-      if (!statement(Body)) {
+      if (!substatement(Body)) {
         Slots = std::move(After);
         return true;
       }

@@ -159,12 +159,10 @@ explicit trust cannot be called. Lambdas are still analyzed in context.
 There is **no body-based inference**. The default allows no external
 invalidation, escape or extra aliasing precondition. For a borrowed result,
 use the union of compatible reference targets and handle origins, including
-the receiver. Match unqualified scalar targets; include untyped regions
-conservatively. For typed regions match the element type to the result's
-scalar target (including a handle's unique pointer field when available).
-Check returns against that upper bound.
-A reference to an ordinary field depends on its containing object. A borrow
-from an independently invalidatable region still needs that region.
+the receiver. Match unqualified scalar targets. A record reference contributes
+`p.any`, not a list of fields or regions computed from the definition. This
+is true even for `struct B;` where we know nothing about its representation.
+Check returns against that upper bound. See Step 9 for how the caller uses it.
 
 The default deliberately rejects `auto& r = first(n, 0); use(r);` if the
 explicit clause on `first` is removed. `larger` needs the conservative union;
@@ -184,8 +182,9 @@ That count excludes the library boundary and the unverified `opaque` declaration
 available for an untyped domain. `lifetime_handle` marks a value carrying one
 borrow. `lifetime_checked` on a function states a contract to verify or
 explicitly trust. Bare `[[clang::lifetime_checked]]` means no externally
-visible invalidation, no borrow escaping, no extra precondition. It does
-**not** mean pure. Local destruction is fine.
+visible invalidation, no borrow escaping except through the default return
+sources, and no extra precondition. It does **not** mean pure. Local destruction
+is fine.
 
 ```cpp
 [[clang::lifetime_checked(from(x, y))]]
@@ -664,3 +663,46 @@ move `T`. Growth and single-element erase remain restricted to arithmetic
 values and the default allocator. `~vector()` still trusts the implementation
 of storage reclamation, **not** arbitrary element destructors. This is not a
 proof of general `vector<T>` or a model for `vector<bool>`.
+
+### Step 9: what a return contract actually promises
+
+```cpp
+struct Pair { int a, b; };
+
+[[clang::returns_from(p.a)]] int* left(Pair& p)  { return &p.a; }
+[[clang::returns_from(p.b)]] int* right(Pair& p) { return &p.b; }
+[[clang::returns_from(p.any)]]
+int* pick(Pair& p, bool c) { return c ? &p.a : &p.b; }
+```
+
+- `p` means the object itself. `p.a` means that field, not another field
+  with the same lifetime. Paths can continue through fields and typed regions,
+  for example `this.data.elements`. A region alias denotes the same path as
+  its expansion. A stored pointer's target is not a subobject of the record.
+- `p.any` permits the object, its subobjects and its owned descendants. This
+  terminal wildcard is for return sources, not a new kind of invalidation or
+  a way to dereference arbitrary pointer members. For a scalar `x.any` is
+  just `x`. For a modeled single-loan handle we use its carried origin.
+- A wildcard loan is affected by a kill **below** its root. Both `a` and `b`
+  in a pair of buffers can invalidate a borrow from `pair.any`. An explicit
+  `pair.a.any` excludes `pair.b`. Where a complete representation consists
+  solely of pointers into typed scalar regions, the caller can narrow possible
+  storage to the matching element type. This doesn't turn a wildcard into
+  proof of sequence identity.
+- `left(p) - &p.a` is provable. `right(p) - left(p)` is rejected, as are two
+  independent calls to `pick`, even though both have the same single wildcard
+  source. A copy of a stable selection preserves its identity. Similarly, a
+  field of an arbitrary collection element need not belong to the same array
+  as the corresponding field of another element.
+
+For `int& field(B& b, int& x)`, the default is `from(b.any, x.any)` in **every**
+translation unit. Previously an incomplete `B` silently disappeared from the
+set. A wrapper promising only `from(x)` could compile and link even when the
+provider returned `b.i`. The [cross-TU regression](../clang/test/SemaCXX/lifetime-place-wildcards.cpp)
+checks the wrapper with and without `B`'s definition. Explicit `external`
+contracts now use a `places2_` ABI tag: rebuild both sides of those interfaces.
+
+An independent [scope fix](../clang/test/SemaCXX/lifetime-place-storage.cpp)
+closes a declaration's implicit block in an unbraced `if`, `else`, or loop
+body before the join, increment or next iteration. Virtual dispatch is still
+an open issue: the trusted base declaration need not describe an override.

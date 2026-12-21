@@ -60,6 +60,31 @@ int scope() {
   return *v.left; // expected-error {{use of invalidated borrow}}
 }
 
+int implicit_then(bool c) {
+  int x = 0, *p = &x;
+  if (c) int y = 1, *q = (p = &y); // expected-note {{borrow invalidated here}}
+  return *p; // expected-error {{use of invalidated borrow}}
+}
+
+int implicit_else(bool c) {
+  int x = 0, *p = &x;
+  if (c) return x;
+  else int y = 1, *q = (p = &y); // expected-note {{borrow invalidated here}}
+  return *p; // expected-error {{use of invalidated borrow}}
+}
+
+int implicit_while(unsigned n) {
+  int x = 0, *p = &x;
+  while (n--) int y = 1, *q = (p = &y); // expected-note {{borrow invalidated here}}
+  return *p; // expected-error {{use of invalidated borrow}}
+}
+
+void implicit_for(unsigned n) {
+  int x = 0, *p = &x;
+  for (; n--; ++*p) // expected-error {{use of invalidated borrow}}
+    int y = 1, *q = (p = &y); // expected-note {{borrow invalidated here}}
+}
+
 int outer_kill() {
   Matrix m;
   auto &r = m.row(0);

@@ -170,6 +170,29 @@ long copied_field() {
   return *old.i; // expected-error {{use of invalidated borrow}}
 }
 
+struct Wrapped {
+  V data;
+  V scratch;
+  [[clang::returns_from(this.data.elements)]] long& first() { return data.front(); }
+  [[clang::destroys(this.scratch.elements)]] void reset() { scratch.clear(); }
+};
+
+long separate_members() {
+  Wrapped w{{1}, {2}};
+  auto& x = w.first();
+  w.reset();
+  return x;
+}
+
+long implicit_range_body() {
+  V v{1};
+  long x = 0;
+  long* p = &x;
+  for (auto n : v)
+    [[maybe_unused]] long y = n, *q = (p = &y); // expected-note {{borrow invalidated here}}
+  return *p; // expected-error {{use of invalidated borrow}}
+}
+
 void bad_loop() {
   V v{1, 2};
   for (long& x : v) { // expected-error {{use of invalidated borrow}}

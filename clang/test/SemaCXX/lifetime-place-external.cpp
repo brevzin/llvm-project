@@ -17,7 +17,7 @@ void zap(V& v);
 
 #ifdef CLIENT
 void client(V& v) { zap(v); }
-// CHECK: call void @[[TAGGED:_Z3zapB[0-9]+places1_[0-9A-F]+R1V]](
+// CHECK: call void @[[TAGGED:_Z3zapB[0-9]+places2_[0-9A-F]+R1V]](
 #elif defined(SERVER) || defined(LEGACY)
 void zap(V& x) { x.clear(); }
 // CHECK: define {{.*}}void @[[TAGGED]](

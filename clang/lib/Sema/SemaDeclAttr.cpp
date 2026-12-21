@@ -8019,7 +8019,9 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
       }
       Contents += ':';
       Contents += Contract;
-      std::string Name = "places1_" + llvm::toHex(Contents);
+      // Version 1 expanded default sources from the TU's visible fields.
+      // Don't link those summaries to the symbolic wildcard contracts.
+      std::string Name = "places2_" + llvm::toHex(Contents);
       StringRef Tag = Name;
       FD->addAttr(AbiTagAttr::CreateImplicit(S.Context, &Tag, 1, AL.getRange()));
     }
