@@ -89,21 +89,10 @@ _LIBCPP_BEGIN_NAMESPACE_STD
 #define _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_WHEN(__is_same(_Allocator, allocator<_Tp>))
 #define _LIBCPP_VECTOR_SCALAR_OPERATION _LIBCPP_LIFETIME_WHEN(__is_arithmetic(_Tp) && __is_same(_Allocator, allocator<_Tp>))
 #define _LIBCPP_VECTOR_BORROW _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__from__(this.__elements__))
-#define _LIBCPP_VECTOR_APPEND(arg)                                                                                     \
-  __constructs__(this.__elements__, arg), __relocates__(this.__elements__, __relocation_source)
 
 template <class _Tp, class _Allocator /* = allocator<_Tp> */>
 class _LIBCPP_OWNS(__elements__, _Tp, __disjoint__) vector {
   using _SplitBuffer _LIBCPP_NODEBUG = std::__split_buffer<_Tp, _Allocator, __split_buffer_pointer_layout>;
-
-  // Match __uninitialized_allocator_relocate without requiring _Tp to be
-  // complete when the vector specialization is instantiated.
-  template <class _Up>
-#if _LIBCPP_HAS_EXCEPTIONS
-  using __relocation_source _LIBCPP_NODEBUG = __move_if_noexcept_result_t<_Up>;
-#else
-  using __relocation_source _LIBCPP_NODEBUG = _Up&&;
-#endif
 
 public:
   //
@@ -507,15 +496,17 @@ public:
   //
   // [vector.modifiers], modifiers
   //
-  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(_LIBCPP_VECTOR_APPEND(__x))
+  _LIBCPP_LIFETIME_CHECKED(__effects_of__)
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI void push_back(const_reference __x) { emplace_back(__x); }
 
-  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(_LIBCPP_VECTOR_APPEND(__x))
+  _LIBCPP_LIFETIME_CHECKED(__effects_of__)
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI void push_back(value_type&& __x) { emplace_back(std::move(__x)); }
 
   template <class... _Args>
   _LIBCPP_VECTOR_DEFAULT_ALLOCATOR
-  _LIBCPP_LIFETIME_TRUSTED(_LIBCPP_VECTOR_APPEND(__args...), __from__(this.__elements__))
+  _LIBCPP_LIFETIME_TRUSTED(__constructs__(this.__elements__, __args...),
+                           __relocates__(this.__elements__, __relocation_source_t),
+                           __from__(this.__elements__))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI
 #if _LIBCPP_STD_VER >= 17
   reference emplace_back(_Args&&... __args);
@@ -1482,7 +1473,6 @@ inline constexpr bool __format::__enable_insertable<vector<wchar_t>> = true;
 #  endif
 #endif // _LIBCPP_STD_VER >= 20
 
-#undef _LIBCPP_VECTOR_APPEND
 #undef _LIBCPP_VECTOR_BORROW
 #undef _LIBCPP_VECTOR_SCALAR_OPERATION
 #undef _LIBCPP_VECTOR_DEFAULT_ALLOCATOR

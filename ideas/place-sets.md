@@ -871,13 +871,13 @@ template<class... Args>
 T& emplace_back(Args&&... args);
 ```
 
-`push_back` uses the same clauses except that it constructs from its one
-named parameter and returns nothing. That matters for overload resolution:
-`push_back(v[0])` passes `const T&`, while `emplace_back(v[0])` passes `T&`.
+`push_back` delegates to `emplace_back` and discards the result. Its argument
+category matters for overload resolution: `push_back(v[0])` passes `const T&`,
+while `emplace_back(v[0])` passes `T&`.
 Neither operation promises that the old loans survive. The result is bound
 after the possible invalidation. There is no capacity tracking.
 
-`relocation_source` is a member alias template supplied by the library.
+`relocation_source` is an alias template supplied by the library.
 For [this relocation loop](../libcxx/include/__memory/uninitialized_algorithms.h),
 libc++ uses the result type of `move_if_noexcept` with exceptions enabled
 and `T&&` otherwise. The checker instantiates the alias only at the call,
@@ -899,6 +899,53 @@ See the [header-free relocation policies](../clang/test/SemaCXX/lifetime-place-r
 and [vector tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-append.verify.cpp).
 The [visitor tests](../libcxx/test/libcxx/utilities/variant/lifetime-place-sets.verify.cpp)
 also propagate relocation through a single possible arm.
+
+### Step 15: project the actual call
+
+A one-call wrapper needn't repeat its callee's contract. Both overloads of
+`push_back` are now checked forwarders, not trusted storage primitives:
+
+```cpp
+[[clang::lifetime_checked(effects_of)]]
+void push_back(const T& x) { emplace_back(x); }
+
+[[clang::lifetime_checked(effects_of)]]
+void push_back(T&& x) { emplace_back(std::move(x)); }
+```
+
+There is deliberately no expression inside `effects_of`. The checker uses
+the call in the instantiated body, after overload resolution. It records the
+selected function and which input supplies each argument (including the
+receiver). At a checked call it substitutes those places into the target's
+contract, following chains of forwarders. This preserves preconditions,
+possible invalidations, and the exact origins of a forwarded result. Here it
+also inherits the allocator restriction and element checks. No call is made
+a second time and a wrapper can't confer a contract on an unchecked target.
+
+The [header-free tests](../clang/test/SemaCXX/lifetime-place-projection.cpp)
+exercise reordered arguments, ref-qualified inputs, chained projections,
+and a result narrower than the default. Only a direct call or `return` of a
+direct call is supported. Parameters are references, not writable handle
+slots. Qualification adjustments, reference casts and trusted single-input
+reference adapters with just `from(x)` (including `move` and `forward`)
+can change overload selection without changing the supplied place. An extra
+statement, an effectful adapter, a default argument or a local copy requires
+a different proof. Cycles and missing targets fail at use.
+
+The other duplicate was the exception-dependent relocation policy. The
+[actual loop](../libcxx/include/__memory/uninitialized_algorithms.h) now casts
+the old element to `__relocation_source_t<T>`, the very alias named by
+`relocates`. A policy can live in the owner or its enclosing namespace.
+[Runtime counts](../libcxx/test/libcxx/containers/sequences/vector/relocation-source.pass.cpp)
+check the implementation independently of the compile-only tests. In a
+scratch build, forcing only that alias to `T&&` both changed the counts and
+made the checker reject an unchecked move previously avoided by copying.
+
+This removes the repeated decision, not the entire trusted boundary.
+`emplace_back` still describes construction, possible relocation and the
+fresh result explicitly. Its branching storage algorithm is not a single
+forwarded call. In particular, `effects_of` is not a license to scan a body
+for one interesting call and ignore the others.
 
 ### Open question: virtual dispatch
 

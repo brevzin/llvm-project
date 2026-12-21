@@ -34,6 +34,7 @@
 #include <__type_traits/is_trivially_relocatable.h>
 #include <__type_traits/remove_const.h>
 #include <__type_traits/remove_extent.h>
+#include <__type_traits/remove_reference.h>
 #include <__utility/exception_guard.h>
 #include <__utility/move.h>
 #include <__utility/pair.h>
@@ -531,6 +532,15 @@ inline const bool __allocator_has_trivial_destroy_v = !__has_destroy_v<_Alloc, _
 template <class _Tp, class _Up>
 inline const bool __allocator_has_trivial_destroy_v<allocator<_Tp>, _Up> = true;
 
+// The relocation loop and its lifetime contract use the same source type.
+// Keep this lazy: declaring an owner need not instantiate traits on its element.
+template <class _Tp>
+#if _LIBCPP_HAS_EXCEPTIONS
+using __relocation_source_t _LIBCPP_NODEBUG = __move_if_noexcept_result_t<_Tp>;
+#else
+using __relocation_source_t _LIBCPP_NODEBUG = _Tp&&;
+#endif
+
 // __uninitialized_allocator_relocate relocates the objects in [__first, __last) into __result.
 // Relocation means that the objects in [__first, __last) are placed into __result as-if by move-construct and destroy,
 // except that the move constructor and destructor may never be called if they are known to be equivalent to a memcpy.
@@ -558,11 +568,8 @@ _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 void __uninitialized_allocat
         _AllocatorDestroyRangeReverse<_Alloc, _ContiguousIterator>(__alloc, __destruct_first, __result));
     auto __iter = __first;
     while (__iter != __last) {
-#if _LIBCPP_HAS_EXCEPTIONS
-      allocator_traits<_Alloc>::construct(__alloc, std::__to_address(__result), std::move_if_noexcept(*__iter));
-#else
-      allocator_traits<_Alloc>::construct(__alloc, std::__to_address(__result), std::move(*__iter));
-#endif
+      using _Source = __relocation_source_t<__libcpp_remove_reference_t<decltype(*__iter)>>;
+      allocator_traits<_Alloc>::construct(__alloc, std::__to_address(__result), static_cast<_Source>(*__iter));
       ++__iter;
       ++__result;
     }

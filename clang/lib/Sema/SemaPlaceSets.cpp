@@ -267,8 +267,16 @@ const VarDecl *captureRoot(const LambdaCapture &Capture) {
   return T->isArithmeticType() || region(T) ? V : nullptr;
 }
 
+// A checked forwarder stores the selected specialization and a permutation
+// (possibly with repetitions) of its inputs, not a second copy of its effects.
+struct ProjectedCall {
+  const FunctionDecl *Target;
+  SmallVector<unsigned, 4> Inputs;
+};
+
 struct Contract {
   SmallVector<Path, 2> From, Kills;
+  std::optional<ProjectedCall> Project;
   const LambdaExpr *Factory = nullptr;
   std::optional<Inference> Infer;
   SmallVector<std::pair<Path, Path>, 1> Separate, Same;
@@ -570,7 +578,12 @@ struct Contract {
             typedRegion(P.Projections) != Construct || !take(","))
           return false;
         auto *Owner = cast<CXXMethodDecl>(F)->getParent();
-        auto Found = Owner->lookup(&F->getASTContext().Idents.get(word()));
+        auto *Name = &F->getASTContext().Idents.get(word());
+        auto Found = Owner->lookup(Name);
+        // A policy shared with the implementation of a free algorithm can
+        // be declared alongside the owner instead of as a member alias.
+        if (Found.empty() && Owner->getDeclContext()->isFileContext())
+          Found = Owner->getDeclContext()->lookup(Name);
         if (!Found.isSingleResult() || !take(word()))
           return false;
         RelocationSource = dyn_cast<TypeAliasTemplateDecl>(Found.front());
@@ -968,6 +981,7 @@ class Checker {
 
   bool Visiting = false;
   SmallVector<const CXXConstructorDecl *, 4> Constructors;
+  SmallVector<const FunctionDecl *, 4> Projections;
   const Value *ConstructionSite = nullptr;
   void construct(const LifetimeOwnsAttr *Region, const Value *Base,
                  ArrayRef<QualType> Refs, ArrayRef<Value> Forwarded,
@@ -1644,6 +1658,90 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   return (T->isArithmeticType() || T->isVoidType()) && C.From.empty();
 }
 
+// A reference adapter may change the value category used by overload
+// resolution but must not add effects, preconditions or a different origin.
+static bool referenceAdapter(const CallExpr *E) {
+  auto *F = E->getDirectCallee();
+  if (!F || isa<CXXMethodDecl>(F) || E->getNumArgs() != 1 ||
+      F->getNumParams() != 1 || !F->getReturnType()->isReferenceType() ||
+      !isa<DeclRefExpr>(E->getCallee()->IgnoreParenImpCasts()))
+    return false;
+  Contract C;
+  return trustedContract(F, C) && C.From.size() == 1 &&
+         C.From.front().Projections.empty() && C.From.front().Any.isNull() &&
+         !C.From.front().Origin && C.Kills.empty() && C.Separate.empty() &&
+         C.Same.empty() &&
+         F->getASTContext().hasSameUnqualifiedType(
+             E->getType(), F->getParamDecl(0)->getType().getNonReferenceType());
+}
+
+static const ParmVarDecl *forwardedParameter(const Expr *E) {
+  while (true) {
+    E = E->IgnoreParens();
+    if (auto *D = dyn_cast<DeclRefExpr>(E))
+      return dyn_cast<ParmVarDecl>(D->getDecl());
+    if (auto *Cast = dyn_cast<CastExpr>(E)) {
+      if (!isa<ImplicitCastExpr, CXXStaticCastExpr>(Cast) ||
+          Cast->getCastKind() != CK_NoOp || !Cast->isGLValue())
+        return nullptr;
+      E = Cast->getSubExpr();
+    } else if (auto *Call = dyn_cast<CallExpr>(E);
+               Call && referenceAdapter(Call))
+      E = Call->getArg(0);
+    else
+      return nullptr;
+  }
+}
+
+// effects_of projects one already-resolved call. No argument evaluation,
+// default arguments, local cleanups or unmodeled control flow may be hidden.
+static bool projectCall(const FunctionDecl *F, ProjectedCall &Out) {
+  auto *Body = dyn_cast_or_null<CompoundStmt>(F->getBody());
+  if (!Body || Body->size() != 1 ||
+      isa<CXXConstructorDecl, CXXDestructorDecl>(F) ||
+      llvm::any_of(F->parameters(), [](const ParmVarDecl *P) {
+        return !P->getType()->isReferenceType() || handle(P->getType());
+      }))
+    return false;
+  auto *Return = dyn_cast<ReturnStmt>(Body->body_front());
+  auto *E = Return ? Return->getRetValue() : dyn_cast<Expr>(Body->body_front());
+  auto *Call = E ? dyn_cast<CallExpr>(E->IgnoreParens()) : nullptr;
+  auto *Target = Call ? Call->getDirectCallee() : nullptr;
+  if (!Target || Target->isVariadic() || isa<CXXDestructorDecl>(Target) ||
+      Target->getNumParams() != Call->getNumArgs())
+    return false;
+  QualType Result = Target->getReturnType();
+  if ((!Result->isVoidType() && !Result->isReferenceType() &&
+       !Result->isArithmeticType()) ||
+      (Return ? !F->getASTContext().hasSameType(Result, F->getReturnType())
+              : !F->getReturnType()->isVoidType()))
+    return false;
+  auto bind = [&](const Expr *Arg) {
+    auto *P = forwardedParameter(Arg);
+    if (!P || P->getDeclContext() != F)
+      return false;
+    Out.Inputs.push_back(hasReceiver(F) + P->getFunctionScopeIndex());
+    return true;
+  };
+  if (auto *M = dyn_cast<CXXMemberCallExpr>(Call)) {
+    if (!hasReceiver(Target) || cast<CXXMethodDecl>(Target)->isVirtual())
+      return false;
+    auto *Self = M->getImplicitObjectArgument();
+    if (hasReceiver(F) && isa<CXXThisExpr>(Self))
+      Out.Inputs.push_back(0);
+    else if (!bind(Self))
+      return false;
+  } else if (hasReceiver(Target) ||
+             !isa<DeclRefExpr>(Call->getCallee()->IgnoreParenImpCasts()))
+    return false;
+  for (unsigned I = 0; I < Call->getNumArgs(); ++I)
+    if (!Target->getParamDecl(I)->getType()->isReferenceType() ||
+        !bind(Call->getArg(I)))
+      return false;
+  Out.Target = Target;
+  return true;
+}
+
 Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
                      SourceLocation Loc, const CallExpr *Call) {
   Contract Trusted;
@@ -1657,6 +1755,23 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   if (Args.size() != F->getNumParams() + hasReceiver(F)) {
     error(Loc, "unsupported call argument list");
     return {};
+  }
+  if (C.Contextual || (!Call && (C.Rebind || C.Invoke))) {
+    error(Loc, "cannot project a call requiring caller slots");
+    return {};
+  }
+  if (C.Project) {
+    if (Projections.size() >= 32 || llvm::is_contained(Projections, F)) {
+      error(Loc, "recursive lifetime projection");
+      return {};
+    }
+    SmallVector<Value, 4> Bound;
+    for (unsigned I : C.Project->Inputs)
+      Bound.push_back(Args[I]);
+    Projections.push_back(F);
+    Value Result = apply(C.Project->Target, Bound, Loc);
+    Projections.pop_back();
+    return F->getReturnType()->isVoidType() ? Value{} : Result;
   }
   if (C.InvokeOne) {
     invokeOne(*C.InvokeOne, F, Args, Loc);
@@ -2255,6 +2370,17 @@ void Sema::CheckPlaceSetFunctions() {
       Diag(Loc, diag::err_place_set) << "unsupported checked declaration";
       continue;
     }
+    if (A && A->getContract().trim() == "effects_of") {
+      if (!projectCall(F, C.Project.emplace())) {
+        // Unsupported template specializations remain usable by unchecked
+        // callers, but do not acquire a contract.
+        if (!F->isTemplateInstantiation())
+          Diag(Loc, diag::err_place_set) << "expected a single forwarded call";
+        continue;
+      }
+      Specs.try_emplace(First, std::move(C));
+      continue;
+    }
     if (A && (!C.parse(F, F) || C.Trusted)) {
       Diag(Loc, diag::err_place_set) << "invalid lifetime contract";
       continue;
@@ -2309,7 +2435,8 @@ void Sema::CheckPlaceSetFunctions() {
     if (!Checked.insert(First).second)
       continue;
     auto I = Specs.find(First);
-    if (I != Specs.end() && !I->second.Contextual && !I->second.Factory)
+    if (I != Specs.end() && !I->second.Contextual && !I->second.Factory &&
+        !I->second.Project)
       if (auto *Definition = F->getDefinition())
         Checker(*this, Specs, Definition, I->second).run();
   }

@@ -432,6 +432,10 @@ is unavailable.
 
 ### Project a resolved call, not an arbitrary effectful expression
 
+[Step 15](place-sets.md#step-15-project-the-actual-call) implements the
+one-call case as `lifetime_checked(effects_of)`: the expression comes from
+the wrapper's body rather than a second spelling in the attribute.
+
 For a first experiment, `effects_of(fn(args...))` should name the contract of
 one **selected invocation** with a specific receiver, parameter mapping and
 value categories. It neither evaluates the expression nor asserts that a call

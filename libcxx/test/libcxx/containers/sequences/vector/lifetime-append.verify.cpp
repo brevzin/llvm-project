@@ -2,6 +2,7 @@
 // UNSUPPORTED: c++03, c++11, c++14, c++17
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 #if __has_cpp_attribute(_Clang::__owns__)
@@ -69,6 +70,20 @@ void move_temporary() {
   ++v.front().n;
 }
 
+template <class T, class... Args>
+[[clang::lifetime_checked(effects_of)]]
+T& append(std::vector<T>& v, Args&&... args) {
+  return v.emplace_back(std::forward<Args>(args)...);
+}
+
+void forward_pack() {
+  std::vector<Item> v;
+  auto& old   = append(v, 42);
+  auto& fresh = append(v, old); // expected-note {{borrow invalidated here}}
+  ++fresh.n;
+  ++old.n; // expected-error {{use of invalidated borrow}}
+}
+
 void copy_fallback() {
   std::vector<CopyFallback> v;
 #if _LIBCPP_HAS_EXCEPTIONS
@@ -78,6 +93,13 @@ void copy_fallback() {
   v.emplace_back(1); // expected-error {{call to 'CopyFallback' has no verified lifetime contract}}
                      // expected-note@-1 {{while checking relocation from 'CopyFallback &&'}}
 #endif
+}
+
+void unchecked_push() {
+  std::vector<CopyFallback> v;
+  // The new element is always constructed from an rvalue, independently of
+  // whether moving the old ones would fall back to copying.
+  v.push_back(CopyFallback(1)); // expected-error {{call to 'CopyFallback' has no verified lifetime contract}}
 }
 
 void unchecked_move() {
@@ -98,7 +120,7 @@ void other_effect() {
   std::vector<int> source{1};
   int& old = source[0];
   std::vector<Reset> v;
-  v.emplace_back(source); // expected-note {{borrow invalidated here}}
+  append(v, source); // expected-note {{borrow invalidated here}}
   ++old; // expected-error {{use of invalidated borrow}}
 }
 
