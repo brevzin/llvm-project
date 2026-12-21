@@ -4,8 +4,10 @@
 
 This fork now has an **opt-in prototype**, not a verified safe dialect.
 [Run the experiment](#experiment-in-this-fork) · [Comparison with P1179R1](place-sets-vs-p1179.md) ·
-[Pre-implementation reviews](place-sets-review.md). The design below is the
-target; the last section describes the much smaller implemented subset.
+[Pre-implementation reviews](place-sets-review.md) ·
+[Step 10: effect polymorphism investigation](place-sets-effects.md).
+The design below is the target; the experiment section describes the much
+smaller implemented subset.
 
 Let `V` be `std::vector<int>` and `I` its iterator. For a nonempty `V v`,
 I'd like to keep writing this:
@@ -707,6 +709,11 @@ closes a declaration's implicit block in an unbraced `if`, `else`, or loop
 body before the join, increment or next iteration.
 
 ### Open question: virtual dispatch
+
+[Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)
+works through these cases, including a compiler experiment with an abstract
+region for the derived state. This is a design study, not an implementation
+of virtual contract checking.
 
 [Compile-only examples](place-sets-virtual.cpp) preserve the cases below.
 Assume nonempty vectors before taking borrows. Step 9 still accepts
