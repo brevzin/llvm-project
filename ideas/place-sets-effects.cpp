@@ -1,6 +1,6 @@
 // Copyright Jump Trading LLC
 // Step 10. Compile only, never run. Several bodies intentionally dangle.
-// See place-sets-effects.md. Diagnostics are observations of Step 9, not a spec.
+// See place-sets-effects.md. Updated for Step 11.
 // Compile with -std=c++26 -stdlib=libc++ -fsyntax-only -Xclang -verify
 // and -Xclang -verify-ignore-unexpected=note.
 
@@ -10,8 +10,7 @@
 
 using V = std::vector<int>;
 
-namespace target {
-// Ordinary C++ to exhibit the information available to a proposed checker.
+namespace [[clang::lifetime_checked]] target {
 // Neither template instantiation nor overload resolution distinguishes these.
 auto clearer(V& v) { return [&v] { v.clear(); }; }
 
@@ -26,7 +25,7 @@ void one_specialization() {
     auto ca = clearer(a), cb = clearer(b);
     static_assert(std::is_same_v<decltype(ca), decltype(cb)>);
     after(cb, a[0]);  // safe
-    after(ca, a[0]);  // dangling x
+    after(ca, a[0]);  // expected-error {{callback may invalidate a borrow used after invocation}}
 }
 
 void changed_order() {
@@ -36,13 +35,13 @@ void changed_order() {
 } // namespace target
 
 namespace [[clang::lifetime_checked]] baseline {
-// The literal target doesn't work yet. Don't mistake a rejection for a proof.
+// Compare inference with explicit contextual replay.
 template<class F>
-void plain(F fn, int& x) { fn(); ++x; } // expected-error {{unsupported parameter type}}
+void plain(F fn, int& x) { fn(); ++x; }
 
 void plain_control() {
     V a{1}, b{2};
-    plain([&] { b.clear(); }, a[0]); // expected-error {{has no verified lifetime contract}}
+    plain([&] { b.clear(); }, a[0]);
 }
 
 template<class F>
@@ -51,7 +50,7 @@ void replay_ref(F fn, int& x) { fn(); ++x; }
 
 void reference_control() {
     V a{1}, b{2};
-    replay_ref([&] { b.clear(); }, a[0]); // expected-error {{expected a single tracked handle slot}}
+    replay_ref([&] { b.clear(); }, a[0]);
 }
 
 // Change only the form of the borrow to a supported by-value handle.

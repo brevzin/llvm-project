@@ -189,15 +189,16 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -fsyntax-only \
     -Xclang -verify -Xclang -verify-ignore-unexpected=note ideas/place-sets-effects.cpp
 ```
 
-`target` demonstrates ordinary C++ type identity **outside** checking.
-`baseline` checks today's diagnostics and `slot` simulates a virtual bound
+Step 11a moved `target` inside checking. The two calls still instantiate
+**one** specialization. Only `after(ca, a[0])` fails, with a note at `++x`.
+`baseline` compares the three mechanisms and `slot` simulates a virtual bound
 with trusted imports (see §6). Remove both `-Xclang` pairs to see
 them. These are compile-only examples; don't run dangling paths.
 
-| Probe | Step 9 result | What it tells us |
+| Probe | Step 11a result | What it tells us |
 |---|---|---|
-| `plain_control` | rejects disjoint call | `F` is unsupported, not an inferred safety violation |
-| `reference_control` | rejects disjoint call | `contextual` handles reference-to-handle slots, not an ordinary `int&` |
+| `plain_control` | accepts disjoint call | infer the requirement once per specialization |
+| `reference_control` | accepts disjoint call | replay can bind an ordinary `int&` as a loan rather than a handle slot |
 | `replay_safe` / `replay_unsafe` | accepts disjoint and same-owner before, rejects same-owner after | replay with `int*` already demonstrates the target precision |
 | `disjoint`, `alias_not_invalidation`, `overlap` | first two pass, last fails | writing an element and retiring its region differ |
 | `hidden_effect` | rejects use in caller | preserving input doesn't imply preserving output |
@@ -209,8 +210,29 @@ them. These are compile-only examples; don't run dangling paths.
 | `ordered` / `reversed` | accepts / rejects | two callbacks, same operations, different safety |
 | `indirect`, `erased` | reject | representation/contract missing; neither is evidence of a dangling target |
 
-The pointer variants are controls, not a solution to the reference example.
-The same is true of adapting `fn()` to `fn(0)` for `invokes`.
+### Step 11a: what the checker now infers
+
+In a checked scope, a visible void function template with one by-value,
+trivial nullary void lambda can delegate invalidations through its reference
+captures. The checker appends symbolic capture roots to the specialization's
+ordinary inputs. `clearer(a)` and `clearer(b)` supply different bindings for
+that same extra input; copying a closure copies the bindings. A factory must
+return the lambda directly and capture only reference parameters.
+
+For `after`, the summary kills `capture[0].elements` and requires that `x`
+survive that kill. For `before`, the kill is identical but there is no such
+requirement. A definite stale use on one symbolic root still fails in the
+body. A possible conflict between inputs becomes a requirement at the use,
+checked against the actual places at the call or propagated through another
+inferred specialization. The caller applies the kills even if there were no
+requirements. Inference never retries a failure by replaying the algorithm.
+The explicit `contextual` control does replay, now including scalar references.
+
+This is a conservative subset, not the full model below. Kills accumulate
+across branches, so mutually exclusive paths and fresh loans through another
+input can produce unnecessary requirements. Loops, recursion, captured handle
+slots, nontrivial closure lifecycles and inferred writebacks are outside it.
+Ordinary and explicitly contracted functions still have to cover their effects.
 
 [`Checker::call`](../clang/lib/Sema/SemaPlaceSets.cpp#L1039) applies an abstract
 callback effect inside the algorithm: except for the protected sequence, other

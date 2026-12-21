@@ -13,6 +13,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include <map>
+#include <vector>
 
 using namespace clang;
 
@@ -189,13 +190,90 @@ struct Path {
   // A terminal .any names a subtree, even if its root type is incomplete.
   QualType Any;
 };
+
+// For a visible specialization, append the closure's reference captures to
+// its formal inputs. The *places* filling those inputs vary from call to call.
+struct Inference {
+  unsigned Callable;
+  SmallVector<const VarDecl *, 2> Captures;
+  enum { Pending, Computing, Complete, Invalid } Status = Pending;
+  struct Requirement {
+    Path Kill, Use;
+    SourceLocation Where;
+  };
+  SmallVector<Requirement, 2> Requires;
+};
+
+// Capturing a handle slot by reference requires tracking possible writebacks,
+// not just taking a snapshot of its current target. Leave that to contextual.
+const VarDecl *captureRoot(const LambdaCapture &Capture) {
+  if (Capture.getCaptureKind() != LCK_ByRef || !Capture.capturesVariable())
+    return nullptr;
+  auto *V = dyn_cast<VarDecl>(Capture.getCapturedVar());
+  if (!V || V->isInitCapture() || !V->hasLocalStorage())
+    return nullptr;
+  QualType T = V->getType().getNonReferenceType();
+  return T->isArithmeticType() || region(T) ? V : nullptr;
+}
+
 struct Contract {
   SmallVector<Path, 2> From, Kills;
+  const LambdaExpr *Factory = nullptr;
+  std::optional<Inference> Infer;
   SmallVector<std::pair<Path, Path>, 1> Separate, Same;
   bool Trusted = false;
   bool Contextual = false;
   bool External = false;
   std::optional<std::pair<Path, Path>> Rebind, Invoke;
+
+  // Only deduce a closure result when the entire body is its construction
+  // from incoming references. Never let a reference to a local escape.
+  bool closureFactory(const FunctionDecl *F) {
+    auto *Body = dyn_cast_or_null<CompoundStmt>(F->getBody());
+    if (!Body || Body->size() != 1 || isa<CXXMethodDecl>(F))
+      return false;
+    auto *R = dyn_cast<ReturnStmt>(Body->body_front());
+    auto *L = R ? dyn_cast_or_null<LambdaExpr>(R->getRetValue()) : nullptr;
+    if (!L || F->getReturnType()->isReferenceType() ||
+        llvm::any_of(F->parameters(), [](const ParmVarDecl *P) {
+          return !P->getType()->isReferenceType();
+        }))
+      return false;
+    for (auto &C : L->captures()) {
+      auto *P = dyn_cast_or_null<ParmVarDecl>(captureRoot(C));
+      if (!P || P->getDeclContext() != F)
+        return false;
+    }
+    Factory = L;
+    return true;
+  }
+
+  bool deduce(const FunctionDecl *F) {
+    if (!F->isTemplateInstantiation() || isa<CXXMethodDecl>(F) ||
+        !F->getReturnType()->isVoidType())
+      return false;
+    for (unsigned I = 0; I < F->getNumParams(); ++I) {
+      QualType T = F->getParamDecl(I)->getType();
+      auto *D = record(T);
+      if (!D || !D->isLambda())
+        continue;
+      if (Infer || T->isReferenceType() || D->isGenericLambda() ||
+          !D->isTriviallyCopyable() || !D->hasTrivialDestructor())
+        return false;
+      auto *Op = D->getLambdaCallOperator();
+      if (Op->getNumParams() || !Op->getReturnType()->isVoidType())
+        return false;
+      Infer.emplace();
+      Infer->Callable = I;
+      for (auto &Capture : D->captures()) {
+        auto *V = captureRoot(Capture);
+        if (!V)
+          return false;
+        Infer->Captures.push_back(V);
+      }
+    }
+    return Infer.has_value();
+  }
 
   // A reference to the slot (prefix increment) and a borrow of its target
   // (dereference) must never be interchangeable.
@@ -470,12 +548,18 @@ struct Value {
   const VarDecl *Selection = nullptr;
   SourceLocation Dead;
   const LambdaExpr *Callback = nullptr;
+  std::vector<Value> Captures;
+
+  void capture(const Value &V) {
+    Captures.push_back(V);
+    Sources.append(V.Sources.begin(), V.Sources.end());
+  }
 
   Value() = default;
   explicit Value(Place P) : Sources{P} {}
   bool operator==(const Value &V) const {
     return Sources == V.Sources && Selection == V.Selection && Dead == V.Dead &&
-           Callback == V.Callback;
+           Callback == V.Callback && Captures == V.Captures;
   }
   bool hasUniquePath() const {
     return Sources.size() == 1 && Sources.front().identifiesSequence();
@@ -558,9 +642,9 @@ bool localDestruction(QualType T, const Contracts &Specs,
 
 class Checker {
   Sema &S;
-  const Contracts &Specs;
+  Contracts &Specs;
   const FunctionDecl *Function;
-  const Contract &Spec;
+  Contract &Spec;
   SmallVector<Value, 4> Inputs;
   State Slots;
   // A reference to an iterator designates the slot, not a copy of the loan.
@@ -583,10 +667,29 @@ class Checker {
     error(E->getBeginLoc(), Twine("unsupported ") + E->getStmtClassName());
     return {};
   }
+  Path inputPath(const Place &P, SourceLocation Loc) {
+    for (unsigned I = 0; I < Inputs.size(); ++I)
+      if (P.sameRoot(Inputs[I].Sources.front()) && !P.Any)
+        return {I, false, P.Path};
+    error(Loc, "cannot express a dependent lifetime requirement");
+    return {0};
+  }
+
   void use(const Value &V, SourceLocation Loc) {
     if (V.Dead.isValid() && !Failed) {
       error(Loc, "use of invalidated borrow");
       S.Diag(V.Dead, diag::note_place_set) << "borrow invalidated here";
+    }
+    if (!Spec.Infer || Failed)
+      return;
+    // A cross-input conflict depends on the caller. Record it only if the
+    // loan is actually used *after* the possible invalidation. Definite kills
+    // of that very input have already been checked by the ordinary dataflow.
+    for (const Path &K : Spec.Kills) {
+      Place Dead = bind(K, Inputs).Sources.front();
+      for (const Place &P : V.Sources)
+        if (!Dead.sameRoot(P) && overlaps(Dead, P))
+          Spec.Infer->Requires.push_back({K, inputPath(P, Loc), Loc});
     }
   }
   static Value bind(const Path &P, ArrayRef<Value> Args) {
@@ -689,6 +792,15 @@ class Checker {
     for (const Place &K : V.Sources) {
       bool OwnCleanup =
           isa<CXXDestructorDecl>(Function) && K.Receiver && !K.Incoming;
+      if (Spec.Infer && K.external() && !Failed) {
+        Path P = inputPath(K, Loc);
+        if (P.Param < Function->getNumParams()) {
+          error(Loc, "only delegated invalidations can be inferred");
+          return;
+        }
+        P.Destroys = Effect.Destroys;
+        Spec.Kills.push_back(P);
+      }
       if (K.external() && !OwnCleanup && !covered(K, Spec.Kills, NeedsDestroy))
         error(Loc,
               NeedsDestroy
@@ -701,7 +813,7 @@ class Checker {
           // Killing an interior spares its own ancestor, but a different
           // parameter might itself refer to an object in that interior.
           if (K.retires(P, Effect.Destroys) ||
-              (!K.sameRoot(P) && overlaps(K, P))) {
+              (!Spec.Infer && !K.sameRoot(P) && overlaps(K, P))) {
             Loan.Dead = Loc;
             break;
           }
@@ -765,7 +877,7 @@ class Checker {
   Value apply(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc,
               const CallExpr *Call = nullptr);
   void applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
-                     const LambdaExpr *L, Value Protected);
+                     const Value &Closure, Value Protected);
   void checkExit(SourceLocation Loc) {
     if (!Spec.Rebind || Failed)
       return;
@@ -787,13 +899,21 @@ class Checker {
     return FallsThrough;
   }
   void contextual(const FunctionDecl *F, const CallExpr *E,
-                  ArrayRef<Value> Args);
+                  ArrayRef<Value> Args, const Value *Closure = nullptr);
 
 public:
-  Checker(Sema &S, const Contracts &Specs, const FunctionDecl *F,
-          const Contract &C)
+  Checker(Sema &S, Contracts &Specs, const FunctionDecl *F, Contract &C)
       : S(S), Specs(Specs), Function(F), Spec(C) {}
   void run() {
+    if (Spec.Infer) {
+      if (Spec.Infer->Status != Inference::Pending)
+        return;
+      Spec.Infer->Status = Inference::Computing;
+    }
+    llvm::scope_exit Finish([&] {
+      if (Spec.Infer)
+        Spec.Infer->Status = Failed ? Inference::Invalid : Inference::Complete;
+    });
     if (hasReceiver(Function)) {
       Place Self;
       Self.Receiver = true;
@@ -808,6 +928,17 @@ public:
       Inputs.emplace_back(Root);
       if (Root.Incoming || P->getType()->isReferenceType())
         Slots[{P, nullptr}] = Inputs.back();
+    }
+    if (Spec.Infer) {
+      Value Closure;
+      for (auto *V : Spec.Infer->Captures) {
+        Place Capture{V};
+        Capture.Incoming = true;
+        Inputs.emplace_back(Capture);
+        Slots[{V, nullptr}] = Inputs.back();
+        Closure.capture(Inputs.back());
+      }
+      Slots[{Function->getParamDecl(Spec.Infer->Callable), nullptr}] = Closure;
     }
     if (auto *Ctor = dyn_cast<CXXConstructorDecl>(Function)) {
       // Constructor initializers execute outside the CompoundStmt. The new
@@ -901,7 +1032,7 @@ Value Checker::eval(const Expr *E) {
   }
   if (auto *M = dyn_cast<MaterializeTemporaryExpr>(E)) {
     Value V = eval(M->getSubExpr());
-    if (handle(M->getType()))
+    if (handle(M->getType()) || V.Callback)
       return V;
     return Value(Place{dyn_cast_or_null<VarDecl>(M->getExtendingDecl()), M});
   }
@@ -940,7 +1071,7 @@ Value Checker::eval(const Expr *E) {
     const auto *Ctor = C->getConstructor();
     if (Ctor->isTrivial()) {
       if (Ctor->isCopyOrMoveConstructor() && C->getNumArgs() == 1 &&
-          handle(C->getType()))
+          (handle(C->getType()) || Ctor->getParent()->isLambda()))
         return eval(C->getArg(0));
       if (!C->getNumArgs() && canDestroy(C->getType()))
         return {};
@@ -977,7 +1108,7 @@ Value Checker::eval(const Expr *E) {
     unsigned Before = Mutations;
     Value Result = eval(C->getTrueExpr());
     Value Other = eval(C->getFalseExpr());
-    if (Before != Mutations ||
+    if (Result.Callback || Other.Callback || Before != Mutations ||
         ((C->isGLValue() || handle(C->getType())) &&
          (Result.Sources.empty() || Other.Sources.empty())))
       return unsupported(E);
@@ -990,6 +1121,10 @@ Value Checker::eval(const Expr *E) {
         return unsupported(E);
     Value V;
     V.Callback = L;
+    if (llvm::all_of(L->captures(),
+                     [](const auto &C) { return captureRoot(C); }))
+      for (auto *Init : L->capture_inits())
+        V.capture(eval(Init));
     return V;
   }
   if (auto *C = dyn_cast<CallExpr>(E))
@@ -1071,6 +1206,16 @@ Value Checker::call(const CallExpr *E) {
   if (Before != Mutations)
     return unsupported(E);
 
+  if (Spec.Infer && Op && Op->getOperator() == OO_Call && Args.size() == 1 &&
+      slot(Op->getArg(0)).first ==
+          Function->getParamDecl(Spec.Infer->Callable)) {
+    if (!F->hasBody() || !Calls.empty())
+      return unsupported(E);
+    Calls.push_back(Loc);
+    statement(F->getBody());
+    Calls.pop_back();
+    return {};
+  }
   if (Spec.Invoke && Op && Op->getOperator() == OO_Call && !Args.empty() &&
       slot(Op->getArg(0)).first ==
           Function->getParamDecl(Spec.Invoke->first.Param)) {
@@ -1086,7 +1231,7 @@ Value Checker::call(const CallExpr *E) {
   }
   if (Op && Op->getOperator() == OO_Call && !Args.empty() &&
       Args.front().Callback && Args.front().Callback->getCallOperator() == F) {
-    contextual(F, E, ArrayRef<Value>(Args).drop_front());
+    contextual(F, E, ArrayRef<Value>(Args).drop_front(), &Args.front());
     return {};
   }
   auto *Pattern = F->getTemplateInstantiationPattern();
@@ -1134,10 +1279,64 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
                    "' has no verified lifetime contract");
     return {};
   }
-  const Contract &C = I == Specs.end() ? Trusted : I->second;
+  Contract &C = I == Specs.end() ? Trusted : I->second;
   if (Args.size() != F->getNumParams() + hasReceiver(F)) {
     error(Loc, "unsupported call argument list");
     return {};
+  }
+  if (C.Factory) {
+    Value Closure;
+    Closure.Callback = C.Factory;
+    for (auto &Capture : C.Factory->captures()) {
+      auto *P = cast<ParmVarDecl>(Capture.getCapturedVar());
+      const Value &V = Args[P->getFunctionScopeIndex()];
+      if (V.Sources.empty()) {
+        error(Loc, "cannot establish capture origin");
+        return {};
+      }
+      Closure.capture(V);
+    }
+    return Closure;
+  }
+  SmallVector<Value, 4> Actuals;
+  if (C.Infer) {
+    if (C.Infer->Status == Inference::Pending)
+      Checker(S, Specs, F, C).run();
+    if (C.Infer->Status != Inference::Complete) {
+      error(Loc, "recursive or invalid inferred lifetime contract");
+      return {};
+    }
+    const auto &Env = Args[C.Infer->Callable].Captures;
+    if (Env.size() != C.Infer->Captures.size() ||
+        llvm::any_of(Env, [](const Value &V) { return V.Sources.empty(); })) {
+      error(Loc, "unknown closure environment");
+      return {};
+    }
+    Actuals.append(Args.begin(), Args.end());
+    Actuals.append(Env.begin(), Env.end());
+    Args = Actuals;
+    for (const auto &R : C.Infer->Requires) {
+      Value Kills = bind(R.Kill, Args), Uses = bind(R.Use, Args);
+      if (Kills.Sources.empty() || Uses.Sources.empty()) {
+        error(Loc, "cannot establish callback argument origin");
+        return {};
+      }
+      for (const Place &K : Kills.Sources)
+        for (const Place &P : Uses.Sources) {
+          if (K.sameRoot(P) ? !K.retires(P, R.Kill.Destroys) : !overlaps(K, P))
+            continue;
+          if (Spec.Infer && !K.sameRoot(P)) {
+            auto Kill = inputPath(K, Loc);
+            Kill.Destroys = R.Kill.Destroys;
+            Spec.Infer->Requires.push_back({Kill, inputPath(P, Loc), R.Where});
+            continue;
+          }
+          error(Loc, "callback may invalidate a borrow used after invocation");
+          S.Diag(R.Where, diag::note_place_set)
+              << "borrow must survive the callback for this use";
+          return {};
+        }
+    }
   }
   for (const auto &[X, Y] : C.Separate) {
     Value A = bind(X, Args), B = bind(Y, Args);
@@ -1165,8 +1364,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     store(Call->getArg(C.Rebind->first.Param), bind(C.Rebind->second, Args));
   if (C.Invoke && Call)
     applyCallback(Call, F->getParamDecl(C.Invoke->first.Param),
-                  Args[C.Invoke->first.Param].Callback,
-                  bind(C.Invoke->second, Args));
+                  Args[C.Invoke->first.Param], bind(C.Invoke->second, Args));
   Value Result;
   for (const Path &P : C.From) {
     Value V = bindResult(P, Args, F->getReturnType());
@@ -1185,7 +1383,8 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
 // A call may run the callback zero or more times. Evaluate its effects in the
 // caller, where captures are bound, and keep a witness to test disjointness.
 void Checker::applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
-                            const LambdaExpr *L, Value Protected) {
+                            const Value &Closure, Value Protected) {
+  const auto *L = Closure.Callback;
   SourceLocation Loc = Call->getExprLoc();
   if (!L || !Calls.empty() || Protected.Sources.empty() ||
       L->isGenericLambda()) {
@@ -1210,7 +1409,7 @@ void Checker::applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
   llvm::scope_exit Exit([&] { Slots.erase(Witness); });
   for (unsigned N = 0; N != 64 && !Failed; ++N) {
     State Before = Slots;
-    contextual(Op, Call, {Value{}});
+    contextual(Op, Call, {Value{}}, &Closure);
     if (auto Kill = Slots.at(Witness).Dead; Kill.isValid() && !Failed) {
       error(Loc, "callback may invalidate the protected sequence");
       S.Diag(Kill, diag::note_place_set) << "borrow invalidated here";
@@ -1229,7 +1428,7 @@ void Checker::applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
 // and lambda captures designate the caller's slots. Kills must reach both the
 // next iteration of the algorithm and the caller's continuation.
 void Checker::contextual(const FunctionDecl *F, const CallExpr *E,
-                         ArrayRef<Value> Args) {
+                         ArrayRef<Value> Args, const Value *Closure) {
   SourceLocation Loc = E->getExprLoc();
   if (!F->hasBody() || !F->getReturnType()->isVoidType() || Calls.size() >= 2 ||
       F->getNumParams() != Args.size() || E->getNumArgs() < Args.size()) {
@@ -1244,7 +1443,10 @@ void Checker::contextual(const FunctionDecl *F, const CallExpr *E,
       error(Loc, "recursive contextual call");
       return;
     }
-    if (T->isReferenceType()) {
+    if (T->isReferenceType() && T.getNonReferenceType()->isArithmeticType() &&
+        !Args[I].Sources.empty()) {
+      Slots[{P, nullptr}] = Args[I];
+    } else if (T->isReferenceType()) {
       Slot D = slot(E->getArg(I + Offset));
       if (!supportedHandle(T) || !D.first || !Slots.count(D)) {
         error(Loc, "expected a single tracked handle slot");
@@ -1258,9 +1460,21 @@ void Checker::contextual(const FunctionDecl *F, const CallExpr *E,
       return;
     }
   }
+  // A returned lambda's lexical parameters are not in the caller's frame.
+  SmallVector<Slot, 2> Bound;
+  if (Closure && !Closure->Captures.empty()) {
+    unsigned I = 0;
+    for (auto &C : Closure->Callback->captures()) {
+      Slot Key{captureRoot(C), nullptr};
+      if (Slots.try_emplace(Key, Closure->Captures[I++]).second)
+        Bound.push_back(Key);
+    }
+  }
   Calls.push_back(Loc);
   statement(F->getBody());
   Calls.pop_back();
+  for (auto Key : Bound)
+    Slots.erase(Key);
   for (auto *P : F->parameters()) {
     Slots.erase({P, nullptr});
     Aliases.erase(P);
@@ -1370,7 +1584,12 @@ void Checker::declare(const VarDecl *D) {
     return;
   }
   Value V = eval(D->getInit());
-  if (T->isReferenceType() || handle(T)) {
+  if (V.Callback && !T->isReferenceType() &&
+      record(T) == V.Callback->getLambdaClass()) {
+    if (V.Captures.size() != V.Callback->capture_size())
+      error(D->getLocation(), "unsupported stored capture");
+    Slots[{D, nullptr}] = V;
+  } else if (T->isReferenceType() || handle(T)) {
     if (V.Sources.empty())
       error(D->getLocation(), "cannot establish borrow origin");
     // A declaration inside a loop or a contextual callee may execute again
@@ -1424,7 +1643,7 @@ bool Checker::statement(const Stmt *St) {
     for (auto *D : DS->decls()) {
       if (auto *V = dyn_cast<VarDecl>(D))
         declare(V);
-      else
+      else if (!isa<StaticAssertDecl>(D))
         unsupported(DS);
     }
     return true;
@@ -1466,6 +1685,11 @@ bool Checker::statement(const Stmt *St) {
     return Then || Else;
   }
   if (isa<WhileStmt, ForStmt, CXXForRangeStmt>(St)) {
+    if (Spec.Infer) {
+      error(St->getBeginLoc(),
+            "inferred callback loops require an explicit contract");
+      return false;
+    }
     const Expr *Cond, *Inc = nullptr;
     const Stmt *Body, *LoopVar = nullptr;
     SmallVector<const Stmt *, 4> Init;
@@ -1591,13 +1815,20 @@ void Sema::CheckPlaceSetFunctions() {
           << "checked function requires a definition";
       continue;
     }
+    if (!A && C.closureFactory(F)) {
+      Specs.try_emplace(First, std::move(C));
+      continue;
+    }
+    if (!A && !C.deduce(F))
+      C.Infer.reset();
     if (!C.Contextual) {
       C.defaultResult(F);
       auto T = F->getReturnType();
       bool Borrow = Ctor || T->isReferenceType() || handle(T);
       bool SelfRef = C.returnsSelf(F);
       if (llvm::any_of(F->parameters(), [&](const ParmVarDecl *P) {
-            if (C.Invoke && F->getParamDecl(C.Invoke->first.Param) == P)
+            if ((C.Invoke && F->getParamDecl(C.Invoke->first.Param) == P) ||
+                (C.Infer && F->getParamDecl(C.Infer->Callable) == P))
               return false;
             QualType T = P->getType();
             return handle(T) ? !supportedHandle(T)
@@ -1625,7 +1856,7 @@ void Sema::CheckPlaceSetFunctions() {
     if (!Checked.insert(First).second)
       continue;
     auto I = Specs.find(First);
-    if (I != Specs.end() && !I->second.Contextual)
+    if (I != Specs.end() && !I->second.Contextual && !I->second.Factory)
       if (auto *Definition = F->getDefinition())
         Checker(*this, Specs, Definition, I->second).run();
   }
