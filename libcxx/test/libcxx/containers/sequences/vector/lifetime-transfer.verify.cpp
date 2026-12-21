@@ -61,6 +61,57 @@ void swap_both() {
   ++x; // expected-error {{use of invalidated borrow}}
 }
 
+void maybe_move(V& a, V& b, bool c) {
+  if (c)
+    b = std::move(a);
+}
+
+void old_owner(bool c) {
+  V a{1}, b{2};
+  int& x = a[0];
+  maybe_move(a, b, c);
+  ++x;
+  a.clear(); // expected-note {{borrow invalidated here}}
+  ++x; // expected-error {{use of invalidated borrow}}
+}
+
+void new_owner(bool c) {
+  V a{1}, b{2};
+  int& x = a[0];
+  maybe_move(a, b, c);
+  ++x;
+  b.clear(); // expected-note {{borrow invalidated here}}
+  ++x; // expected-error {{use of invalidated borrow}}
+}
+
+void previous_destination(bool c) {
+  V a{1}, b{2};
+  int& y = b[0];
+  maybe_move(a, b, c); // expected-note {{borrow invalidated here}}
+  ++y; // expected-error {{use of invalidated borrow}}
+}
+
+void selected_destination(bool c) {
+  V a{1}, b, d;
+  int& x = a[0];
+  V& target = c ? b : d;
+  target = std::move(a);
+  a.clear();
+  ++x;
+  d.clear(); // expected-note {{borrow invalidated here}}
+  ++x; // expected-error {{use of invalidated borrow}}
+}
+
+void selected_source(bool c) {
+  V a{1}, b{2}, d;
+  int& x = a[0];
+  V& source = c ? a : b;
+  d = std::move(source);
+  ++x;
+  a.clear(); // expected-note {{borrow invalidated here}}
+  ++x; // expected-error {{use of invalidated borrow}}
+}
+
 void self_move() {
   V a{1};
   auto& ref = a;

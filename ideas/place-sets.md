@@ -1073,10 +1073,9 @@ b.clear();
 ++x;       // error
 ```
 
-Precise transfer initially requires individually identified local owners.
-An ordinary summary crossing a function boundary can't yet express a transfer,
-so the checker can instead publish deep invalidations. Likewise when moving
-one unknown member of a collection, it must not silently move all siblings.
+Step 18 initially required individually identified local owners. Step 20
+adds conditional and cross-function flows. When moving one unknown member of
+a collection, the checker still must not silently move all siblings.
 See the [generic tests](../clang/test/SemaCXX/lifetime-place-transfer.cpp)
 and [libc++ tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-transfer.verify.cpp).
 
@@ -1121,6 +1120,49 @@ array-to-pointer decay. A trusted cleanup of opaque storage (such as a string's
 union) covers the representation but not arbitrary owned element destructors.
 See the [nested tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-nested.verify.cpp)
 and [copy-vs-transfer control](../clang/test/SemaCXX/lifetime-place-relocate-owner.cpp).
+
+### Step 20: where can the allocation be now?
+
+```cpp
+void maybe_move(V& a, V& b, bool c) {
+    if (c) b = std::move(a);
+}
+// -Rlifetime-contract:
+// destroys(b.elements), disjoint(a, b),
+// storage(a.elements -> a.elements | b.elements)
+```
+
+The name on the left describes the **entry allocation**. The names on the
+right describe possible owners at normal exit. `storage` is inspection
+notation, not an annotation. The old contents of `b` might have been
+destroyed, while `a`'s old allocation survives on both paths. A caller can
+still use `int& x = a[0]` after `maybe_move(a, b, c)`. Clearing either
+possible owner before using `x` again is rejected. If both arms transfer to
+different destinations, clearing `a` is safe instead.
+
+The checker puts a representative loan for each input region in the same
+state as ordinary loans. It follows moves, swaps, joins and loop back edges.
+At every exit we ask whether the loan died, is about to die with a local, or
+is held by an input owner. This distinguishes `b = std::move(a); a.clear();`
+from `b = std::move(a); b.clear();` without exporting the operation sequence.
+The former doesn't destroy `a`'s entry allocation; the latter does. A swap
+written with three moves through a local also yields a simultaneous exchange.
+
+The exported form is limited to inferred void functions taking mutable
+references to independent owners of one separately allocated arithmetic
+region and optional arithmetic values. The checker infers pairwise separation
+for these inputs when tracking a transfer. Other interfaces conservatively
+invalidate loans at the boundary. Alternatives are **not correlated** with
+later tests of `c`. A selected source or destination can itself have multiple
+possible places; over 64 pairs the checker falls back to invalidation.
+
+A trusted `one_of` contract may also choose a transfer or ordinary kills,
+for example when a runtime allocator policy decides whether to steal a
+buffer. If one arm can destroy the source, its loans don't survive the join.
+This is tested with a [header-free policy](../clang/test/SemaCXX/lifetime-place-conditional-transfer.cpp),
+not a claim to support arbitrary allocator hooks. The [vector tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-transfer.verify.cpp)
+exercise default-allocator moves. There is still no proof of bounds, the
+current capacity or the validity of a saved past-the-end iterator.
 
 ### Open question: virtual dispatch
 

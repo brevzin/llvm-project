@@ -255,6 +255,11 @@ struct Inference {
     bool Callback;
   };
   SmallVector<Requirement, 2> Requires;
+  struct Flow {
+    Path Before;
+    SmallVector<Path, 2> After;
+  };
+  SmallVector<Flow, 0> Flows;
 };
 
 // Capturing a handle slot by reference requires tracking possible writebacks,
@@ -282,15 +287,15 @@ struct Effects {
   SmallVector<Path, 2> Kills;
   const LifetimeOwnsAttr *Construct = nullptr;
   const LifetimeOwnsAttr *Assign = nullptr;
-};
-
-struct Contract : Effects {
-  SmallVector<Path, 2> From;
   struct Transfer {
     Path Source, Target;
     bool Exchange;
   };
   std::optional<Transfer> Storage;
+};
+
+struct Contract : Effects {
+  SmallVector<Path, 2> From;
   SmallVector<Effects, 0> Outcomes;
   std::optional<ProjectedCall> Project;
   const LambdaExpr *Factory = nullptr;
@@ -567,6 +572,35 @@ struct Contract : Effects {
       return F->getParamDecl(C.Base.Param)->getType()->isLValueReferenceType();
     }
     auto operation = [&](Effects &Arm, StringRef Op) {
+      if (Arm.Storage)
+        return false;
+      if (Op == "transfers" || Op == "exchanges") {
+        // A transfer occupies a whole outcome. For a constructor, `this`
+        // names the object being initialized rather than a formal input.
+        if (!Trusted || Arm.Construct || Arm.Assign || !Arm.Kills.empty() ||
+            F->getNumParams() != 1 ||
+            (!Offset && (!isa<CXXConstructorDecl>(F) || Op == "exchanges")))
+          return false;
+        auto &Move = Arm.Storage.emplace();
+        Move.Exchange = Op == "exchanges";
+        if (!path(Move.Source) || Move.Source.Param != Offset || !take(",") ||
+            word() != "this" || !path(Move.Target, Construction) ||
+            Move.Source.Projections.size() != 1 ||
+            Move.Target.Projections.size() != 1 || !Move.Source.Any.isNull() ||
+            !Move.Target.Any.isNull())
+          return false;
+        auto *Src = typedRegion(Move.Source.Projections);
+        auto *Dst = typedRegion(Move.Target.Projections);
+        QualType Arg = F->getParamDecl(0)->getType();
+        if (!Src || !Dst || !Src->getLayout() || !Dst->getLayout() ||
+            !Arg->isReferenceType() ||
+            Arg.getNonReferenceType().isConstQualified() ||
+            !F->getASTContext().hasSameType(Src->getElement(),
+                                            Dst->getElement()))
+          return false;
+        Move.Source.Destroys = Move.Target.Destroys = true;
+        return true;
+      }
       if (Op == "constructs" || Op == "assigns") {
         Path P;
         if (!Trusted || Relocated || Arm.Construct || Arm.Assign ||
@@ -643,31 +677,7 @@ struct Contract : Effects {
       StringRef Op = word();
       if (!take(Op) || !take("("))
         return false;
-      if (Op == "transfers" || Op == "exchanges") {
-        // The constructor's `this` names the object being initialized, not
-        // an input. Never infer transfer just from an rvalue reference.
-        if (!Trusted || Storage || F->getNumParams() != 1 ||
-            (!Offset && (!isa<CXXConstructorDecl>(F) || Op == "exchanges")))
-          return false;
-        auto &Move = Storage.emplace();
-        Move.Exchange = Op == "exchanges";
-        if (!path(Move.Source) || Move.Source.Param != Offset || !take(",") ||
-            word() != "this" || !path(Move.Target, Construction) ||
-            Move.Source.Projections.size() != 1 ||
-            Move.Target.Projections.size() != 1 || !Move.Source.Any.isNull() ||
-            !Move.Target.Any.isNull())
-          return false;
-        auto *Src = typedRegion(Move.Source.Projections);
-        auto *Dst = typedRegion(Move.Target.Projections);
-        QualType Arg = F->getParamDecl(0)->getType();
-        if (!Src || !Dst || !Src->getLayout() || !Dst->getLayout() ||
-            !Arg->isReferenceType() ||
-            Arg.getNonReferenceType().isConstQualified() ||
-            !F->getASTContext().hasSameType(Src->getElement(),
-                                            Dst->getElement()))
-          return false;
-        Move.Source.Destroys = Move.Target.Destroys = true;
-      } else if (Op == "one_of") {
+      if (Op == "one_of") {
         if (!Trusted || !Offset || !Outcomes.empty())
           return false;
         do {
@@ -759,9 +769,8 @@ struct Contract : Effects {
         return false;
     } while (take(","));
     return Text.empty() && (!ForwardPack || Construct) &&
-           (!Storage || Outcomes.empty()) &&
-           ((!Storage && Outcomes.empty()) ||
-            (!Construct && !Assign && Kills.empty())) &&
+           (Outcomes.empty() ||
+            (!Storage && !Construct && !Assign && Kills.empty())) &&
            (!Relocated || (!Storage && !Assign && Outcomes.empty())) &&
            (!(Rebind || Invoke || Relocated) || Kills.empty());
   }
@@ -834,6 +843,11 @@ struct Conflict {
   }
 };
 
+struct StorageFlow {
+  Place Before;
+  SmallVector<Place, 2> After;
+};
+
 struct Value {
   SmallVector<Place, 2> Sources;
   std::vector<Conflict> Conflicts;
@@ -872,33 +886,42 @@ struct Value {
     for (const auto &C : V.Conflicts)
       if (!llvm::is_contained(Conflicts, C))
         Conflicts.push_back(C);
+    for (unsigned I = 0; I < Captures.size(); ++I)
+      Captures[I].merge(V.Captures[I]);
     if (!Dead.isValid())
       Dead = V.Dead;
   }
-  // A live allocation is named by its current owner. Change that name on
-  // all outstanding loans simultaneously; the old owner can then acquire
-  // fresh storage without reviving a loan or acquiring one of these aliases.
-  void transfer(const Place &Src, const Place &Dst, bool Exchange,
-                SourceLocation Loc) {
+  // Read all old identities before changing any of them. A conditional
+  // transfer can give a single allocation several possible current owners.
+  void transfer(ArrayRef<StorageFlow> Flows, SourceLocation Loc) {
     if (Dead.isValid())
       return;
-    for (Place &P : Sources) {
-      if (P.Any && (P.contains(Src) || (Exchange && P.contains(Dst)))) {
-        Dead = Loc; // A wildcard can straddle the ownership boundary.
-        return;
+    SmallVector<Place, 2> Next;
+    for (const Place &P : Sources) {
+      bool Moved = false;
+      for (const auto &Flow : Flows) {
+        if (P.Any && P.contains(Flow.Before)) {
+          Dead = Loc; // The wildcard may straddle the ownership boundary.
+          return;
+        }
+        if (!Flow.Before.contains(P))
+          continue;
+        Moved = true;
+        Selection = nullptr;
+        for (Place To : Flow.After) {
+          To.Path.append(P.Path.begin() + Flow.Before.Path.size(),
+                         P.Path.end());
+          To.Any = P.Any;
+          if (!llvm::is_contained(Next, To))
+            Next.push_back(std::move(To));
+        }
       }
-      bool Forward = Src.contains(P);
-      if (!Forward && !(Exchange && Dst.contains(P)))
-        continue;
-      const auto &From = Forward ? Src : Dst;
-      Place To = Forward ? Dst : Src;
-      To.Path.append(P.Path.begin() + From.Path.size(), P.Path.end());
-      To.Any = P.Any;
-      P = std::move(To);
-      Selection = nullptr;
+      if (!Moved && !llvm::is_contained(Next, P))
+        Next.push_back(P);
     }
-    for (Value &Capture : Captures)
-      Capture.transfer(Src, Dst, Exchange, Loc);
+    Sources = std::move(Next);
+    for (auto &Capture : Captures)
+      Capture.transfer(Flows, Loc);
   }
   Value project(ArrayRef<Projection> R, bool Any = false) const {
     Value Result = *this;
@@ -915,7 +938,10 @@ struct Value {
 
 // The state of a local borrow aggregate is the product of its field states.
 // A slot is storage holding a handle; a Place is what the handle refers to.
-using Slot = std::pair<const VarDecl *, const FieldDecl *>;
+// The owning attribute, unlike a field, denotes an entry-allocation witness.
+using Slot =
+    std::pair<const VarDecl *,
+              llvm::PointerUnion<const FieldDecl *, const LifetimeOwnsAttr *>>;
 using State = std::map<Slot, Value>;
 static void join(State &Into, const State &Other);
 using Contracts = llvm::DenseMap<const FunctionDecl *, Contract>;
@@ -970,6 +996,17 @@ class Checker {
   Contract &Spec;
   SmallVector<Value, 4> Inputs;
   State Slots;
+  struct Witness {
+    Slot Key;
+    Inference::Flow Flow;
+    bool Lost = false;
+  };
+  SmallVector<Witness, 0> Witnesses;
+  bool MovedInput = false;
+  void trackStorage();
+  void finishStorage();
+  bool trackable(const Place &P) const;
+  void renameStorage(ArrayRef<StorageFlow> Flows, SourceLocation Loc);
   // A reference to an iterator designates the slot, not a copy of the loan.
   llvm::DenseMap<const VarDecl *, Slot> Aliases;
   bool Failed = false;
@@ -1151,13 +1188,18 @@ class Checker {
   void delegate(const CXXMethodDecl *Method, const Value *Site,
                 ArrayRef<Value> Args, SourceLocation Loc);
   void applyEffects(const Effects &E, const FunctionDecl *F,
-                    ArrayRef<Value> Args, SourceLocation Loc);
+                    ArrayRef<Value> Args, SourceLocation Loc,
+                    const Value *Init = nullptr);
 
   // Each arm sees the same live loans. Accumulate possible effects in the
   // summary, but join the slot states only after checking each outcome.
   template <class Range, class Action>
   void checkChoice(const Range &Arms, Action Check) {
     assert(!Arms.empty());
+    if (Arms.size() == 1) {
+      Check(Arms.front());
+      return;
+    }
     State Entry = Slots, Exits;
     for (auto [I, Arm] : llvm::enumerate(Arms)) {
       if (I)
@@ -1321,6 +1363,21 @@ class Checker {
   void applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
                      const Value &Closure, Value Protected);
   void checkExit(SourceLocation Loc) {
+    for (auto &W : Witnesses) {
+      const Value &V = Slots.at(W.Key);
+      if (V.Dead.isValid())
+        W.Lost = true;
+      for (const Place &P : V.Sources) {
+        // Storage still owned by a local dies on the way out.
+        if (!P.external() || !trackable(P)) {
+          W.Lost = true;
+          continue;
+        }
+        Path Out = inputPath(P, Loc);
+        if (!llvm::is_contained(W.Flow.After, Out))
+          W.Flow.After.push_back(Out);
+      }
+    }
     if (!Spec.Rebind || Failed)
       return;
     auto [Out, Source] = *Spec.Rebind;
@@ -1372,6 +1429,8 @@ public:
       if (Root.Incoming || P->getType()->isReferenceType())
         Slots[{P, nullptr}] = Inputs.back();
     }
+    if (Spec.Infer)
+      trackStorage();
     if (Spec.Infer && Spec.Infer->Callable) {
       Value Closure;
       for (auto *V : Spec.Infer->Captures) {
@@ -1412,6 +1471,8 @@ public:
     if (statement(Function->getBody()))
       checkExit(Function->getBody()->getEndLoc());
     if (Spec.Infer && !Failed) {
+      if (MovedInput)
+        finishStorage();
       QualType T = Function->getReturnType();
       if (Spec.From.empty() && (T->isReferenceType() || handle(T)))
         error(Function->getLocation(), "cannot infer result origin");
@@ -1487,6 +1548,19 @@ void Checker::reportContract() const {
     OS << ", " << effect(R.Kill) << '(';
     path(R.Kill);
     OS << "))";
+  }
+  for (const auto &Flow : Spec.Infer->Flows) {
+    if (!Text.empty())
+      OS << ", ";
+    OS << "storage(";
+    path(Flow.Before);
+    OS << " -> ";
+    for (unsigned I = 0; I < Flow.After.size(); ++I) {
+      if (I)
+        OS << " | ";
+      path(Flow.After[I]);
+    }
+    OS << ')';
   }
   for (const Path &P : Spec.From)
     clause("from", P);
@@ -2130,7 +2204,15 @@ static bool projectCall(const FunctionDecl *F, ProjectedCall &Out) {
 }
 
 void Checker::applyEffects(const Effects &E, const FunctionDecl *F,
-                           ArrayRef<Value> Args, SourceLocation Loc) {
+                           ArrayRef<Value> Args, SourceLocation Loc,
+                           const Value *Init) {
+  if (E.Storage) {
+    bool Initializing = isa<CXXConstructorDecl>(F);
+    const Value *Object =
+        Initializing ? (Init ? Init : Destination) : &Args.front();
+    transfer(*E.Storage, Args, Object, Initializing, Loc);
+    return;
+  }
   auto Forwarded = Args.drop_front(hasReceiver(F));
   for (const Path &P : E.Kills) {
     Value K = bind(P, Args);
@@ -2170,6 +2252,85 @@ void Checker::applyEffects(const Effects &E, const FunctionDecl *F,
   }
 }
 
+// Follow one representative loan into each entry allocation through the
+// ordinary slot dataflow. Restrict exported transfers to independent owners
+// of scalars: no hidden input loan can refer to a different generation.
+void Checker::trackStorage() {
+  if (hasReceiver(Function) || Spec.Infer->Callable ||
+      !Function->getReturnType()->isVoidType() ||
+      isa<CXXConstructorDecl>(Function))
+    return;
+  SmallVector<Witness, 0> Tracked;
+  for (auto *Param : Function->parameters()) {
+    QualType T = Param->getType();
+    if (T->isArithmeticType())
+      continue;
+    auto *D = record(T);
+    if (!T->isReferenceType() || !D ||
+        T.getNonReferenceType().isConstQualified())
+      return;
+    auto *A = D->getAttr<LifetimeOwnsAttr>();
+    if (!A || !A->getLayout() || !A->getElement()->isArithmeticType() ||
+        A->getPackIndex() >= 0)
+      return;
+    for (auto *Other : D->specific_attrs<LifetimeOwnsAttr>())
+      if (Other != A)
+        return;
+    Path In{Param->getFunctionScopeIndex(), false, {A}};
+    Tracked.push_back({{Param, A}, {In, {}}});
+  }
+  Witnesses = std::move(Tracked);
+  for (const auto &W : Witnesses)
+    Slots[W.Key] = bind(W.Flow.Before, Inputs);
+}
+
+bool Checker::trackable(const Place &P) const {
+  if (!P.identifiesSequence())
+    return false;
+  if (!P.external())
+    return true;
+  return llvm::any_of(Witnesses, [&](const Witness &W) {
+    return P == bind(W.Flow.Before, Inputs).Sources.front();
+  });
+}
+
+void Checker::finishStorage() {
+  // Replace kills expressed relative to the *current* owner with the fate
+  // of each *entry* allocation, including exits that bypassed the transfer.
+  for (auto &W : Witnesses) {
+    const Path &In = W.Flow.Before;
+    llvm::erase_if(Spec.Kills, [&](const Path &P) {
+      return In.Param == P.Param && In.Projections == P.Projections;
+    });
+    if (W.Lost || W.Flow.After.empty()) {
+      Path Dead = In;
+      Dead.Destroys = true;
+      Spec.Kills.push_back(Dead);
+    } else if (W.Flow.After.size() != 1 || !(W.Flow.After.front() == In))
+      Spec.Infer->Flows.push_back(std::move(W.Flow));
+  }
+}
+
+void Checker::renameStorage(ArrayRef<StorageFlow> Flows, SourceLocation Loc) {
+  if (!MovedInput && llvm::any_of(Flows, [](const StorageFlow &F) {
+        return F.Before.external() || llvm::any_of(F.After, [](const Place &P) {
+                 return P.external();
+               });
+      })) {
+    MovedInput = true;
+    for (unsigned I = 0; I < Witnesses.size(); ++I)
+      for (unsigned J = 0; J < I; ++J) {
+        unsigned A = Witnesses[J].Flow.Before.Param,
+                 B = Witnesses[I].Flow.Before.Param;
+        if (overlaps(Inputs[A].Sources.front(), Inputs[B].Sources.front()))
+          Spec.Separate.emplace_back(Path{A}, Path{B});
+      }
+  }
+  ++Mutations;
+  for (auto &[Key, Loan] : Slots)
+    Loan.transfer(Flows, Loc);
+}
+
 void Checker::transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
                        const Value *Object, bool Initializing,
                        SourceLocation Loc) {
@@ -2179,23 +2340,33 @@ void Checker::transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
     error(Loc, "unknown storage transfer endpoint");
     return;
   }
-  // The caller of an opaque summary may have additional loans that are not
-  // present in this frame. Publish deep kills until we can export the move.
-  auto local = [](const Value &V) {
-    return V.hasUniquePath() && !V.Sources.front().external();
-  };
-  bool Exact = local(Src) && local(Dst);
-  if (Exact && Src.Sources == Dst.Sources && Move.Exchange)
-    return;
-  if (!Initializing && (!Move.Exchange || !Exact))
-    kill(Dst, Move.Target, Loc, {});
-  if (!Exact || overlaps(Src.Sources.front(), Dst.Sources.front())) {
+  auto known = [&](const Place &P) { return trackable(P); };
+  if (!Object || !llvm::all_of(Src.Sources, known) ||
+      !llvm::all_of(Dst.Sources, known) ||
+      Src.Sources.size() * Dst.Sources.size() > 64) {
+    if (!Initializing)
+      kill(Dst, Move.Target, Loc, {});
     kill(Src, Move.Source, Loc, {});
     return;
   }
-  ++Mutations;
-  for (auto &[Key, Loan] : Slots)
-    Loan.transfer(Src.Sources.front(), Dst.Sources.front(), Move.Exchange, Loc);
+  // The owner expressions can themselves select among several objects.
+  SmallVector<std::pair<Place, Place>, 2> Choices;
+  for (const Place &A : Src.Sources)
+    for (const Place &B : Dst.Sources)
+      Choices.emplace_back(A, B);
+  checkChoice(Choices, [&](const auto &Endpoints) {
+    const auto &[A, B] = Endpoints;
+    if (A == B && Move.Exchange)
+      return;
+    if (!Initializing && !Move.Exchange)
+      kill(Value(B), Move.Target, Loc, {});
+    if (Failed || A == B)
+      return;
+    if (Move.Exchange)
+      renameStorage({{A, {B}}, {B, {A}}}, Loc);
+    else
+      renameStorage({{A, {B}}}, Loc);
+  });
 }
 
 Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
@@ -2304,13 +2475,8 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "cannot prove arguments belong to the same sequence");
   if (Failed)
     return {};
-  if (C.Storage) {
-    bool Initializing = isa<CXXConstructorDecl>(F);
-    const Value *Object =
-        Initializing ? (Init ? Init : Destination) : &Args.front();
-    transfer(*C.Storage, Args, Object, Initializing, Loc);
-  } else if (C.Outcomes.empty()) {
-    applyEffects(C, F, Args, Loc);
+  if (C.Outcomes.empty()) {
+    applyEffects(C, F, Args, Loc, Init);
     if (C.Relocated && !Failed)
       relocate(C, Args.front(), Loc);
   } else {
@@ -2319,6 +2485,25 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   }
   if (Failed)
     return {};
+  if (C.Infer && !C.Infer->Flows.empty()) {
+    SmallVector<StorageFlow, 2> Flows;
+    for (const auto &F : C.Infer->Flows) {
+      Value Before = bind(F.Before, Args);
+      Value After;
+      for (const auto &P : F.After)
+        After.merge(bind(P, Args));
+      if (!Before.hasUniquePath() || !trackable(Before.Sources.front()) ||
+          !llvm::all_of(After.Sources,
+                        [&](const Place &P) { return trackable(P); })) {
+        Path Dead = F.Before;
+        Dead.Destroys = true;
+        kill(Before, Dead, Loc, {});
+      } else
+        Flows.push_back({Before.Sources.front(), std::move(After.Sources)});
+    }
+    if (!Flows.empty())
+      renameStorage(Flows, Loc);
+  }
   if (C.Rebind && Call)
     store(Call->getArg(C.Rebind->first.Param), bind(C.Rebind->second, Args));
   if (C.Invoke && Call)
