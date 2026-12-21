@@ -1741,6 +1741,11 @@ void CodeGenFunction::EmitCXXExpansionStmt(const CXXExpansionStmt &S,
       BreakContinueStack.pop_back();
     }
   }
+
+  // 'expand.end' is outside of the statement's scope: a 'break' (or a
+  // 'continue' in the last expansion) runs the scope's cleanups on its way
+  // there, so they have to be popped before the block is emitted.
+  InitScope.ForceCleanup();
   EmitBlock(ExpandExit.getBlock(), true);
 }
 
