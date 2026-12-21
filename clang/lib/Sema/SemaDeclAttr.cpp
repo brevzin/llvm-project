@@ -7919,6 +7919,9 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
           << "expected a region name and object type";
       break;
     }
+    if (S.DiagnoseUnexpandedParameterPack(AL.getLoc(), Element,
+                                          Sema::UPPC_DeclarationType))
+      break;
     auto *Layout = AL.getNumArgs() == 3
                        ? AL.getArgAsIdent(2)->getIdentifierInfo()
                        : nullptr;
@@ -7929,7 +7932,7 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
     }
     D->addAttr(LifetimeOwnsAttr::Create(
         S.Context, AL.getArgAsIdent(0)->getIdentifierInfo(), Element, Layout,
-        AL));
+        /*PackIndex=*/-1, AL));
     break;
   }
   case ParsedAttr::AT_LifetimeRegionAlias:

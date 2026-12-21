@@ -4,7 +4,7 @@
 #include <variant>
 #include <vector>
 
-#if __has_cpp_attribute(_Clang::__lifetime_alternatives__)
+#if __has_cpp_attribute(_Clang::__owns__)
 using Var = std::variant<int, std::vector<int>>;
 
 namespace [[clang::lifetime_checked]] app {
@@ -23,6 +23,14 @@ void conflict() {
   auto& w = v.emplace<1>();
   w.push_back(42);
   f(v, w[0]); // expected-error {{callback may invalidate a borrow used after invocation}}
+}
+
+void owner_first() {
+  std::variant<std::vector<int>, int> v;
+  v.visit([](auto& e) {
+    if constexpr (requires { e.clear(); })
+      e.clear();
+  });
 }
 
 void independent() {
@@ -96,6 +104,9 @@ void unsupported_arguments() {
 struct [[clang::owns(items, int)]] Unchecked {
   Unchecked();
 };
+void unknown_first() {
+  std::variant<Unchecked, int> v; // expected-error {{has no verified lifetime contract}}
+}
 void unknown_construction() {
   std::variant<int, Unchecked> v;
   v.emplace<1>(); // expected-error {{has no verified lifetime contract}}

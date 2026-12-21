@@ -80,24 +80,31 @@ StringRef regionName(StringRef Name) {
 // field access produce exactly the same path, including across nested owners.
 using Projection =
     llvm::PointerUnion<const FieldDecl *, const LifetimeRegionAttr *,
-                       const LifetimeOwnsAttr *, const TemplateArgument *>;
+                       const LifetimeOwnsAttr *>;
 using RegionPath = SmallVector<Projection, 2>;
+using RegionPack = SmallVector<const LifetimeOwnsAttr *, 2>;
 
-// The pack entries themselves identify the inline regions, even for repeated
-// types. A trusted sum has no other externally visible ownership or cleanup.
-ArrayRef<TemplateArgument> alternatives(const CXXRecordDecl *D) {
-  auto *Sum = dyn_cast_or_null<ClassTemplateSpecializationDecl>(D);
-  if (!Sum || !Sum->hasAttr<LifetimeAlternativesAttr>() ||
-      Sum->getTemplateArgs().size() != 1)
-    return {};
-  const auto &Pack = Sum->getTemplateArgs()[0];
-  if (Pack.getKind() != TemplateArgument::Pack ||
-      !llvm::all_of(Pack.pack_elements(), [](const TemplateArgument &A) {
-        return A.getKind() == TemplateArgument::Type &&
-               A.getAsType()->isObjectType();
-      }))
-    return {};
-  return Pack.pack_elements();
+bool isPackElement(Projection P) {
+  auto *A = dyn_cast<const LifetimeOwnsAttr *>(P);
+  return A && A->getPackIndex() >= 0;
+}
+
+bool hasRegionPack(const CXXRecordDecl *D) {
+  return D &&
+         llvm::any_of(D->specific_attrs<LifetimeOwnsAttr>(), isPackElement);
+}
+
+RegionPack lookupPack(const CXXRecordDecl *D, StringRef Name) {
+  RegionPack Pack;
+  for (auto *A : D->specific_attrs<LifetimeOwnsAttr>()) {
+    if (regionName(A->getRegion()->getName()) != Name)
+      continue;
+    if (A->getPackIndex() != static_cast<int>(Pack.size()) ||
+        !A->getElement()->isObjectType())
+      return {};
+    Pack.push_back(A);
+  }
+  return Pack;
 }
 
 const LifetimeOwnsAttr *typedRegion(const RegionPath &Path) {
@@ -105,27 +112,11 @@ const LifetimeOwnsAttr *typedRegion(const RegionPath &Path) {
                       : dyn_cast<const LifetimeOwnsAttr *>(Path.back());
 }
 
-QualType regionElement(const RegionPath &Path) {
-  if (auto *A = typedRegion(Path))
-    return A->getElement();
-  if (!Path.empty())
-    if (auto *Alt = dyn_cast<const TemplateArgument *>(Path.back()))
-      return Alt->getAsType();
-  return {};
-}
-
 RegionPath lookupRegion(const CXXRecordDecl *D, StringRef Name,
                         unsigned Depth = 0) {
   if (!D || D->hasAttr<LifetimeHandleAttr>() || Depth >= 32)
     return {};
   RegionPath Result;
-  if (auto Alts = alternatives(D); !Alts.empty()) {
-    unsigned I;
-    if (Name.consume_front("alt") && !Name.getAsInteger(10, I) &&
-        I < Alts.size())
-      return {&Alts[I]};
-    return {};
-  }
   for (auto *F : D->fields())
     if (F->getName() == Name)
       return {};
@@ -140,7 +131,8 @@ RegionPath lookupRegion(const CXXRecordDecl *D, StringRef Name,
   for (auto *A : D->specific_attrs<LifetimeOwnsAttr>()) {
     if (regionName(A->getRegion()->getName()) != Name)
       continue;
-    if (!Result.empty() || !A->getElement()->isObjectType())
+    if (!Result.empty() || A->getPackIndex() >= 0 ||
+        !A->getElement()->isObjectType())
       return {};
     Result.push_back(A);
   }
@@ -167,8 +159,7 @@ bool region(QualType T) {
   auto *D = record(T);
   if (!D || D->hasAttr<LifetimeHandleAttr>())
     return false;
-  if (D->hasAttr<LifetimeOwnsAttr>() || D->hasAttr<LifetimeRegionAliasAttr>() ||
-      !alternatives(D).empty())
+  if (D->hasAttr<LifetimeOwnsAttr>() || D->hasAttr<LifetimeRegionAliasAttr>())
     return true;
   for (auto *A : D->specific_attrs<LifetimeRegionAttr>())
     if (enabled(D, A->getCondition()))
@@ -205,6 +196,13 @@ bool available(const FunctionDecl *F) {
     if (!enabled(F, A->getCondition()))
       return false;
   return true;
+}
+
+bool hasEmptyTrustedContract(const FunctionDecl *F) {
+  const auto *Source = contractSource(F);
+  return Source &&
+         Source->getAttr<LifetimeCheckedAttr>()->getContract().trim() ==
+             "trusted";
 }
 
 // A member call's receiver is argument zero. Constructors produce a value
@@ -257,7 +255,13 @@ struct Contract {
   std::optional<Inference> Infer;
   SmallVector<std::pair<Path, Path>, 1> Separate, Same;
   bool Trusted = false;
-  bool Visits = false;
+  struct Choice {
+    unsigned Callable;
+    Path Base;
+    RegionPack Regions;
+  };
+  std::optional<Choice> InvokeOne;
+  const LifetimeOwnsAttr *Construct = nullptr;
   bool Contextual = false;
   bool External = false;
   std::optional<std::pair<Path, Path>> Rebind, Invoke;
@@ -287,11 +291,11 @@ struct Contract {
   bool deduce(const FunctionDecl *F) {
     if (isa<CXXMethodDecl>(F) || !F->getReturnType()->isVoidType())
       return false;
-    bool SumInput = false;
+    bool PackInput = false;
     for (auto *P : F->parameters()) {
       QualType T = P->getType();
       auto *D = record(T);
-      SumInput |= T->isReferenceType() && !alternatives(D).empty();
+      PackInput |= T->isReferenceType() && hasRegionPack(D);
       if (!D || !D->isLambda())
         continue;
       if (!F->isTemplateInstantiation() || Infer || T->isReferenceType() ||
@@ -310,7 +314,7 @@ struct Contract {
         Infer->Captures.push_back(V);
       }
     }
-    if (!Infer && SumInput)
+    if (!Infer && PackInput)
       Infer.emplace();
     return Infer.has_value();
   }
@@ -369,8 +373,30 @@ struct Contract {
       add(Index++, P->getType());
   }
 
+  // Accept a decimal index or the name of an integral template argument.
+  static std::optional<uint64_t> packIndex(const FunctionDecl *F,
+                                           StringRef Name) {
+    uint64_t Index;
+    if (!Name.getAsInteger(10, Index))
+      return Index;
+    auto *Template = F->getPrimaryTemplate();
+    auto *Args = F->getTemplateSpecializationArgs();
+    if (Template && Args) {
+      auto *Params = Template->getTemplateParameters();
+      for (unsigned I = 0; I < Params->size() && I < Args->size(); ++I) {
+        const auto &Arg = (*Args)[I];
+        if (Params->getParam(I)->getName() == Name &&
+            Arg.getKind() == TemplateArgument::Integral)
+          return Arg.getAsIntegral().getLimitedValue();
+      }
+    }
+    return std::nullopt;
+  }
+
   bool parse(const FunctionDecl *F, const FunctionDecl *Source) {
-    if (F->getNumParams() != Source->getNumParams())
+    if (F->getNumParams() != Source->getNumParams() &&
+        !(F->getNumParams() == 0 && Source->getNumParams() == 1 &&
+          Source->getParamDecl(0)->isParameterPack()))
       return false;
     StringRef Text = Source->getAttr<LifetimeCheckedAttr>()->getContract();
     auto word = [&]() { return Text.split(' ').first; };
@@ -381,10 +407,13 @@ struct Contract {
       return true;
     };
     const unsigned Offset = hasReceiver(F);
-    auto path = [&](Path &P, bool Callable = false) {
+    enum PathUse { Ordinary, CallbackSlot, Construction };
+    auto path = [&](Path &P, PathUse Use = Ordinary,
+                    RegionPack *Expansion = nullptr) {
       P.Origin = Text.consume_front("origin ( ");
       QualType T;
-      if (Offset && take("this")) {
+      if ((Offset || (Use == Construction && isa<CXXConstructorDecl>(F))) &&
+          take("this")) {
         P.Param = 0;
         T = cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
       } else {
@@ -399,7 +428,7 @@ struct Contract {
         if (T.isNull())
           return false;
       }
-      if (Callable) {
+      if (Use == CallbackSlot) {
         auto *D = record(T);
         return !P.Origin && !T->isReferenceType() && D && D->isLambda();
       }
@@ -427,15 +456,29 @@ struct Contract {
             return false;
           P.Projections.push_back(*I);
         } else {
-          RegionPath R = lookupRegion(D, regionName(Name));
-          if (R.empty())
-            return false;
+          if (Expansion && take("...")) {
+            *Expansion = lookupPack(D, regionName(Name));
+            return !Expansion->empty();
+          }
+          RegionPath R;
+          if (take("[")) {
+            auto Pack = lookupPack(D, regionName(Name));
+            auto Index = packIndex(F, word());
+            if (!Index || *Index >= Pack.size() || !take(word()) || !take("]"))
+              return false;
+            R.push_back(Pack[*Index]);
+          } else {
+            R = lookupRegion(D, regionName(Name));
+            if (R.empty())
+              return false;
+          }
           P.Projections.append(R.begin(), R.end());
           if (word() != ".")
             return true;
-          T = regionElement(R);
-          if (T.isNull())
+          auto *A = typedRegion(R);
+          if (!A)
             return false;
+          T = A->getElement();
         }
       }
       if (!P.Projections.empty())
@@ -457,21 +500,38 @@ struct Contract {
       Contextual = true;
       return Text.empty() && F->getReturnType()->isVoidType();
     }
-    if (Trusted && Text.trim() == "visits ( )") {
-      Visits = true;
-      return F->getNumParams() == 2 && !Offset &&
-             F->getReturnType()->isVoidType() &&
-             F->getParamDecl(0)->getType()->isLValueReferenceType() &&
-             !alternatives(record(F->getParamDecl(0)->getType())).empty();
+    if (Trusted && take("invokes_one")) {
+      auto &C = InvokeOne.emplace();
+      Path Callback;
+      if (Offset || F->getNumParams() != 2 ||
+          !F->getReturnType()->isVoidType() || !take("(") || !path(Callback) ||
+          !Callback.Projections.empty() || Callback.Origin ||
+          !Callback.Any.isNull() || !take(",") ||
+          !path(C.Base, Ordinary, &C.Regions) || C.Regions.empty() ||
+          !C.Base.Projections.empty() || Callback.Param == C.Base.Param ||
+          !take(")") || !Text.empty())
+        return false;
+      C.Callable = Callback.Param;
+      return F->getParamDecl(C.Base.Param)->getType()->isLValueReferenceType();
     }
     do {
       StringRef Op = word();
       if (!take(Op) || !take("("))
         return false;
-      if (Op == "from" || Op == "invalidates" || Op == "destroys") {
+      if (Op == "constructs") {
+        Path P;
+        if (!Trusted || Construct || F->getNumParams() ||
+            !path(P, Construction) || P.Projections.size() != 1 ||
+            !P.Any.isNull())
+          return false;
+        Construct = typedRegion(P.Projections);
+        if (!Construct)
+          return false;
+      } else if (Op == "from" || Op == "invalidates" || Op == "destroys") {
         do {
           Path P;
-          if (!path(P))
+          RegionPack Pack;
+          if (!path(P, Ordinary, Op == "from" ? nullptr : &Pack))
             return false;
           if (Op == "from") {
             if (!P.Origin && P.Param >= Offset) {
@@ -482,9 +542,17 @@ struct Contract {
             From.push_back(P);
           } else {
             P.Destroys = Op == "destroys";
+            if (!Pack.empty()) {
+              for (auto *A : Pack) {
+                Path K = P;
+                K.Projections.push_back(A);
+                Kills.push_back(K);
+              }
+              continue;
+            }
             if (P.Projections.empty() || !P.Any.isNull() ||
                 isa<const FieldDecl *>(P.Projections.back()) ||
-                (P.Destroys && regionElement(P.Projections).isNull()))
+                (P.Destroys && !typedRegion(P.Projections)))
               return false;
             Kills.push_back(P);
           }
@@ -492,9 +560,10 @@ struct Contract {
       } else if (Op == "rebinds" || Op == "invokes") {
         Path A, B;
         if (Trusted || isa<CXXMethodDecl>(F) || Invoke || Rebind ||
-            !F->getReturnType()->isVoidType() || !path(A, Op == "invokes") ||
-            !take(",") || !path(B) || A.Origin || !A.Projections.empty() ||
-            !A.Any.isNull() || !B.Origin)
+            !F->getReturnType()->isVoidType() ||
+            !path(A, Op == "invokes" ? CallbackSlot : Ordinary) || !take(",") ||
+            !path(B) || A.Origin || !A.Projections.empty() || !A.Any.isNull() ||
+            !B.Origin)
           return false;
         QualType AT = F->getParamDecl(A.Param)->getType();
         QualType BT = F->getParamDecl(B.Param)->getType();
@@ -576,7 +645,7 @@ struct Place {
       return false;
     // A shallow invalidation may relocate the elements, but does not destroy
     // independently allocated descendants. Legacy untyped effects stay deep.
-    if (!Any && !Destroy && !regionElement(Path).isNull()) {
+    if (!Any && !Destroy && typedRegion(Path)) {
       for (auto X : ArrayRef<Projection>(P.Path).drop_front(Path.size())) {
         if (auto *A = dyn_cast<const LifetimeOwnsAttr *>(X);
             A && A->getLayout())
@@ -658,29 +727,25 @@ bool localDestruction(QualType T, const Contracts &Specs,
     return false;
   if (!Seen.insert(D).second)
     return true;
-  if (auto Alts = alternatives(D); !Alts.empty())
-    return llvm::all_of(Alts, [&](const TemplateArgument &A) {
-      return localDestruction(A.getAsType(), Specs, Seen);
-    });
-  if (!D->hasTrivialDestructor() && D->hasUserDeclaredDestructor()) {
+  for (auto *A : D->specific_attrs<LifetimeOwnsAttr>())
+    if (!localDestruction(A->getElement(), Specs, Seen))
+      return false;
+  if (D->hasUserDeclaredDestructor()) {
     auto *Dtor = D->getDestructor();
     if (!Dtor || Dtor->isDeleted() || Dtor->isVirtual() || !available(Dtor))
       return false;
+    bool Trusted = hasEmptyTrustedContract(Dtor);
+    // Trust an explicitly audited defaulted cleanup of opaque storage, not
+    // the element destructors. Ownership alone never hides a field or base.
+    if (Dtor->isDefaulted() && Trusted && D->hasAttr<LifetimeOwnsAttr>())
+      return true;
     if (!Dtor->isDefaulted()) {
-      const auto *Source = contractSource(Dtor);
-      bool Trusted =
-          Source &&
-          Source->getAttr<LifetimeCheckedAttr>()->getContract().trim() ==
-              "trusted";
       auto I = Specs.find(Dtor->getCanonicalDecl());
       if (!Trusted && (I == Specs.end() || I->second.Contextual ||
                        !I->second.Kills.empty() || !Dtor->hasBody()))
         return false;
     }
   }
-  for (auto *A : D->specific_attrs<LifetimeOwnsAttr>())
-    if (!localDestruction(A->getElement(), Specs, Seen))
-      return false;
   for (const auto &B : D->bases())
     if (!localDestruction(B.getType(), Specs, Seen))
       return false;
@@ -852,13 +917,14 @@ class Checker {
   bool supportedObject(QualType T) const;
 
   bool Visiting = false;
-  void visit(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc);
+  void invokeOne(const Contract::Choice &C, const FunctionDecl *F,
+                 ArrayRef<Value> Args, SourceLocation Loc);
   void kill(const Value &V, const Path &Effect, SourceLocation Loc,
             bool Delegated) {
     ++Mutations;
     bool NeedsDestroy = false;
     if (Effect.Destroys) {
-      QualType Element = regionElement(Effect.Projections);
+      QualType Element = typedRegion(Effect.Projections)->getElement();
       if (!canDestroy(Element)) {
         error(Loc, "element destruction is not known to be confined to its "
                    "ownership tree");
@@ -874,11 +940,7 @@ class Checker {
       if (Spec.Infer && K.external() && !Failed) {
         Path P = inputPath(K, Loc);
         if (P.Param < Function->getNumParams() &&
-            (!Delegated || !llvm::any_of(
-                               P.Projections,
-                               [](Projection X) {
-                                 return isa<const TemplateArgument *>(X);
-                               }))) {
+            (!Delegated || !llvm::any_of(P.Projections, isPackElement))) {
           error(Loc, "only delegated invalidations can be inferred");
           return;
         }
@@ -1329,47 +1391,23 @@ Value Checker::call(const CallExpr *E) {
   return apply(F, Args, Loc, E);
 }
 
-bool trustedContract(const FunctionDecl *F, Contract &C);
-
-// replaces() destroys whichever alternative was active and default constructs
-// the one selected by the first template argument. Check the element operation
-// separately: trusting the storage primitive does not trust arbitrary user
-// code.
-bool replacement(const CXXMethodDecl *F, Contract &C) {
-  if (!hasReceiver(F) || F->getNumParams() ||
-      !F->getReturnType()->isLValueReferenceType())
+// constructs(path) currently permits only effect-free default construction.
+// Trusting the storage operation does not trust arbitrary element constructors.
+bool canDefaultConstruct(QualType T) {
+  if (T->isArithmeticType())
+    return true;
+  if (!region(T))
     return false;
-  auto Alts = alternatives(F->getParent());
-  auto *Args = F->getTemplateSpecializationArgs();
-  if (!Args || !Args->size() ||
-      (*Args)[0].getKind() != TemplateArgument::Integral)
-    return false;
-  auto Index = (*Args)[0].getAsIntegral().getLimitedValue();
-  if (Index >= Alts.size())
-    return false;
-  QualType T = Alts[Index].getAsType();
-  if (!F->getASTContext().hasSameType(T,
-                                      F->getReturnType().getNonReferenceType()))
-    return false;
-  if (!T->isArithmeticType()) {
-    if (!region(T))
+  const CXXConstructorDecl *Default = nullptr;
+  for (auto *Ctor : record(T)->ctors()) {
+    if (!Ctor->isDefaultConstructor())
+      continue;
+    if (Default || Ctor->getNumParams() || Ctor->isDeleted() ||
+        Ctor->isVariadic())
       return false;
-    const CXXConstructorDecl *Default = nullptr;
-    for (auto *Ctor : record(T)->ctors()) {
-      if (!Ctor->isDefaultConstructor())
-        continue;
-      if (Default || Ctor->getNumParams())
-        return false;
-      Default = Ctor;
-    }
-    Contract Init;
-    if (!Default || !trustedContract(Default, Init) || !Init.Kills.empty())
-      return false;
+    Default = Ctor;
   }
-  for (const auto &A : Alts)
-    C.Kills.push_back({0, false, {&A}, true});
-  C.From.push_back({0, false, {&Alts[Index]}});
-  return true;
+  return Default && available(Default) && hasEmptyTrustedContract(Default);
 }
 
 // Bind a trusted template's contract on the selected specialization. Use the
@@ -1378,16 +1416,20 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   if (isa<CXXDestructorDecl>(F) || F->isVariadic() || !available(F))
     return false;
   const FunctionDecl *Source = contractSource(F);
-  if (!Source)
+  if (!Source || !C.parse(F, Source) || !C.Trusted)
     return false;
-  // The source can have an empty argument pack. There are no parameter
-  // names to bind for this primitive, only the selected template index.
-  if (auto *M = dyn_cast<CXXMethodDecl>(F);
-      M && Source->getAttr<LifetimeCheckedAttr>()->getContract().trim() ==
-               "trusted , replaces ( )")
-    return replacement(M, C);
-  if (!C.parse(F, Source) || !C.Trusted)
-    return false;
+  if (C.Construct) {
+    QualType Element = C.Construct->getElement();
+    if (!canDefaultConstruct(Element))
+      return false;
+    if (!C.From.empty() &&
+        (C.From.size() != 1 ||
+         typedRegion(C.From.front().Projections) != C.Construct ||
+         !F->getReturnType()->isLValueReferenceType() ||
+         !F->getASTContext().hasSameType(
+             Element, F->getReturnType().getNonReferenceType())))
+      return false;
+  }
   if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(F))
     return handle(Ctor->getFunctionObjectParameterType()) == !C.From.empty();
   QualType T = F->getReturnType();
@@ -1421,8 +1463,8 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     error(Loc, "unsupported call argument list");
     return {};
   }
-  if (C.Visits) {
-    visit(F, Args, Loc);
+  if (C.InvokeOne) {
+    invokeOne(*C.InvokeOne, F, Args, Loc);
     return {};
   }
   if (C.Factory) {
@@ -1534,23 +1576,25 @@ static const FunctionDecl *visitorArm(const LambdaExpr *L, QualType T) {
   return Match;
 }
 
-void Checker::visit(const FunctionDecl *F, ArrayRef<Value> Args,
-                    SourceLocation Loc) {
-  const auto *L = Args[1].Callback;
+void Checker::invokeOne(const Contract::Choice &C, const FunctionDecl *F,
+                        ArrayRef<Value> Args, SourceLocation Loc) {
+  const auto *L = Args[C.Callable].Callback;
+  const auto &Base = Args[C.Base.Param];
   if (Visiting || !L || !L->isGenericLambda() || L->capture_size() ||
-      Args[0].Sources.empty()) {
+      Base.Sources.empty()) {
     error(Loc, "expected a captureless generic visitor and a known alternative "
                "source");
     return;
   }
-  QualType Self = F->getParamDecl(0)->getType().getNonReferenceType();
+  QualType Self =
+      F->getParamDecl(C.Base.Param)->getType().getNonReferenceType();
   State Entry = Slots;
   State Exits;
   Visiting = true;
   llvm::scope_exit Finish([&] { Visiting = false; });
-  for (const auto &Alt : alternatives(record(Self))) {
+  for (auto *Region : C.Regions) {
     QualType T =
-        S.Context.getQualifiedType(Alt.getAsType(), Self.getQualifiers());
+        S.Context.getQualifiedType(Region->getElement(), Self.getQualifiers());
     auto *Op = visitorArm(L, S.Context.getLValueReferenceType(T));
     if (!Op || (!T->isArithmeticType() && !region(T))) {
       error(Loc, "cannot verify every visitor alternative");
@@ -1558,7 +1602,7 @@ void Checker::visit(const FunctionDecl *F, ArrayRef<Value> Args,
     }
     Slots = Entry;
     Slot Param{Op->getParamDecl(0), nullptr};
-    Slots[Param] = Args[0].project(Projection(&Alt));
+    Slots[Param] = Base.project(Projection(Region));
     Calls.push_back(Loc);
     statement(Op->getBody());
     Calls.pop_back();

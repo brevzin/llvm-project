@@ -2196,17 +2196,10 @@ def LifetimeRegion : InheritableAttr {
 def LifetimeOwns : InheritableAttr {
   let Spellings = [CXX11<"clang", "owns">];
   let Subjects = SubjectList<[CXXRecord], ErrorDiag>;
+  // Instantiating owns(name, Ts...) produces one indexed region per type.
   let Args = [IdentifierArgument<"Region">, TypeArgument<"Element">,
-              IdentifierArgument<"Layout", 1>];
+              IdentifierArgument<"Layout", 1>, DefaultIntArgument<"PackIndex", -1>];
   let TemplateDependent = 1;
-  let Documentation = [Undocumented];
-}
-
-// A trusted sum representation. The type pack names the inline alternatives.
-def LifetimeAlternatives : InheritableAttr {
-  let Spellings = [CXX11<"clang", "lifetime_alternatives">];
-  let Subjects = SubjectList<[CXXRecord], ErrorDiag>;
-  let SimpleHandler = 1;
   let Documentation = [Undocumented];
 }
 

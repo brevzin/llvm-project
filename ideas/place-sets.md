@@ -742,37 +742,67 @@ The [libc++ test](../libcxx/test/libcxx/utilities/variant/lifetime-place-sets.ve
 uses real `variant` and `vector`. The [header-free test](../clang/test/SemaCXX/lifetime-place-alternatives.cpp)
 uses a different type and API. Clang doesn't look up either library by name.
 
-1. `[[clang::lifetime_alternatives]]` trusts a sum's representation and cleanup:
-   it owns one of its type pack's indexed inline regions `alt0`, `alt1`, ...,
-   or none. Equal types at different indices still have different lifetimes.
-   Check destruction of **every** alternative rather than trusting element code.
-2. `trusted, replaces()` on a zero-argument member template retires all
-   possible old alternatives and their descendants, including separate
-   allocations. The first template argument selects the new region, and the
-   return type has to match. Here `w` borrows `v.alt1`; `w[0]` borrows
-   `v.alt1.elements`. The vector default constructor must itself be trusted.
-3. `trusted, visits()` promises a synchronous invocation on the active
-   alternative, not that the visitor is safe. Each arm starts from the same
-   state. Bind its parameter to that region and check its instantiated body,
-   including only the selected branch of `if constexpr`. Join the exits: the
-   integer arm has no effect; the vector arm can destroy `v.alt1.elements`.
-4. For a visible, unannotated void function with a sum reference in a checked
-   scope, infer delegated effects just as for the callback template. Here the
-   summary requires `x` to survive destruction of `v.alt1.elements`. An
-   independent integer passes; `w[0]` does not. Moving `++x` before the visit
-   removes that requirement but leaves the caller's old element borrows stale.
-   `w` itself survives. An explicit contract still has to cover the effects
-   and supply any needed disjointness; `destroys(v.alt1.elements)` alone
-   cannot justify the later `++x`.
+Each arm starts from the same state. Bind the visitor parameter to the
+corresponding region, check the instantiated body (only the selected branch
+of `if constexpr`), and join the exits. The integer arm has no effect; the
+vector arm can destroy its elements. We don't need to track the active index
+to reject this example. Unlike virtual dispatch, the set of possible calls is
+finite and known.
 
-This doesn't track the active index. Even after selecting the integer arm,
-we must allow the vector effect. The first library slice covers scalar-first
-construction, argument-free indexed emplacement of arithmetic types or
-modeled owners with an audited default constructor, and the C++26 lvalue
-member visit with a captureless generic void lambda and exact reference
-bindings. Other constructors, conversions, visitors returning borrows,
-multiple sums and exceptional continuations need more contracts. The finite
-set of arms is what makes this different from unknown virtual overrides.
+### Step 12: ownership packs
+
+`variant` no longer needs a dedicated class attribute or compiler rules for
+what replacement means. Here's the [library contract](../libcxx/include/variant)
+with macro spellings and unrelated constraints removed:
+
+```cpp
+template<class... Ts>
+class [[clang::owns(alternatives, Ts...)]] variant {
+public:
+    [[clang::lifetime_checked(trusted, constructs(this.alternatives[0]))]]
+    variant();
+
+    template<size_t I, class... Args>
+    [[clang::lifetime_when(sizeof...(Args) == 0)]]
+    [[clang::lifetime_checked(trusted, destroys(this.alternatives...),
+        constructs(this.alternatives[I]), from(this.alternatives[I]))]]
+    variant_alternative_t<I, variant>& emplace(Args&&...);
+
+    template<class Self, class F>
+    [[clang::lifetime_checked(trusted, invokes_one(fn, self.alternatives...))]]
+    decltype(auto) visit(this Self&& self, F&& fn);
+
+    [[clang::lifetime_checked(trusted)]] ~variant() = default;
+};
+```
+
+- `owns` expands a type pattern into ordinary typed regions. Equal types at
+  different indices have distinct identities. Nothing here says that only
+  one region is live. The header-free `Product` test has two simultaneously
+  live packs, including `owns(copies, Cell<Ts>..., disjoint)`.
+- `destroys(this.alternatives...)` expands into a possible kill of each region
+  **and its descendants**. `from(this.alternatives[I])` names the fresh region
+  after those kills. An index is a decimal constant or a named integral
+  function template parameter, not necessarily the first template argument.
+- `constructs` checks the indicated element's default construction, both for
+  index zero and for emplacement. This admits `variant<vector<int>, int>`
+  as well as the other order. So far the proof is limited to arithmetic
+  types and modeled owners with an unambiguous, trusted, effect-free nullary
+  constructor. This is not general overload resolution or forwarding of
+  constructor effects. Trusting the defaulted destructor covers the opaque
+  storage machinery; the checker still checks destruction of every owned type.
+- `invokes_one` promises a synchronous call on one of the named regions. It
+  does not promise the visitor is safe. For now this covers an lvalue source
+  and a captureless generic void lambda with exact reference bindings.
+
+In Peter's example `w` borrows `v.alternatives[1]` and `w[0]` borrows
+`v.alternatives[1].elements`. In a checked scope a visible unannotated void
+wrapper taking an owner with a region pack can infer delegated effects.
+`f` requires `x` to survive destruction of `v.alternatives[1].elements`.
+An independent integer passes; `w[0]` does not. Moving `++x` before the visit
+removes the requirement but leaves old element borrows stale. `w` itself
+survives. An explicit interface still needs to supply the disjointness proof;
+`destroys(v.alternatives[1].elements)` alone cannot justify the later `++x`.
 
 ### Open question: virtual dispatch
 

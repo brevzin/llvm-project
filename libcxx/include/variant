@@ -1167,7 +1167,7 @@ _LIBCPP_HIDE_FROM_ABI constexpr _Rp visit(_Visitor&& __visitor, _Vs&&... __vs);
 #    endif
 
 template <class... _Types>
-class _LIBCPP_DECLSPEC_EMPTY_BASES _LIBCPP_NO_SPECIALIZATIONS _LIBCPP_LIFETIME_ALTERNATIVES variant
+class _LIBCPP_DECLSPEC_EMPTY_BASES _LIBCPP_NO_SPECIALIZATIONS _LIBCPP_OWNS(__alternatives__, _Types...) variant
     : private __sfinae_ctor_base< __all<is_copy_constructible_v<_Types>...>::value,
                                   __all<is_move_constructible_v<_Types>...>::value>,
       private __sfinae_assign_base<
@@ -1190,7 +1190,7 @@ public:
 
   template <bool _Dummy                                                                               = true,
             enable_if_t<__dependent_type<is_default_constructible<__first_type>, _Dummy>::value, int> = 0>
-  _LIBCPP_LIFETIME_WHEN(__is_arithmetic(__first_type)) _LIBCPP_LIFETIME_TRUSTED()
+  _LIBCPP_LIFETIME_TRUSTED(__constructs__(this.__alternatives__[0]))
   _LIBCPP_HIDE_FROM_ABI constexpr variant() noexcept(is_nothrow_default_constructible_v<__first_type>)
       : __impl_(in_place_index<0>) {}
 
@@ -1247,6 +1247,7 @@ public:
       _Args&&... __args) noexcept(is_nothrow_constructible_v<_Tp, initializer_list< _Up>&, _Args...>)
       : __impl_(in_place_index<_Ip>, __il, std::forward<_Args>(__args)...) {}
 
+  _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 ~variant() = default;
 
   _LIBCPP_HIDE_FROM_ABI constexpr variant& operator=(const variant&) = default;
@@ -1268,7 +1269,10 @@ public:
              enable_if_t<(_Ip < sizeof...(_Types)), int>         = 0,
              class _Tp                                           = variant_alternative_t<_Ip, variant<_Types...>>,
              enable_if_t<is_constructible_v<_Tp, _Args...>, int> = 0>
-  _LIBCPP_LIFETIME_WHEN(sizeof...(_Args) == 0) _LIBCPP_LIFETIME_TRUSTED(__replaces__())
+  _LIBCPP_LIFETIME_WHEN(sizeof...(_Args) == 0)
+  _LIBCPP_LIFETIME_TRUSTED(__destroys__(this.__alternatives__...),
+                           __constructs__(this.__alternatives__[_Ip]),
+                           __from__(this.__alternatives__[_Ip]))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 _Tp& emplace(_Args&&... __args) {
     return __impl_.template __emplace<_Ip>(std::forward<_Args>(__args)...);
   }
@@ -1324,7 +1328,7 @@ public:
   };
 
   template <__variant_visit_barrier_tag = __variant_visit_barrier_tag{}, class _Self, class _Visitor>
-  _LIBCPP_LIFETIME_TRUSTED(__visits__())
+  _LIBCPP_LIFETIME_TRUSTED(__invokes_one__(__visitor, __self.__alternatives__...))
   _LIBCPP_HIDE_FROM_ABI constexpr decltype(auto) visit(this _Self&& __self, _Visitor&& __visitor) {
     return std::visit(std::forward<_Visitor>(__visitor), std::__forward_as<_Self, variant>(__self));
   }

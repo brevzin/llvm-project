@@ -731,7 +731,7 @@ unsigned Parser::ParseClangAttributeArgs(
                                     ScopeName, ScopeLoc, Form);
   case ParsedAttr::AT_LifetimeOwns:
   case ParsedAttr::AT_LifetimeRegionAlias: {
-    // owns(name, type-id [, disjoint]) and region_alias(name, field.region).
+    // owns(name, type-id ...opt [, disjoint]) and region_alias(name, field.region).
     // Keep the type-id as a type, including its dependent spelling.
     BalancedDelimiterTracker Parens(*this, tok::l_paren);
     Parens.consumeOpen();
@@ -751,6 +751,8 @@ unsigned Parser::ParseClangAttributeArgs(
     if (AttrKind == ParsedAttr::AT_LifetimeOwns) {
       SourceLocation Loc = Tok.getLocation();
       TypeResult Type = ParseTypeName();
+      if (Type.isUsable() && Tok.is(tok::ellipsis))
+        Type = Actions.ActOnPackExpansion(Type.get(), ConsumeToken());
       if (!Type.isUsable()) {
         Parens.skipToEnd();
         return 0;
@@ -786,7 +788,8 @@ unsigned Parser::ParseClangAttributeArgs(
     unsigned Depth = 0;
     while (Depth || Tok.isNot(tok::r_paren)) {
       if (!Tok.isOneOf(tok::identifier, tok::kw_this, tok::period, tok::comma,
-                       tok::l_paren, tok::r_paren)) {
+                       tok::l_paren, tok::r_paren, tok::l_square, tok::r_square,
+                       tok::numeric_constant, tok::ellipsis)) {
         Diag(Tok.getLocation(), diag::err_expected) << tok::identifier;
         SkipUntil(tok::r_paren, StopAtSemi);
         return 0;

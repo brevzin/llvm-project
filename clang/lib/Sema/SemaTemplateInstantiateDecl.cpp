@@ -1239,7 +1239,26 @@ void Sema::InstantiateAttrs(const MultiLevelTemplateArgumentList &TemplateArgs,
     if (!isRelevantAttr(*this, New, TmplAttr))
       continue;
 
-    // FIXME: This should be generalized to more than just the AlignedAttr.
+    // Expand the type-id just like a template argument. Give each resulting
+    // region its own identity, including repeated occurrences of the same type.
+    if (auto *A = dyn_cast<LifetimeOwnsAttr>(TmplAttr);
+        A && isa<PackExpansionType>(A->getElement())) {
+      TemplateArgumentLoc Pattern(TemplateArgument(A->getElement()),
+                                  A->getElementLoc());
+      TemplateArgumentListInfo Elements;
+      if (SubstTemplateArguments(Pattern, TemplateArgs, Elements)) {
+        New->setInvalidDecl();
+        continue;
+      }
+      int Index = 0;
+      for (const auto &Element : Elements.arguments()) {
+        auto *Type = Element.getTypeSourceInfo();
+        New->addAttr(LifetimeOwnsAttr::Create(Context, A->getRegion(), Type,
+                                              A->getLayout(), Index++, *A));
+      }
+      continue;
+    }
+
     const AlignedAttr *Aligned = dyn_cast<AlignedAttr>(TmplAttr);
     if (Aligned && Aligned->isAlignmentDependent()) {
       instantiateDependentAlignedAttr(*this, TemplateArgs, Aligned, New);
