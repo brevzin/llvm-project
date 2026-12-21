@@ -704,5 +704,45 @@ contracts now use a `places2_` ABI tag: rebuild both sides of those interfaces.
 
 An independent [scope fix](../clang/test/SemaCXX/lifetime-place-storage.cpp)
 closes a declaration's implicit block in an unbraced `if`, `else`, or loop
-body before the join, increment or next iteration. Virtual dispatch is still
-an open issue: the trusted base declaration need not describe an override.
+body before the join, increment or next iteration.
+
+### Open question: virtual dispatch
+
+[Compile-only examples](place-sets-virtual.cpp) preserve the cases below.
+Assume nonempty vectors before taking borrows. Step 9 still accepts
+`trusted_base::read`: the checker trusts the statically selected declaration,
+but an unchecked override clears the vector. Until we can bound every possible
+target, a checked caller should reject dynamic dispatch rather than rely on
+the base body.
+
+**The contract of the virtual slot and that of the base implementation need
+not be the same.** An empty `Base::touch()` doesn't settle what an override
+may do. Even if an override clears only `Derived::b`, the caller can hold an
+`int&` into `b` without knowing `Derived` exists. In `f(Base& base, int& x)`,
+using `x` after `base.touch()` needs a separation proof; `f(d, d.b[0])`
+cannot supply one.
+
+| Possible bound on `touch()` | Clear `Base::a` | Clear `Derived::b` | Clear an unrelated `*target` |
+|---|---|---|---|
+| No invalidation | No | No | No |
+| Only storage owned by the derived part | No | Yes | No |
+| All storage owned by the complete receiver | Yes | Yes | No |
+| Also include named external dependencies | As declared | As declared | Only if covered |
+
+`this.derived.owned` is a **syntax sketch**, not implemented. Under that
+bound, `keep_base` should pass and `lose_derived` should fail. A qualified
+`base.Base::touch()` could use a narrower implementation contract. The
+`external_storage` override needs more than ownership: `target` may point
+outside the receiver or back into `Base::a`. Which external places must a safe
+upcast preserve? What does the derived part mean with multiple inheritance?
+
+- **Carbon:** [slides 49–54](https://chandlerc.blog/slides/2026-ndc-techtown-memory-safety)
+  require the base effect to cover every override. [Safety Unit 36](https://docs.google.com/document/d/1iIdFpb_B9K9_uyB61PBvbYN-0OU9L06hiVGs3ESRTLs/edit?tab=t.0)
+  proposes forwarding derived external place sets into base parameters, e.g.
+  `D(^X, ^Y)` extends `B(^(X, Y))`. This is distinct from naming derived-owned
+  storage. [Unit 56, issue 6](https://docs.google.com/document/d/1j1DvXHBo32YJlV1o2Y8HTVkkwPfxDFB9wH7ouOGQ6wM/edit?tab=t.0)
+  discusses hidden ownership through `Rc` and `Arc`.
+- **Mojo:** structs don't have C++ inheritance. The [two-list example](https://github.com/modular/modular/blob/ffb7cffd3c2aa641f9deff6daf26c51d798e2812/Mojo/proposals/origin-design.md#future-direction-selective-invalidation)
+  shows the cost of treating `mut self` as potentially mutating the entire
+  receiver, even when the method only appends to one list. The [trait proposal](https://github.com/modular/modular/blob/ffb7cffd3c2aa641f9deff6daf26c51d798e2812/Mojo/proposals/exclusivity-trait-abstraction.md#trait-requirements-and-conformance-checking)
+  allows implementations to narrow, not widen, required accesses.
