@@ -11,6 +11,7 @@
 #include "clang/AST/StmtCXX.h"
 #include "clang/Sema/EnterExpressionEvaluationContext.h"
 #include "clang/Sema/Initialization.h"
+#include "clang/Sema/Overload.h"
 #include "clang/Sema/Sema.h"
 #include "clang/Sema/SemaDiagnostic.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -275,8 +276,17 @@ struct ProjectedCall {
   SmallVector<unsigned, 4> Inputs;
 };
 
-struct Contract {
-  SmallVector<Path, 2> From, Kills;
+// Each possible outcome can retire old storage before delegating one
+// operation. Requirements and result origins are common to all outcomes.
+struct Effects {
+  SmallVector<Path, 2> Kills;
+  const LifetimeOwnsAttr *Construct = nullptr;
+  const LifetimeOwnsAttr *Assign = nullptr;
+};
+
+struct Contract : Effects {
+  SmallVector<Path, 2> From;
+  SmallVector<Effects, 0> Outcomes;
   std::optional<ProjectedCall> Project;
   const LambdaExpr *Factory = nullptr;
   std::optional<Inference> Infer;
@@ -288,7 +298,6 @@ struct Contract {
     RegionPack Regions;
   };
   std::optional<Choice> InvokeOne;
-  const LifetimeOwnsAttr *Construct = nullptr;
   TypeAliasTemplateDecl *RelocationSource = nullptr;
   bool Contextual = false;
   bool External = false;
@@ -551,15 +560,13 @@ struct Contract {
       C.Callable = Callback.Param;
       return F->getParamDecl(C.Base.Param)->getType()->isLValueReferenceType();
     }
-    do {
-      StringRef Op = word();
-      if (!take(Op) || !take("("))
-        return false;
-      if (Op == "constructs") {
+    auto operation = [&](Effects &Arm, StringRef Op) {
+      if (Op == "constructs" || Op == "assigns") {
         Path P;
-        if (!Trusted || Construct || (!Offset && !isa<CXXConstructorDecl>(F)) ||
-            word() != "this" || !path(P, Construction) ||
-            P.Projections.size() != 1 || !P.Any.isNull())
+        if (!Trusted || Arm.Construct || Arm.Assign ||
+            (!Offset && !isa<CXXConstructorDecl>(F)) || word() != "this" ||
+            !path(P, Construction) || P.Projections.size() != 1 ||
+            !P.Any.isNull())
           return false;
         // Bind either the entire pack or each reference parameter in order.
         for (auto *Param : Source->parameters())
@@ -571,8 +578,82 @@ struct Contract {
               return !D->getType()->isReferenceType();
             }))
           return false;
-        Construct = typedRegion(P.Projections);
-        if (!Construct)
+        auto *Region = typedRegion(P.Projections);
+        if (!Region || !supportedElement(Region->getElement()))
+          return false;
+        if (Op == "assigns") {
+          if (!Offset || F->getNumParams() != 1 || !Arm.Kills.empty() ||
+              Region->getElement().isConstQualified())
+            return false;
+          Arm.Assign = Region;
+        } else
+          Arm.Construct = Region;
+        return true;
+      }
+      if (Op != "invalidates" && Op != "destroys")
+        return false;
+      if (Arm.Construct || Arm.Assign)
+        return false;
+      do {
+        Path P;
+        RegionPack Pack;
+        const LifetimeOwnsAttr *Excluded = nullptr;
+        if (Text.consume_front("others ( ")) {
+          if (!path(P) || !take(")") || P.Projections.size() != 1 ||
+              !P.Any.isNull())
+            return false;
+          Excluded = typedRegion(P.Projections);
+          if (!Excluded || Excluded->getPackIndex() < 0)
+            return false;
+          auto *Owner =
+              P.Param < Offset
+                  ? cast<CXXMethodDecl>(F)->getParent()
+                  : record(F->getParamDecl(P.Param - Offset)->getType());
+          Pack =
+              lookupPack(Owner, regionName(Excluded->getRegion()->getName()));
+          P.Projections.clear();
+        } else if (!path(P, Ordinary, &Pack))
+          return false;
+        P.Destroys = Op == "destroys";
+        if (!Pack.empty()) {
+          for (auto *A : Pack) {
+            if (A == Excluded)
+              continue;
+            Path K = P;
+            K.Projections.push_back(A);
+            Arm.Kills.push_back(K);
+          }
+          continue;
+        }
+        if (P.Projections.empty() || !P.Any.isNull() ||
+            isa<const FieldDecl *>(P.Projections.back()) ||
+            (P.Destroys && !typedRegion(P.Projections)))
+          return false;
+        Arm.Kills.push_back(P);
+      } while (take(","));
+      return true;
+    };
+    do {
+      StringRef Op = word();
+      if (!take(Op) || !take("("))
+        return false;
+      if (Op == "one_of") {
+        if (!Trusted || !Offset || !Outcomes.empty())
+          return false;
+        do {
+          if (!take("("))
+            return false;
+          auto &Arm = Outcomes.emplace_back();
+          do {
+            StringRef Kind = word();
+            if (!take(Kind) || !take("(") || !operation(Arm, Kind) ||
+                !take(")"))
+              return false;
+          } while (take(","));
+          if (!take(")"))
+            return false;
+        } while (take(","));
+        if (Outcomes.size() < 2)
           return false;
       } else if (Op == "relocates") {
         Path P;
@@ -592,35 +673,17 @@ struct Contract {
         RelocationSource = dyn_cast<TypeAliasTemplateDecl>(Found.front());
         if (!RelocationSource)
           return false;
-      } else if (Op == "from" || Op == "invalidates" || Op == "destroys") {
+      } else if (Op == "from") {
         do {
           Path P;
-          RegionPack Pack;
-          if (!path(P, Ordinary, Op == "from" ? nullptr : &Pack))
+          if (!path(P))
             return false;
-          if (Op == "from") {
-            if (!P.Origin && P.Param >= Offset) {
-              QualType T = F->getParamDecl(P.Param - Offset)->getType();
-              if (!T->isReferenceType() || (handle(T) && P.Any.isNull()))
-                return false;
-            }
-            From.push_back(P);
-          } else {
-            P.Destroys = Op == "destroys";
-            if (!Pack.empty()) {
-              for (auto *A : Pack) {
-                Path K = P;
-                K.Projections.push_back(A);
-                Kills.push_back(K);
-              }
-              continue;
-            }
-            if (P.Projections.empty() || !P.Any.isNull() ||
-                isa<const FieldDecl *>(P.Projections.back()) ||
-                (P.Destroys && !typedRegion(P.Projections)))
+          if (!P.Origin && P.Param >= Offset) {
+            QualType T = F->getParamDecl(P.Param - Offset)->getType();
+            if (!T->isReferenceType() || (handle(T) && P.Any.isNull()))
               return false;
-            Kills.push_back(P);
           }
+          From.push_back(P);
         } while (take(","));
       } else if (Op == "rebinds" || Op == "invokes") {
         Path A, B;
@@ -657,12 +720,13 @@ struct Contract {
             !B.Any.isNull())
           return false;
         (Op == "same_sequence" ? Same : Separate).emplace_back(A, B);
-      } else
+      } else if (!operation(*this, Op))
         return false;
       if (!take(")"))
         return false;
     } while (take(","));
     return Text.empty() && (!ForwardPack || Construct) &&
+           (Outcomes.empty() || (!Construct && !Assign && Kills.empty())) &&
            (!(Rebind || Invoke || RelocationSource) || Kills.empty());
   }
 };
@@ -1020,9 +1084,33 @@ class Checker {
   bool supportedObject(QualType T) const;
 
   bool Visiting = false;
-  SmallVector<const CXXConstructorDecl *, 4> Constructors;
+  SmallVector<const CXXMethodDecl *, 4> Delegates;
   SmallVector<const FunctionDecl *, 4> Projections;
-  const Value *ConstructionSite = nullptr;
+  const Value *Destination = nullptr;
+  void delegate(const CXXMethodDecl *Method, const Value *Site,
+                ArrayRef<Value> Args, SourceLocation Loc);
+  void applyEffects(const Effects &E, const FunctionDecl *F,
+                    ArrayRef<Value> Args, SourceLocation Loc);
+
+  // Each arm sees the same live loans. Accumulate possible effects in the
+  // summary, but join the slot states only after checking each outcome.
+  template <class Range, class Action>
+  void checkChoice(const Range &Arms, Action Check) {
+    assert(!Arms.empty());
+    State Entry = Slots, Exits;
+    for (auto [I, Arm] : llvm::enumerate(Arms)) {
+      if (I)
+        Slots = Entry;
+      Check(Arm);
+      if (Failed)
+        return;
+      if (I)
+        join(Exits, Slots);
+      else
+        Exits = std::move(Slots);
+    }
+    Slots = std::move(Exits);
+  }
   void construct(const LifetimeOwnsAttr *Region, const Value *Base,
                  ArrayRef<QualType> Refs, ArrayRef<Value> Forwarded,
                  SourceLocation Loc);
@@ -1059,9 +1147,11 @@ class Checker {
       for (const auto &Arg : Forwarded)
         protect(K, Arg, Effect.Destroys, Loc,
                 "construction argument may be invalidated before use");
-      if (ConstructionSite)
-        protect(K, *ConstructionSite, Effect.Destroys, Loc,
-                "constructor may invalidate its destination storage");
+      if (Destination)
+        protect(K, *Destination, Effect.Destroys, Loc,
+                isa<CXXConstructorDecl>(Delegates.back())
+                    ? "constructor may invalidate its destination storage"
+                    : "assignment may invalidate its destination storage");
       if (Failed)
         return;
       bool OwnCleanup =
@@ -1628,6 +1718,39 @@ Value Checker::call(const CallExpr *E) {
   return apply(F, Args, Loc, E);
 }
 
+// Direct reference binding and arithmetic value conversions have no hidden
+// calls. Converting constructors and by-value class copies need more effects.
+static bool directArgument(ASTContext &Ctx, QualType From, QualType To) {
+  return (To->isArithmeticType() && From->isArithmeticType()) ||
+         (To->isReferenceType() &&
+          Ctx.hasSameUnqualifiedType(From, To.getNonReferenceType()));
+}
+
+// Only member candidates participate in class assignment. Ask Sema for the
+// selected overload without synthesizing or evaluating an assignment body.
+static const CXXMethodDecl *selectAssignment(Sema &S, QualType T, QualType Ref,
+                                             SourceLocation Loc) {
+  EnterExpressionEvaluationContext Unevaluated(
+      S, Sema::ExpressionEvaluationContext::Unevaluated);
+  OpaqueValueExpr LHS(Loc, T, VK_LValue);
+  OpaqueValueExpr RHS(Loc, Ref.getNonReferenceType(),
+                      Expr::getValueKindForType(Ref));
+  Expr *Args[] = {&LHS, &RHS};
+  OverloadCandidateSet Candidates(Loc, OverloadCandidateSet::CSK_Operator);
+  S.AddMemberOperatorCandidates(OO_Equal, Loc, Args, Candidates);
+  OverloadCandidateSet::iterator Best;
+  if (Candidates.BestViableFunction(S, Loc, Best) != OR_Success)
+    return nullptr;
+  auto *M = dyn_cast_or_null<CXXMethodDecl>(Best->Function);
+  if (!M || !hasReceiver(M) || M->isVirtual() || M->isVariadic() ||
+      M->getParent() != record(T) || M->getNumParams() != 1 ||
+      !directArgument(S.Context, RHS.getType(),
+                      M->getParamDecl(0)->getType()) ||
+      M->getReturnType()->isRecordType())
+    return nullptr;
+  return M;
+}
+
 // Model T(std::forward<Args>(args)...) without evaluating or instantiating a
 // second constructor body. The wrapper's substituted reference types preserve
 // cv-qualification and value category, unlike the original call expressions.
@@ -1659,17 +1782,10 @@ static const CXXConstructorDecl *selectConstructor(Sema &S, QualType T,
   if (!Ctor || Ctor->isDeleted() || Ctor->isVariadic() ||
       Ctor->getNumParams() != Args.size())
     return nullptr;
-  // Do not silently skip converting constructors, conversion functions, or
-  // copies into by-value class parameters. They need their own effects.
-  for (unsigned I = 0; I < Args.size(); ++I) {
-    QualType From = Args[I]->getType();
-    QualType To = Ctor->getParamDecl(I)->getType();
-    if (To->isArithmeticType() && From->isArithmeticType())
-      continue;
-    if (!To->isReferenceType() ||
-        !S.Context.hasSameUnqualifiedType(From, To.getNonReferenceType()))
+  for (unsigned I = 0; I < Args.size(); ++I)
+    if (!directArgument(S.Context, Args[I]->getType(),
+                        Ctor->getParamDecl(I)->getType()))
       return nullptr;
-  }
   return Ctor;
 }
 
@@ -1696,24 +1812,29 @@ void Checker::construct(const LifetimeOwnsAttr *Region, const Value *Base,
     error(Loc, "unsupported delegated construction or argument conversion");
     return;
   }
-  if (Ctor->isTrivial() && scalarRecord(T))
+  Value Site;
+  if (Base)
+    Site = Base->project(Projection(Region));
+  delegate(Ctor, Base ? &Site : nullptr, Forwarded, Loc);
+}
+
+void Checker::delegate(const CXXMethodDecl *Method, const Value *Site,
+                       ArrayRef<Value> Args, SourceLocation Loc) {
+  if (Method->isTrivial() &&
+      scalarRecord(Method->getFunctionObjectParameterType()))
     return;
-  if (Constructors.size() >= 32 || llvm::is_contained(Constructors, Ctor)) {
-    error(Loc, "recursive delegated construction");
+  if (Delegates.size() >= 32 || llvm::is_contained(Delegates, Method)) {
+    error(Loc, isa<CXXConstructorDecl>(Method)
+                   ? "recursive delegated construction"
+                   : "recursive delegated assignment");
     return;
   }
-  // The caller needs both the receiver and the new region to survive the
-  // constructor. A nested construction must preserve the outer site too.
-  const Value *Previous = ConstructionSite;
-  Value Destination;
-  if (Base) {
-    Destination = Base->project(Projection(Region));
-    ConstructionSite = &Destination;
-  }
-  Constructors.push_back(Ctor);
-  apply(Ctor, Forwarded, Loc);
-  Constructors.pop_back();
-  ConstructionSite = Previous;
+  const Value *Previous = Destination;
+  Destination = Site;
+  Delegates.push_back(Method);
+  apply(Method, Args, Loc);
+  Delegates.pop_back();
+  Destination = Previous;
 }
 
 // The library selects the reference used for each old element (for example,
@@ -1764,7 +1885,7 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
     QualType Element = C.Construct->getElement();
     // A shallow kill would preserve separately allocated descendants.
     // Relocating an owner needs proof that it actually transfers them.
-    if (!supportedElement(Element) || (C.RelocationSource && region(Element)))
+    if (C.RelocationSource && region(Element))
       return false;
     if (!C.From.empty() &&
         (C.From.size() != 1 ||
@@ -1876,6 +1997,47 @@ static bool projectCall(const FunctionDecl *F, ProjectedCall &Out) {
   return true;
 }
 
+void Checker::applyEffects(const Effects &E, const FunctionDecl *F,
+                           ArrayRef<Value> Args, SourceLocation Loc) {
+  auto Forwarded = Args.drop_front(hasReceiver(F));
+  for (const Path &P : E.Kills) {
+    Value K = bind(P, Args);
+    if (K.Sources.empty()) {
+      error(Loc, "cannot establish invalidation target");
+      return;
+    }
+    kill(K, P, Loc, E.Construct || E.Assign ? Forwarded : ArrayRef<Value>());
+    if (Failed)
+      return;
+  }
+  if (E.Construct) {
+    SmallVector<QualType, 4> Refs;
+    for (auto *P : F->parameters())
+      Refs.push_back(P->getType());
+    construct(E.Construct, hasReceiver(F) ? &Args.front() : Destination, Refs,
+              Forwarded, Loc);
+  } else if (E.Assign) {
+    QualType T = E.Assign->getElement();
+    QualType Ref = F->getParamDecl(0)->getType();
+    QualType Source = Ref.getNonReferenceType();
+    if (!supportedElement(Source) || Args.front().Sources.empty() ||
+        Forwarded.front().Sources.empty()) {
+      error(Loc, "unsupported forwarded assignment argument");
+      return;
+    }
+    if (T->isArithmeticType() && Source->isArithmeticType())
+      return;
+    auto *Method =
+        T->isRecordType() ? selectAssignment(S, T, Ref, Loc) : nullptr;
+    if (!Method) {
+      error(Loc, "unsupported delegated assignment or argument conversion");
+      return;
+    }
+    Value Site = Args.front().project(Projection(E.Assign));
+    delegate(Method, &Site, {Site, Forwarded.front()}, Loc);
+  }
+}
+
 Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
                      SourceLocation Loc, const CallExpr *Call) {
   Contract Trusted;
@@ -1979,28 +2141,18 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   for (const auto &[X, Y] : C.Same)
     if (!requireSame(bind(X, Args), bind(Y, Args), Loc))
       error(Loc, "cannot prove arguments belong to the same sequence");
-  for (const Path &P : C.Kills) {
-    Value K = bind(P, Args);
-    if (K.Sources.empty()) {
-      error(Loc, "cannot establish invalidation target");
-      return {};
-    }
-    kill(K, P, Loc,
-         C.Construct ? Args.drop_front(hasReceiver(F)) : ArrayRef<Value>());
-    if (Failed)
-      return {};
-  }
-  if (C.Construct && !Failed) {
-    SmallVector<QualType, 4> Refs;
-    for (auto *P : F->parameters())
-      Refs.push_back(P->getType());
-    construct(C.Construct, hasReceiver(F) ? &Args.front() : ConstructionSite,
-              Refs, Args.drop_front(hasReceiver(F)), Loc);
+  if (Failed)
+    return {};
+  if (C.Outcomes.empty()) {
+    applyEffects(C, F, Args, Loc);
     if (C.RelocationSource && !Failed)
       relocate(C, Args.front(), Loc);
-    if (Failed)
-      return {};
+  } else {
+    checkChoice(C.Outcomes,
+                [&](const Effects &Arm) { applyEffects(Arm, F, Args, Loc); });
   }
+  if (Failed)
+    return {};
   if (C.Rebind && Call)
     store(Call->getArg(C.Rebind->first.Param), bind(C.Rebind->second, Args));
   if (C.Invoke && Call)
@@ -2052,11 +2204,8 @@ void Checker::invokeOne(const Contract::Choice &C, const FunctionDecl *F,
   }
   QualType Self =
       F->getParamDecl(C.Base.Param)->getType().getNonReferenceType();
-  State Entry = Slots;
-  State Exits;
   Visiting = true;
-  llvm::scope_exit Finish([&] { Visiting = false; });
-  for (auto *Region : C.Regions) {
+  checkChoice(C.Regions, [&](auto *Region) {
     QualType T =
         S.Context.getQualifiedType(Region->getElement(), Self.getQualifiers());
     auto *Op = visitorArm(L, S.Context.getLValueReferenceType(T));
@@ -2064,21 +2213,14 @@ void Checker::invokeOne(const Contract::Choice &C, const FunctionDecl *F,
       error(Loc, "cannot verify every visitor alternative");
       return;
     }
-    Slots = Entry;
     Slot Param{Op->getParamDecl(0), nullptr};
     Slots[Param] = Base.project(Projection(Region));
     Calls.push_back(Loc);
     statement(Op->getBody());
     Calls.pop_back();
-    if (Failed)
-      return;
     Slots.erase(Param);
-    if (Exits.empty())
-      Exits = Slots;
-    else
-      join(Exits, Slots);
-  }
-  Slots = std::move(Exits);
+  });
+  Visiting = false;
 }
 
 // A call may run the callback zero or more times. Evaluate its effects in the

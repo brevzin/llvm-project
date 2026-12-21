@@ -984,10 +984,59 @@ a reference to the vector itself survives retirement of its elements.
 
 The [deduction tests](../clang/test/SemaCXX/lifetime-place-deduction.cpp)
 cover methods, non-void wrappers, returns, control flow and inspection. The
-[variant tests](../libcxx/test/libcxx/utilities/variant/lifetime-place-sets.verify.cpp)
+[variant tests](../libcxx/test/libcxx/utilities/variant/lifetime-assignment.verify.cpp)
 include Peter's `f1` and `f2`: both `emplace<0>()` and `emplace<1>()` retire
 all possible old alternatives. The subsequent `++x` therefore requires that
 `x` survive both kills, regardless of which new alternative is created.
+
+### Step 17: assignment or replacement
+
+Consider `Var = std::variant<int, std::vector<int>>`. The four wrappers take
+`(Var& v, int& x)` and end with `++x`. Each inferred contract requires `x`
+to survive each of the following **possible** destructions:
+
+| Wrapper | First statement | Regions that may be destroyed |
+|---|---|---|
+| `f1` | `v.emplace<0>();` | `v.alternatives[0]`, `v.alternatives[1]` |
+| `f2` | `v.emplace<1>();` | `v.alternatives[0]`, `v.alternatives[1]` |
+| `f3` | `v = 5;` | `v.alternatives[1]` |
+| `f4` | `v = std::vector<int>();` | `v.alternatives[0]`, `v.alternatives[1].elements` |
+
+If `v` already holds the target alternative, [variant.assign] assigns to the
+existing object. Otherwise it constructs a new one. Therefore `f3(v, n)`
+can assign 5 and increment the same contained integer to 6. `f4(v, i)` with
+an independent integer preserves a reference to the contained vector but not
+one to its old elements. `f2` makes no such promise about the vector object.
+
+The [libc++ contract](../libcxx/include/variant) for direct replacement uses
+`I` from the selected specialization. Omitting macros and constraints:
+
+```cpp
+[[clang::lifetime_checked(trusted,
+    one_of((assigns(this.alternatives[I], arg)),
+           (destroys(others(this.alternatives[I])),
+            constructs(this.alternatives[I], arg))),
+    from(this))]]
+variant& operator=(Arg&& arg);
+```
+
+`others` selects every other index of that ownership pack. `one_of` starts
+all arms with the same loans. The checker tests each arm's preconditions,
+unions possible kills, joins the resulting states and applies the common
+return origin. It doesn't assume an active index. The second arm can
+invalidate the forwarded source: `v = w[0]` is rejected when `w` is the
+contained vector. The first arm selects the actual assignment operator with
+Sema; the constructor needn't have the same effects. See the [independent
+storage test](../clang/test/SemaCXX/lifetime-place-assignment.cpp).
+
+This is not yet a general transfer model. Move construction and assignment of
+vectors with arithmetic elements and the default allocator conservatively
+invalidate source loans rather than tracking them into the destination.
+Move assignment also destroys the destination's old elements. A converting
+variant assignment that might construct an intermediate temporary and then
+move it needs a third operation and has no contract yet. Copying the variant
+itself, hidden argument conversions, and exceptional continuations are outside
+this experiment.
 
 ### Open question: virtual dispatch
 

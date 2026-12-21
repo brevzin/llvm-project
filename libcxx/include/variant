@@ -1258,6 +1258,13 @@ public:
              class _Tp  = __variant_detail::__best_match_t<_Arg, _Types...>,
              size_t _Ip = __find_detail::__find_unambiguous_index_sfinae<_Tp, _Types...>::value,
              enable_if_t<is_assignable_v<_Tp&, _Arg> && is_constructible_v<_Tp, _Arg>, int> = 0>
+  // The remaining exception-safety path in __assign_alt constructs an
+  // intermediate object before moving it into place and needs both effects.
+  _LIBCPP_LIFETIME_WHEN(is_nothrow_constructible_v<_Tp, _Arg> || !is_nothrow_move_constructible_v<_Tp>)
+  _LIBCPP_LIFETIME_TRUSTED(__one_of__((__assigns__(this.__alternatives__[_Ip], __arg)),
+                                     (__destroys__(__others__(this.__alternatives__[_Ip])),
+                                      __constructs__(this.__alternatives__[_Ip], __arg))),
+                           __from__(this))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 variant&
   operator=(_Arg&& __arg) noexcept(is_nothrow_assignable_v<_Tp&, _Arg> && is_nothrow_constructible_v<_Tp, _Arg>) {
     __impl_.template __assign<_Ip>(std::forward<_Arg>(__arg));
