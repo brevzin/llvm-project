@@ -303,6 +303,7 @@ struct Contract : Effects {
     RegionPack Regions;
   };
   std::optional<Choice> InvokeOne;
+  const LifetimeOwnsAttr *Relocated = nullptr;
   TypeAliasTemplateDecl *RelocationSource = nullptr;
   bool Contextual = false;
   bool External = false;
@@ -568,7 +569,7 @@ struct Contract : Effects {
     auto operation = [&](Effects &Arm, StringRef Op) {
       if (Op == "constructs" || Op == "assigns") {
         Path P;
-        if (!Trusted || Arm.Construct || Arm.Assign ||
+        if (!Trusted || Relocated || Arm.Construct || Arm.Assign ||
             (!Offset && !isa<CXXConstructorDecl>(F)) || word() != "this" ||
             !path(P, Construction) || P.Projections.size() != 1 ||
             !P.Any.isNull())
@@ -686,9 +687,12 @@ struct Contract : Effects {
           return false;
       } else if (Op == "relocates") {
         Path P;
-        if (!Offset || !Construct || RelocationSource || word() != "this" ||
-            !path(P) || P.Projections.size() != 1 || !P.Any.isNull() ||
-            typedRegion(P.Projections) != Construct || !take(","))
+        if (!Trusted || !Offset || Relocated || word() != "this" || !path(P) ||
+            P.Projections.size() != 1 || !P.Any.isNull() || !take(","))
+          return false;
+        Relocated = typedRegion(P.Projections);
+        if (!Relocated || !supportedElement(Relocated->getElement()) ||
+            (Construct && Relocated != Construct))
           return false;
         auto *Owner = cast<CXXMethodDecl>(F)->getParent();
         auto *Name = &F->getASTContext().Idents.get(word());
@@ -758,7 +762,8 @@ struct Contract : Effects {
            (!Storage || Outcomes.empty()) &&
            ((!Storage && Outcomes.empty()) ||
             (!Construct && !Assign && Kills.empty())) &&
-           (!(Rebind || Invoke || RelocationSource) || Kills.empty());
+           (!Relocated || (!Storage && !Assign && Outcomes.empty())) &&
+           (!(Rebind || Invoke || Relocated) || Kills.empty());
   }
 };
 
@@ -938,9 +943,9 @@ bool localDestruction(QualType T, const Contracts &Specs,
     if (!Dtor || Dtor->isDeleted() || Dtor->isVirtual() || !available(Dtor))
       return false;
     bool Trusted = hasEmptyTrustedContract(Dtor);
-    // Trust an explicitly audited defaulted cleanup of opaque storage, not
-    // the element destructors. Ownership alone never hides a field or base.
-    if (Dtor->isDefaulted() && Trusted && D->hasAttr<LifetimeOwnsAttr>())
+    // An audited destructor covers the entire opaque representation,
+    // including unions, but not the element destructors checked above.
+    if (Trusted && D->hasAttr<LifetimeOwnsAttr>())
       return true;
     if (!Dtor->isDefaulted()) {
       auto I = Specs.find(Dtor->getCanonicalDecl());
@@ -1251,7 +1256,8 @@ class Checker {
   void expire(const VarDecl *Root, SourceLocation Loc) {
     for (auto &[D, V] : Slots)
       for (Place P : V.Sources)
-        if (P.Root == Root && !P.external() && !V.Dead.isValid())
+        if (P.Root == Root && !P.external() && !V.Dead.isValid() &&
+            !isa_and_nonnull<StringLiteral>(P.Temporary))
           V.Dead = Loc;
   }
   Slot slot(const Expr *E) const {
@@ -1495,6 +1501,8 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     error(E->getExprLoc(), "analysis step limit exceeded");
     return {};
   }
+  if (isa<StringLiteral>(E))
+    return Value(Place{nullptr, E});
   if (isa<CXXThisExpr>(E)) {
     auto Self = Slots.find({});
     if (Self == Slots.end() || !Calls.empty())
@@ -1593,6 +1601,10 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     case CK_NoOp:
     case CK_ConstructorConversion:
       return eval(C->getSubExpr(), Init);
+    case CK_ArrayToPointerDecay:
+      if (isa<StringLiteral>(C->getSubExpr()->IgnoreParens()))
+        return eval(C->getSubExpr());
+      return unsupported(E);
     case CK_LValueToRValue:
     case CK_IntegralCast:
     case CK_IntegralToBoolean:
@@ -1781,6 +1793,8 @@ Value Checker::call(const CallExpr *E) {
 // Direct reference binding and arithmetic value conversions have no hidden
 // calls. Converting constructors and by-value class copies need more effects.
 static bool directArgument(ASTContext &Ctx, QualType From, QualType To) {
+  if (From->isArrayType() && To->isPointerType())
+    return Ctx.hasSameType(Ctx.getArrayDecayedType(From), To);
   return (To->isArithmeticType() && From->isArithmeticType()) ||
          (To->isReferenceType() &&
           Ctx.hasSameUnqualifiedType(From, To.getNonReferenceType()));
@@ -1855,7 +1869,10 @@ void Checker::construct(const LifetimeOwnsAttr *Region, const Value *Base,
   QualType T = Region->getElement();
   for (unsigned I = 0; I < Forwarded.size(); ++I) {
     QualType Arg = Refs[I].getNonReferenceType();
-    if (Forwarded[I].Sources.empty() || !supportedElement(Arg)) {
+    const auto &Sources = Forwarded[I].Sources;
+    bool Literal = Arg->isArrayType() && Sources.size() == 1 &&
+                   isa_and_nonnull<StringLiteral>(Sources.front().Temporary);
+    if (Sources.empty() || (!supportedElement(Arg) && !Literal)) {
       error(Loc, "unsupported forwarded construction argument");
       return;
     }
@@ -1897,12 +1914,58 @@ void Checker::delegate(const CXXMethodDecl *Method, const Value *Site,
   Destination = Previous;
 }
 
+bool trustedContract(const FunctionDecl *F, Contract &C);
+
+// A collection of owners conflates indices. We cannot rename one arbitrary
+// element's allocation on behalf of all the others. Instead, prove that the
+// actual constructor preserves the same region for *each* old element.
+static bool transfersStorage(const CXXConstructorDecl *Ctor,
+                             const Contract &C) {
+  if (!Ctor->isMoveConstructor() || !C.Storage ||
+      C.Storage->Source.Projections != C.Storage->Target.Projections)
+    return false;
+  const auto *D = Ctor->getParent();
+  auto *Moved = typedRegion(C.Storage->Source.Projections);
+  for (auto *A : D->specific_attrs<LifetimeOwnsAttr>())
+    if (A != Moved)
+      return false;
+  // Shallow invalidation spares *all* separately allocated descendants.
+  // A transfer of just one region says nothing about sibling subowners,
+  // including ones hidden behind ordinary aggregate fields.
+  if (D->hasAttr<LifetimeRegionAliasAttr>() || D->hasAttr<LifetimeRegionAttr>())
+    return false;
+  SmallVector<const CXXRecordDecl *, 4> Work{D};
+  llvm::SmallPtrSet<const CXXRecordDecl *, 8> Seen;
+  while (!Work.empty()) {
+    auto *Parent = Work.pop_back_val();
+    if (!Seen.insert(Parent).second)
+      continue;
+    auto enqueue = [&](QualType T) {
+      T = D->getASTContext().getBaseElementType(T);
+      if (!T->isRecordType())
+        return true;
+      auto *Child = record(T);
+      if (!Child || region(T))
+        return false;
+      Work.push_back(Child);
+      return true;
+    };
+    for (const auto &Base : Parent->bases())
+      if (!enqueue(Base.getType()))
+        return false;
+    for (const auto *Field : Parent->fields())
+      if (!enqueue(Field->getType()))
+        return false;
+  }
+  return true;
+}
+
 // The library selects the reference used for each old element (for example,
 // const T& rather than T&& when a move might throw). Only instantiate the
 // selector on growth: an observer can work with an incomplete element type.
 void Checker::relocate(const Contract &C, const Value &Base,
                        SourceLocation Loc) {
-  QualType T = C.Construct->getElement();
+  QualType T = C.Relocated->getElement();
   if (!canDestroy(T)) {
     error(Loc, "element destruction is not known to be confined to its "
                "ownership tree");
@@ -1919,10 +1982,23 @@ void Checker::relocate(const Contract &C, const Value &Base,
     error(Loc, "expected a relocation source reference to the element type");
     return;
   }
-  // With no stored loans or owned descendants, each old element has the
-  // same independent proof. No particular capacity or trip count is assumed.
-  Value Elements = Base.project(Projection(C.Construct));
-  construct(C.Construct, &Base, Ref, Elements, Loc);
+  Value Elements = Base.project(Projection(C.Relocated));
+  Path Retirement{0, false, {C.Relocated}};
+  if (region(T)) {
+    const auto *Ctor = selectConstructor(S, T, Ref, Loc);
+    Contract Move;
+    if (!Ctor || !Ctor->isCopyOrMoveConstructor() ||
+        !trustedContract(Ctor, Move) || Move.Construct ||
+        !Move.Separate.empty() || !Move.Same.empty()) {
+      error(Loc, "cannot verify owner relocation");
+    } else {
+      // With a single source argument, any declared kills are already
+      // covered by deep retirement. A transfer proof permits a shallow one.
+      Retirement.Destroys = !transfersStorage(Ctor, Move);
+    }
+  } else {
+    construct(C.Relocated, &Base, Ref, Elements, Loc);
+  }
   if (Failed) {
     S.Diag(Loc, diag::note_place_set)
         << ("while checking relocation from '" +
@@ -1930,7 +2006,7 @@ void Checker::relocate(const Contract &C, const Value &Base,
             "'");
     return;
   }
-  kill(Elements, Path{0, false, {C.Construct}}, Loc, {});
+  kill(Elements, Retirement, Loc, {});
 }
 
 // Bind a trusted template's contract on the selected specialization. Use the
@@ -1943,10 +2019,6 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
     return false;
   if (C.Construct) {
     QualType Element = C.Construct->getElement();
-    // A shallow kill would preserve separately allocated descendants.
-    // Relocating an owner needs proof that it actually transfers them.
-    if (C.RelocationSource && region(Element))
-      return false;
     if (!C.From.empty() &&
         (C.From.size() != 1 ||
          typedRegion(C.From.front().Projections) != C.Construct ||
@@ -2239,7 +2311,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     transfer(*C.Storage, Args, Object, Initializing, Loc);
   } else if (C.Outcomes.empty()) {
     applyEffects(C, F, Args, Loc);
-    if (C.RelocationSource && !Failed)
+    if (C.Relocated && !Failed)
       relocate(C, Args.front(), Loc);
   } else {
     checkChoice(C.Outcomes,

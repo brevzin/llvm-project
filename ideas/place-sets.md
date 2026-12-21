@@ -886,7 +886,7 @@ checks cleanup of the old elements. It requires this proof even when an
 implementation might optimize relocation to a byte copy. No allocator or
 copy-versus-move policy is built into Clang.
 
-One representative old element suffices only because this slice admits
+One representative old element sufficed in Step 14 because it admitted only
 arithmetic types and nonpolymorphic records with arithmetic fields, no bases,
 no owned descendants and no stored loans. A nontrivial destructor needs a
 local destruction contract. Insertion can have effects through forwarded
@@ -1079,6 +1079,48 @@ so the checker can instead publish deep invalidations. Likewise when moving
 one unknown member of a collection, it must not silently move all siblings.
 See the [generic tests](../clang/test/SemaCXX/lifetime-place-transfer.cpp)
 and [libc++ tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-transfer.verify.cpp).
+
+### Step 19: relocating an owner vs transferring the whole collection
+
+```cpp
+std::vector<std::vector<int>> rows;
+auto& row = rows.emplace_back(3, 42);
+int& x = row[0];
+rows.emplace_back();
+++x;         // OK: the inner allocation was transferred
+row.clear(); // error: the row object itself may have moved
+```
+
+`rows.reserve(n)` and `rows.emplace_back(...)` use the same relocation
+proof. The checker asks which constructor the library selects for an old
+row. A trusted transfer of the row's sole, separately allocated region to
+the corresponding region of its successor justifies `invalidates(rows.elements)`.
+This retires each row object but spares the storage below it. Copying the row
+instead would not establish that guarantee, even with `disjoint`. A later
+`rows.clear()` still retires both levels. `-Rlifetime-contract` shows this
+distinction at wrapper boundaries.
+
+```cpp
+std::vector<std::string> words;
+auto& word = words.emplace_back("hello");
+char& c = word[0];
+words.emplace_back();
+++c;         // error: the characters might have been inline
+```
+
+[The string contract](../libcxx/include/string) declares `owns(characters, CharT)`
+without `disjoint`, and invalidates rather than transfers on move. The
+relocation summary is `destroys(words.elements)`. The same answer applies to
+128 characters: a particular heap representation isn't a portable promise.
+In contrast, **moving the outer vector** transfers its entire allocation.
+No string is moved, so even a short string's characters survive that operation.
+
+The current string slice is `char` with standard traits and allocator. The
+checker can pass string literals to constructor overload resolution, including
+array-to-pointer decay. A trusted cleanup of opaque storage (such as a string's
+union) covers the representation but not arbitrary owned element destructors.
+See the [nested tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-nested.verify.cpp)
+and [copy-vs-transfer control](../clang/test/SemaCXX/lifetime-place-relocate-owner.cpp).
 
 ### Open question: virtual dispatch
 

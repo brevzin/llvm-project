@@ -729,8 +729,15 @@ struct __padding {
 template <>
 struct __padding<0> {};
 
+// Short strings may store their characters inside the owner. Neither a
+// direct move nor relocation promises to preserve a character's address.
+#  define _LIBCPP_STRING_OPERATION                                                                                     \
+    _LIBCPP_LIFETIME_WHEN(__is_same(_CharT, char) && __is_same(_Traits, char_traits<char>) &&                         \
+                          __is_same(_Allocator, allocator<char>))
+#  define _LIBCPP_STRING_BORROW _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_TRUSTED(__from__(this.__characters__))
+
 template <class _CharT, class _Traits, class _Allocator>
-class basic_string {
+class _LIBCPP_OWNS(__characters__, _CharT) basic_string {
 public:
   using __self _LIBCPP_NODEBUG         = basic_string;
   using __self_view _LIBCPP_NODEBUG    = basic_string_view<_CharT, _Traits>;
@@ -941,6 +948,7 @@ private:
 public:
   _LIBCPP_TEMPLATE_DATA_VIS static const size_type npos = -1;
 
+  _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 basic_string()
       _NOEXCEPT_(is_nothrow_default_constructible<allocator_type>::value)
       : __rep_() {
@@ -975,6 +983,7 @@ public:
   }
 
 #  ifndef _LIBCPP_CXX03_LANG
+  _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_TRUSTED(__invalidates__(__str.__characters__))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 basic_string(basic_string&& __str)
 #    if _LIBCPP_STD_VER <= 14
       _NOEXCEPT_(is_nothrow_move_constructible<allocator_type>::value)
@@ -1007,6 +1016,7 @@ public:
 #  endif // _LIBCPP_CXX03_LANG
 
   template <__enable_if_t<__is_allocator_v<_Allocator>, int> = 0>
+  _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 basic_string(const _CharT* _LIBCPP_DIAGNOSE_NULLPTR __s) {
     _LIBCPP_ASSERT_NON_NULL(__s != nullptr, "basic_string(const char*) detected nullptr");
     __init(__s, traits_type::length(__s));
@@ -1038,6 +1048,7 @@ public:
     __init(__s, __n);
   }
 
+  _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 basic_string(size_type __n, _CharT __c) { __init(__n, __c); }
 
 #  if _LIBCPP_STD_VER >= 23
@@ -1155,6 +1166,7 @@ public:
   // TODO(boomanaiden154): Once we mark this in destructors as dead on return,
   // we can use a normal call to __reset_internal_buffer and remove the extra
   // __rep constructor.
+  _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_TRUSTED()
   inline _LIBCPP_CONSTEXPR_SINCE_CXX20 ~basic_string() {
     __reset_internal_buffer(__rep(__uninitialized_tag()));
   }
@@ -1175,6 +1187,8 @@ public:
   }
 
 #  ifndef _LIBCPP_CXX03_LANG
+  _LIBCPP_STRING_OPERATION
+  _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__characters__, __str.__characters__), __from__(this))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 basic_string&
   operator=(basic_string&& __str) noexcept(__noexcept_move_assign_container<_Allocator, __alloc_traits>::value) {
     __move_assign(__str, integral_constant<bool, __alloc_traits::propagate_on_container_move_assignment::value>());
@@ -1289,12 +1303,14 @@ public:
   _LIBCPP_DEPRECATED_IN_CXX20 _LIBCPP_HIDE_FROM_ABI void reserve() _NOEXCEPT { shrink_to_fit(); }
 #  endif
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 void shrink_to_fit() _NOEXCEPT;
+  _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__characters__))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 void clear() _NOEXCEPT;
 
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 bool empty() const _NOEXCEPT {
     return size() == 0;
   }
 
+  _LIBCPP_STRING_BORROW
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 const_reference
   operator[](size_type __pos) const _NOEXCEPT {
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(__pos <= size(), "string index out of bounds");
@@ -1304,6 +1320,7 @@ public:
     return *(data() + __pos);
   }
 
+  _LIBCPP_STRING_BORROW
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 reference
   operator[](size_type __pos) _NOEXCEPT {
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(__pos <= size(), "string index out of bounds");
@@ -1742,14 +1759,17 @@ public:
   // [string.ops]
   // ------------
 
+  _LIBCPP_STRING_BORROW
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 const value_type* c_str() const _NOEXCEPT {
     return data();
   }
 
+  _LIBCPP_STRING_BORROW
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 const value_type* data() const _NOEXCEPT {
     return std::__to_address(__get_pointer());
   }
 #  if _LIBCPP_STD_VER >= 17
+  _LIBCPP_STRING_BORROW
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 value_type* data() _NOEXCEPT {
     return std::__to_address(__get_pointer());
   }
@@ -3338,6 +3358,7 @@ inline _LIBCPP_CONSTEXPR_SINCE_CXX20 void basic_string<_CharT, _Traits, _Allocat
 }
 
 template <class _CharT, class _Traits, class _Allocator>
+_LIBCPP_STRING_OPERATION
 inline _LIBCPP_CONSTEXPR_SINCE_CXX20 void basic_string<_CharT, _Traits, _Allocator>::clear() _NOEXCEPT {
   size_type __old_size;
   if (__is_long()) {
@@ -3973,6 +3994,9 @@ inline constexpr bool __format::__enable_insertable<std::basic_string<wchar_t>> 
 #  endif
 
 _LIBCPP_END_EXPLICIT_ABI_ANNOTATIONS
+#  undef _LIBCPP_STRING_BORROW
+#  undef _LIBCPP_STRING_OPERATION
+
 _LIBCPP_END_NAMESPACE_STD
 
 _LIBCPP_POP_MACROS
