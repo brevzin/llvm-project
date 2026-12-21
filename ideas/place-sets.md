@@ -763,10 +763,9 @@ public:
     variant();
 
     template<size_t I, class... Args>
-    [[clang::lifetime_when(sizeof...(Args) == 0)]]
     [[clang::lifetime_checked(trusted, destroys(this.alternatives...),
-        constructs(this.alternatives[I]), from(this.alternatives[I]))]]
-    variant_alternative_t<I, variant>& emplace(Args&&...);
+        constructs(this.alternatives[I], args...), from(this.alternatives[I]))]]
+    variant_alternative_t<I, variant>& emplace(Args&&... args);
 
     template<class Self, class F>
     [[clang::lifetime_checked(trusted, invokes_one(fn, self.alternatives...))]]
@@ -784,13 +783,11 @@ public:
   **and its descendants**. `from(this.alternatives[I])` names the fresh region
   after those kills. An index is a decimal constant or a named integral
   function template parameter, not necessarily the first template argument.
-- `constructs` checks the indicated element's default construction, both for
-  index zero and for emplacement. This admits `variant<vector<int>, int>`
-  as well as the other order. So far the proof is limited to arithmetic
-  types and modeled owners with an unambiguous, trusted, effect-free nullary
-  constructor. This is not general overload resolution or forwarding of
-  constructor effects. Trusting the defaulted destructor covers the opaque
-  storage machinery; the checker still checks destruction of every owned type.
+- `constructs` checks the indicated element's construction. This admits
+  `variant<vector<int>, int>` as well as the other order. The spelling above
+  includes Step 13's forwarding extension. Trusting the defaulted destructor
+  covers the opaque storage machinery; the checker still checks destruction
+  of every owned type.
 - `invokes_one` promises a synchronous call on one of the named regions. It
   does not promise the visitor is safe. For now this covers an lvalue source
   and a captureless generic void lambda with exact reference bindings.
@@ -803,6 +800,48 @@ An independent integer passes; `w[0]` does not. Moving `++x` before the visit
 removes the requirement but leaves old element borrows stale. `w` itself
 survives. An explicit interface still needs to supply the disjointness proof;
 `destroys(v.alternatives[1].elements)` alone cannot justify the later `++x`.
+
+### Step 13: construction is a delegated call
+
+In `constructs(path, args...)`, the selected region determines `T`. The
+checker asks Clang's initialization machinery which constructor would be used
+for `T(std::forward<Args>(args)...)`, preserving the instantiated parameters'
+cv-qualifications and reference categories. It applies that constructor's
+contract to the actual argument places. Trusting `emplace` grants no trust to
+an unknown constructor. This works for a [single-slot owner](../clang/test/SemaCXX/lifetime-place-construction.cpp)
+as well as [libc++ variant](../libcxx/test/libcxx/utilities/variant/lifetime-place-sets.verify.cpp).
+
+Order matters even if the constructed type is just `int`. Compare these
+calls independently:
+
+```cpp
+std::variant<int, std::vector<int>> v;
+auto& old = v.emplace<1>(3, 42);
+v.emplace<0>(old[0]);     // error: the forwarded int& would dangle
+v.emplace<0>(old[0] + 0); // OK: the load precedes destruction
+```
+
+1. Bind the arguments. An lvalue passed to a forwarding reference has not
+   yet been copied, even when the eventual constructor takes it by value.
+2. Apply the wrapper's possible invalidations. Every forwarded source has to
+   survive until construction.
+3. Check the selected constructor's preconditions and apply its effects.
+   It can invalidate unrelated loans, but not its destination storage.
+4. Only now establish the fresh `from` result.
+
+For example, `Reset(vector<int>& v, int& x) : saved(x) { v.clear(); }`
+can be checked with `destroys(v.elements)`. The constructor reads `x` before
+clearing `v`. If a different overload taking `int&&` doesn't clear `v`,
+only the first overload invalidates a caller's existing element borrows.
+
+The current forwarding syntax names one complete parameter pack. Direct
+reference bindings and arithmetic value conversions are supported. The
+checker can verify member initializers and bodies for records with only
+arithmetic fields, no bases and trivial cleanup. Owners still need an audited
+representation. User-defined argument conversions, by-value class copies,
+omitted default arguments and new stored-borrow representations require
+additional effects and are rejected. This does not yet model the relocation
+loop inside `vector` growth.
 
 ### Open question: virtual dispatch
 

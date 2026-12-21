@@ -169,6 +169,7 @@ public:
   }
 #endif
 
+  _LIBCPP_VECTOR_SCALAR_OPERATION _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector(size_type __n, const value_type& __x) {
     auto __guard = std::__make_exception_guard(__destroy_vector(*this));
     if (__n > 0) {

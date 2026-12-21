@@ -96,9 +96,45 @@ void captured() {
   v.visit([&](auto&) { ++x; }); // expected-error {{expected a captureless generic visitor}}
 }
 
-void unsupported_arguments() {
+void with_arguments() {
   Var v;
-  v.emplace<1>(5); // expected-error {{has no verified lifetime contract}}
+  auto& first = v.emplace<1>(5);
+  int n = first[0];
+  auto& second = v.emplace<1>(3, n);
+  ++second[0];
+  int& x = v.emplace<0>(42);
+  ++x;
+}
+
+void forwarded_after_destruction() {
+  Var v;
+  auto& old = v.emplace<1>(3, 42);
+  // Even though the result is an int, forwarding delays the load.
+  v.emplace<0>(old[0]); // expected-error {{construction argument may be invalidated before use}}
+}
+
+void snapshot_before_destruction() {
+  Var v;
+  auto& old = v.emplace<1>(3, 42);
+  v.emplace<0>(old[0] + 0);
+}
+
+struct Reset {
+  int saved;
+  [[clang::destroys(source.elements)]]
+  Reset(std::vector<int>& source, int& value) : saved(value) { source.clear(); }
+  Reset(std::vector<int>&, int&& value) : saved(value) {}
+};
+
+void delegated_effects() {
+  std::variant<std::monostate, Reset> v;
+  std::vector<int> source{42};
+  int& x = source[0];
+  v.emplace<1>(source, 5);
+  ++x;
+  auto& reset = v.emplace<1>(source, x); // expected-note {{borrow invalidated here}}
+  ++reset.saved;
+  ++x; // expected-error {{use of invalidated borrow}}
 }
 
 struct [[clang::owns(items, int)]] Unchecked {

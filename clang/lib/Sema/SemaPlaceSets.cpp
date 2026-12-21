@@ -9,6 +9,8 @@
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/StmtCXX.h"
+#include "clang/Sema/EnterExpressionEvaluationContext.h"
+#include "clang/Sema/Initialization.h"
 #include "clang/Sema/Sema.h"
 #include "clang/Sema/SemaDiagnostic.h"
 #include "llvm/ADT/ScopeExit.h"
@@ -165,6 +167,22 @@ bool region(QualType T) {
     if (enabled(D, A->getCondition()))
       return true;
   return false;
+}
+
+// These constructors can have effects, but no borrow can escape through the
+// newly constructed object. Other representations need a storage contract.
+bool scalarRecord(QualType T) {
+  auto *D = record(T);
+  return D && !D->isUnion() && !D->getNumBases() && !D->isLambda() &&
+         !D->isPolymorphic() && D->hasTrivialDestructor() && !region(T) &&
+         !D->hasAttr<LifetimeHandleAttr>() &&
+         llvm::all_of(D->fields(), [](const FieldDecl *F) {
+           return F->getType()->isArithmeticType();
+         });
+}
+
+bool supportedElement(QualType T) {
+  return T->isArithmeticType() || region(T) || scalarRecord(T);
 }
 
 // Instantiation of an out-of-line definition may replace parameter names and
@@ -394,9 +412,13 @@ struct Contract {
   }
 
   bool parse(const FunctionDecl *F, const FunctionDecl *Source) {
-    if (F->getNumParams() != Source->getNumParams() &&
-        !(F->getNumParams() == 0 && Source->getNumParams() == 1 &&
-          Source->getParamDecl(0)->isParameterPack()))
+    // A forwarding pack binds as a unit, never as a single parameter at
+    // the spelling's index. Other contracts require a one-to-one mapping.
+    const ParmVarDecl *ForwardPack = nullptr;
+    if (Source->getNumParams() == 1 &&
+        Source->getParamDecl(0)->isParameterPack())
+      ForwardPack = Source->getParamDecl(0);
+    if (!ForwardPack && F->getNumParams() != Source->getNumParams())
       return false;
     StringRef Text = Source->getAttr<LifetimeCheckedAttr>()->getContract();
     auto word = [&]() { return Text.split(' ').first; };
@@ -417,7 +439,7 @@ struct Contract {
         P.Param = 0;
         T = cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
       } else {
-        for (unsigned I = 0; I != F->getNumParams(); ++I) {
+        for (unsigned I = 0; !ForwardPack && I != F->getNumParams(); ++I) {
           const auto *V = Source->getParamDecl(I);
           if (V->getIdentifier() && take(V->getName())) {
             P.Param = I + Offset;
@@ -488,8 +510,10 @@ struct Contract {
       return P.Param < Offset || T->isReferenceType() || handle(T);
     };
     if (Text.empty())
-      return true;
+      return !ForwardPack;
     Trusted = take("trusted");
+    if (ForwardPack && !Trusted)
+      return false;
     External = !Trusted && take("external");
     if (Trusted || External) {
       if (Text.empty())
@@ -498,7 +522,8 @@ struct Contract {
         return false;
     } else if (take("contextual")) {
       Contextual = true;
-      return Text.empty() && F->getReturnType()->isVoidType();
+      return Text.empty() && !isa<CXXConstructorDecl>(F) &&
+             F->getReturnType()->isVoidType();
     }
     if (Trusted && take("invokes_one")) {
       auto &C = InvokeOne.emplace();
@@ -520,9 +545,18 @@ struct Contract {
         return false;
       if (Op == "constructs") {
         Path P;
-        if (!Trusted || Construct || F->getNumParams() ||
+        if (!Trusted || Construct || (!Offset && !isa<CXXConstructorDecl>(F)) ||
             !path(P, Construction) || P.Projections.size() != 1 ||
             !P.Any.isNull())
+          return false;
+        if (ForwardPack) {
+          if (!ForwardPack->getIdentifier() || !take(",") ||
+              !take(ForwardPack->getName()) || !take("...") ||
+              llvm::any_of(F->parameters(), [](const ParmVarDecl *D) {
+                return !D->getType()->isReferenceType();
+              }))
+            return false;
+        } else if (F->getNumParams())
           return false;
         Construct = typedRegion(P.Projections);
         if (!Construct)
@@ -597,7 +631,8 @@ struct Contract {
       if (!take(")"))
         return false;
     } while (take(","));
-    return Text.empty() && (!(Rebind || Invoke) || Kills.empty());
+    return Text.empty() && (!ForwardPack || Construct) &&
+           (!(Rebind || Invoke) || Kills.empty());
   }
 };
 
@@ -917,10 +952,19 @@ class Checker {
   bool supportedObject(QualType T) const;
 
   bool Visiting = false;
+  SmallVector<const CXXConstructorDecl *, 4> Constructors;
+  const Value *ConstructionSite = nullptr;
+  void construct(const LifetimeOwnsAttr *Region, const FunctionDecl *F,
+                 ArrayRef<Value> Args, SourceLocation Loc);
   void invokeOne(const Contract::Choice &C, const FunctionDecl *F,
                  ArrayRef<Value> Args, SourceLocation Loc);
+  bool invalidates(const Place &K, const Value &Loan, bool Destroys) const {
+    return llvm::any_of(Loan.Sources, [&](const Place &P) {
+      return K.sameRoot(P) ? K.retires(P, Destroys) : overlaps(K, P);
+    });
+  }
   void kill(const Value &V, const Path &Effect, SourceLocation Loc,
-            bool Delegated) {
+            bool Delegated, ArrayRef<Value> Forwarded) {
     ++Mutations;
     bool NeedsDestroy = false;
     if (Effect.Destroys) {
@@ -935,6 +979,18 @@ class Checker {
       NeedsDestroy = !Element->isScalarType();
     }
     for (const Place &K : V.Sources) {
+      // The forwarding references bind before destruction, but even a
+      // by-value constructor parameter is initialized *after* destruction.
+      for (const auto &Arg : Forwarded)
+        if (invalidates(K, Arg, Effect.Destroys)) {
+          error(Loc, "construction argument may be invalidated before use");
+          return;
+        }
+      if (ConstructionSite &&
+          invalidates(K, *ConstructionSite, Effect.Destroys)) {
+        error(Loc, "constructor may invalidate its destination storage");
+        return;
+      }
       bool OwnCleanup =
           isa<CXXDestructorDecl>(Function) && K.Receiver && !K.Incoming;
       if (Spec.Infer && K.external() && !Failed) {
@@ -1088,7 +1144,17 @@ public:
       }
       Slots[{Spec.Infer->Callable, nullptr}] = Closure;
     }
-    if (auto *Ctor = dyn_cast<CXXConstructorDecl>(Function)) {
+    if (auto *Ctor = dyn_cast<CXXConstructorDecl>(Function);
+        Ctor && !handle(Ctor->getFunctionObjectParameterType())) {
+      for (auto *Init : Ctor->inits()) {
+        if (!Init->isMemberInitializer()) {
+          error(Init->getSourceLocation(),
+                "unsupported constructor initializer");
+          return;
+        }
+        statement(Init->getInit());
+      }
+    } else if (Ctor) {
       // Constructor initializers execute outside the CompoundStmt. The new
       // handle's carried loan is the result, even though the return type is
       // void.
@@ -1224,7 +1290,8 @@ Value Checker::eval(const Expr *E) {
       if (!C->getNumArgs() && canDestroy(C->getType()))
         return {};
     }
-    if (!handle(C->getType()) && !owner(C->getType())) {
+    if (!handle(C->getType()) && !owner(C->getType()) &&
+        !scalarRecord(C->getType())) {
       if (region(C->getType()))
         error(E->getExprLoc(), "owner destruction is not known to be confined "
                                "to its ownership tree");
@@ -1391,23 +1458,93 @@ Value Checker::call(const CallExpr *E) {
   return apply(F, Args, Loc, E);
 }
 
-// constructs(path) currently permits only effect-free default construction.
-// Trusting the storage operation does not trust arbitrary element constructors.
-bool canDefaultConstruct(QualType T) {
-  if (T->isArithmeticType())
-    return true;
-  if (!region(T))
-    return false;
-  const CXXConstructorDecl *Default = nullptr;
-  for (auto *Ctor : record(T)->ctors()) {
-    if (!Ctor->isDefaultConstructor())
-      continue;
-    if (Default || Ctor->getNumParams() || Ctor->isDeleted() ||
-        Ctor->isVariadic())
-      return false;
-    Default = Ctor;
+// Model T(std::forward<Args>(args)...) without evaluating or instantiating a
+// second constructor body. The wrapper's substituted reference types preserve
+// cv-qualification and value category, unlike the original call expressions.
+static const CXXConstructorDecl *selectConstructor(Sema &S, QualType T,
+                                                   const FunctionDecl *F,
+                                                   SourceLocation Loc) {
+  SmallVector<Expr *, 4> Args;
+  for (auto *P : F->parameters()) {
+    QualType Ref = P->getType();
+    Args.push_back(new (S.Context) OpaqueValueExpr(
+        Loc, Ref.getNonReferenceType(), Expr::getValueKindForType(Ref)));
   }
-  return Default && available(Default) && hasEmptyTrustedContract(Default);
+  EnterExpressionEvaluationContext Unevaluated(
+      S, Sema::ExpressionEvaluationContext::Unevaluated);
+  auto Entity = InitializedEntity::InitializeTemporary(T);
+  auto Kind = Args.empty() ? InitializationKind::CreateValue(Loc, Loc, Loc)
+                           : InitializationKind::CreateDirect(Loc, Loc, Loc);
+  InitializationSequence Seq(S, Entity, Kind, Args);
+  if (Seq.getKind() != InitializationSequence::NormalSequence)
+    return nullptr;
+  const CXXConstructorDecl *Ctor = nullptr;
+  for (const auto &Step : Seq.steps()) {
+    if (Step.Kind == InitializationSequence::SK_ZeroInitialization)
+      continue;
+    if (Ctor ||
+        Step.Kind != InitializationSequence::SK_ConstructorInitialization)
+      return nullptr;
+    Ctor = cast<CXXConstructorDecl>(Step.Function.Function);
+  }
+  if (!Ctor || Ctor->isDeleted() || Ctor->isVariadic() ||
+      Ctor->getNumParams() != Args.size())
+    return nullptr;
+  // Do not silently skip converting constructors, conversion functions, or
+  // copies into by-value class parameters. They need their own effects.
+  for (unsigned I = 0; I < Args.size(); ++I) {
+    QualType From = Args[I]->getType();
+    QualType To = Ctor->getParamDecl(I)->getType();
+    if (To->isArithmeticType() && From->isArithmeticType())
+      continue;
+    if (!To->isReferenceType() ||
+        !S.Context.hasSameUnqualifiedType(From, To.getNonReferenceType()))
+      return nullptr;
+  }
+  return Ctor;
+}
+
+void Checker::construct(const LifetimeOwnsAttr *Region, const FunctionDecl *F,
+                        ArrayRef<Value> Args, SourceLocation Loc) {
+  QualType T = Region->getElement();
+  ArrayRef<Value> Forwarded = Args.drop_front(hasReceiver(F));
+  for (unsigned I = 0; I < Forwarded.size(); ++I) {
+    QualType Arg = F->getParamDecl(I)->getType().getNonReferenceType();
+    if (Forwarded[I].Sources.empty() || !supportedElement(Arg)) {
+      error(Loc, "unsupported forwarded construction argument");
+      return;
+    }
+    if (T->isArithmeticType() &&
+        (!Arg->isArithmeticType() || Forwarded.size() > 1)) {
+      error(Loc, "unsupported scalar construction");
+      return;
+    }
+  }
+  if (T->isArithmeticType())
+    return;
+  auto *Ctor = selectConstructor(S, T, F, Loc);
+  if (!Ctor) {
+    error(Loc, "unsupported delegated construction or argument conversion");
+    return;
+  }
+  if (Ctor->isTrivial() && scalarRecord(T))
+    return;
+  if (Constructors.size() >= 32 || llvm::is_contained(Constructors, Ctor)) {
+    error(Loc, "recursive delegated construction");
+    return;
+  }
+  // The caller needs both the receiver and the new region to survive the
+  // constructor. A nested construction must preserve the outer site too.
+  const Value *Previous = ConstructionSite;
+  Value Destination;
+  if (const Value *Base = hasReceiver(F) ? &Args.front() : Previous) {
+    Destination = Base->project(Projection(Region));
+    ConstructionSite = &Destination;
+  }
+  Constructors.push_back(Ctor);
+  apply(Ctor, Forwarded, Loc);
+  Constructors.pop_back();
+  ConstructionSite = Previous;
 }
 
 // Bind a trusted template's contract on the selected specialization. Use the
@@ -1420,7 +1557,7 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
     return false;
   if (C.Construct) {
     QualType Element = C.Construct->getElement();
-    if (!canDefaultConstruct(Element))
+    if (!supportedElement(Element))
       return false;
     if (!C.From.empty() &&
         (C.From.size() != 1 ||
@@ -1445,7 +1582,7 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   if (T->isReferenceType() || supportedHandle(T))
     return !C.From.empty() &&
            (supportedHandle(T) || T.getNonReferenceType()->isArithmeticType() ||
-            region(T));
+            region(T) || (C.Construct && scalarRecord(T)));
   return (T->isArithmeticType() || T->isVoidType()) && C.From.empty();
 }
 
@@ -1535,7 +1672,15 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "cannot establish invalidation target");
       return {};
     }
-    kill(K, P, Loc, Visiting || C.Infer.has_value());
+    kill(K, P, Loc, Visiting || C.Infer.has_value(),
+         C.Construct ? Args.drop_front(hasReceiver(F)) : ArrayRef<Value>());
+    if (Failed)
+      return {};
+  }
+  if (C.Construct && !Failed) {
+    construct(C.Construct, F, Args, Loc);
+    if (Failed)
+      return {};
   }
   if (C.Rebind && Call)
     store(Call->getArg(C.Rebind->first.Param), bind(C.Rebind->second, Args));
@@ -1596,7 +1741,7 @@ void Checker::invokeOne(const Contract::Choice &C, const FunctionDecl *F,
     QualType T =
         S.Context.getQualifiedType(Region->getElement(), Self.getQualifiers());
     auto *Op = visitorArm(L, S.Context.getLValueReferenceType(T));
-    if (!Op || (!T->isArithmeticType() && !region(T))) {
+    if (!Op || !supportedElement(T)) {
       error(Loc, "cannot verify every visitor alternative");
       return;
     }
@@ -1722,7 +1867,7 @@ void Checker::contextual(const FunctionDecl *F, const CallExpr *E,
 // Admit aggregates of independent owners, not aggregates hiding handles,
 // nontrivial cleanups, or overlapping storage.
 bool Checker::supportedObject(QualType T) const {
-  if (T->isArithmeticType() || owner(T))
+  if (T->isArithmeticType() || owner(T) || scalarRecord(T))
     return true;
   const auto *D = T->getAsCXXRecordDecl();
   if (!D || !D->hasDefinition() || D->isUnion() || !D->isAggregate() ||
@@ -2040,7 +2185,8 @@ void Sema::CheckPlaceSetFunctions() {
                                             D->hasAttr<LifetimeCheckedAttr>());
                                   })) ||
         F->isVariadic() ||
-        (Ctor && !handle(Ctor->getFunctionObjectParameterType())) ||
+        (Ctor && !handle(Ctor->getFunctionObjectParameterType()) &&
+         !scalarRecord(Ctor->getFunctionObjectParameterType())) ||
         (isa<CXXMethodDecl>(F) && cast<CXXMethodDecl>(F)->isVirtual())) {
       Diag(Loc, diag::err_place_set) << "unsupported checked declaration";
       continue;
@@ -2063,7 +2209,8 @@ void Sema::CheckPlaceSetFunctions() {
     if (!C.Contextual) {
       C.defaultResult(F);
       auto T = F->getReturnType();
-      bool Borrow = Ctor || T->isReferenceType() || handle(T);
+      bool Borrow = (Ctor && handle(Ctor->getFunctionObjectParameterType())) ||
+                    T->isReferenceType() || handle(T);
       bool SelfRef = C.returnsSelf(F);
       if (llvm::any_of(F->parameters(), [&](const ParmVarDecl *P) {
             if ((C.Invoke && F->getParamDecl(C.Invoke->first.Param) == P) ||
@@ -2090,7 +2237,10 @@ void Sema::CheckPlaceSetFunctions() {
     Specs.try_emplace(First, std::move(C));
   }
   llvm::SmallPtrSet<const FunctionDecl *, 16> Checked;
-  for (auto *F : PlaceSetFunctions) {
+  // Constructor overload resolution can instantiate templates. A late body
+  // must not invalidate this traversal or silently miss contract validation.
+  auto Scheduled = std::move(PlaceSetFunctions);
+  for (auto *F : Scheduled) {
     auto *First = F->getCanonicalDecl();
     if (!Checked.insert(First).second)
       continue;
@@ -2099,5 +2249,9 @@ void Sema::CheckPlaceSetFunctions() {
       if (auto *Definition = F->getDefinition())
         Checker(*this, Specs, Definition, I->second).run();
   }
-  PlaceSetFunctions.clear();
+  if (!PlaceSetFunctions.empty()) {
+    Diag(PlaceSetFunctions.front()->getLocation(), diag::err_place_set)
+        << "late instantiation during lifetime checking";
+    PlaceSetFunctions.clear();
+  }
 }
