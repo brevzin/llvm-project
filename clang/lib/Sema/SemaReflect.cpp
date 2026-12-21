@@ -3982,8 +3982,16 @@ bool Sema::InternStringLiteralValue(APValue &V, bool &Changed,
 
   const auto *SL =
       dyn_cast_or_null<StringLiteral>(V.getLValueBase().dyn_cast<const Expr *>());
-  if (!SL || !SL->isOrdinary())
+  if (!SL)
     return false;
+
+  // Only 'char' literals are given an identity. The others can't be let
+  // through as they are: a string literal is mangled as just its type, so
+  // L"foo" and L"bar" would name the same specialization.
+  if (!SL->isOrdinary()) {
+    Diag(Loc, diag::err_string_literal_template_arg_not_char) << SL->getType();
+    return true;
+  }
 
   // Locate std::meta::__define_static::FixedArray. Interning requires the
   // library machinery to be available.
@@ -4061,6 +4069,34 @@ bool Sema::InternStringLiteralValue(APValue &V, bool &Changed,
               V.isLValueOnePastTheEnd(), V.isNullPointer());
   Changed = true;
   return false;
+}
+
+bool Sema::InternStringLiteralSubobjects(APValue &V, SourceLocation Loc) {
+  switch (V.getKind()) {
+  case APValue::LValue: {
+    bool Changed = false;
+    return InternStringLiteralValue(V, Changed, Loc);
+  }
+  case APValue::Array:
+    for (unsigned I = 0, N = V.getArrayInitializedElts(); I != N; ++I)
+      if (InternStringLiteralSubobjects(V.getArrayInitializedElt(I), Loc))
+        return true;
+    return V.hasArrayFiller() &&
+           InternStringLiteralSubobjects(V.getArrayFiller(), Loc);
+  case APValue::Struct:
+    for (unsigned I = 0, N = V.getStructNumBases(); I != N; ++I)
+      if (InternStringLiteralSubobjects(V.getStructBase(I), Loc))
+        return true;
+    for (unsigned I = 0, N = V.getStructNumFields(); I != N; ++I)
+      if (InternStringLiteralSubobjects(V.getStructField(I), Loc))
+        return true;
+    return false;
+  case APValue::Union:
+    return V.getUnionField() &&
+           InternStringLiteralSubobjects(V.getUnionValue(), Loc);
+  default:
+    return false;
+  }
 }
 
 bool Sema::EvaluateAsTemplateParameterObject(
@@ -4173,16 +4209,8 @@ bool Sema::NormalizeReflectConstantValue(QualType T, APValue &V,
 
   T = Context.getBaseElementType(T);
 
-  // char const* subobjects that point into string literals: rebase onto the
-  // interned FixedArray so the pointer has a stable cross-TU identity.
-  if (const auto *PT = T->getAs<PointerType>();
-      PT && Context.hasSameUnqualifiedType(PT->getPointeeType(),
-                                           Context.CharTy)) {
-    bool Changed = false;
-    return InternStringLiteralValue(V, Changed, Loc);
-  }
-
   // Arrays: normalize every initialized element (the filler too, if any).
+  // T is already the element type, so this has to precede any check on T.
   if (V.isArray()) {
     for (unsigned I = 0, N = V.getArrayInitializedElts(); I != N; ++I)
       if (NormalizeReflectConstantValue(T, V.getArrayInitializedElt(I), Loc))
@@ -4191,6 +4219,15 @@ bool Sema::NormalizeReflectConstantValue(QualType T, APValue &V,
         NormalizeReflectConstantValue(T, V.getArrayFiller(), Loc))
       return true;
     return false;
+  }
+
+  // Pointers and references into string literals: rebase onto the interned
+  // FixedArray to get a stable cross-TU identity. What matters is what the
+  // value designates, not T: a string literal can also be reached through a
+  // 'void const*', a 'char const(*)[N]', or a reference member.
+  if (V.isLValue()) {
+    bool Changed = false;
+    return InternStringLiteralValue(V, Changed, Loc);
   }
 
   CXXRecordDecl *RD = T->getAsCXXRecordDecl();
@@ -4215,8 +4252,10 @@ bool Sema::NormalizeReflectConstantValue(QualType T, APValue &V,
              "non-defaulted customization must produce an object");
 
       // Replace V with the value of the returned object (which can be a
-      // subobject of a variable's object).
-      return ReadReflectConstantObject(RD, Obj, Loc, V);
+      // subobject of a variable's object). That object can itself point into
+      // string literals, which are now part of the enclosing value.
+      return ReadReflectConstantObject(RD, Obj, Loc, V) ||
+             InternStringLiteralSubobjects(V, Loc);
     }
     // Defaulted (or deleted, diagnosed elsewhere): fall through to
     // member-wise normalization.
@@ -4238,11 +4277,11 @@ bool Sema::NormalizeReflectConstantValue(QualType T, APValue &V,
     for (FieldDecl *FD : RD->fields()) {
       if (FieldIdx >= V.getStructNumFields())
         break;
-      // Reference members do not participate in normalization.
-      if (!FD->getType()->isReferenceType())
-        if (NormalizeReflectConstantValue(FD->getType(),
-                                          V.getStructField(FieldIdx), Loc))
-          return true;
+      // (For a reference member, this only looks at whether it's bound to a
+      // string literal; the referent is not itself normalized.)
+      if (NormalizeReflectConstantValue(FD->getType(),
+                                        V.getStructField(FieldIdx), Loc))
+        return true;
       ++FieldIdx;
     }
     return false;
@@ -4251,9 +4290,8 @@ bool Sema::NormalizeReflectConstantValue(QualType T, APValue &V,
   // Unions: normalize the active member, if any.
   if (V.isUnion()) {
     if (const FieldDecl *FD = V.getUnionField())
-      if (!FD->getType()->isReferenceType())
-        return NormalizeReflectConstantValue(FD->getType(), V.getUnionValue(),
-                                             Loc);
+      return NormalizeReflectConstantValue(FD->getType(), V.getUnionValue(),
+                                           Loc);
     return false;
   }
 

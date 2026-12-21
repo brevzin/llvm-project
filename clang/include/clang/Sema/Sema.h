@@ -6636,8 +6636,9 @@ public:
 
   /// P4340 ext: recursively normalize the value \p V of type \p T by running
   /// every subobject of customized class type through its 'operator template'
-  /// and replacing the subobject's value with the value
-  /// of the returned object. Used both when interning a template parameter
+  /// and replacing the subobject's value with the value of the returned
+  /// object. Pointers and references into string literals are interned (see
+  /// InternStringLiteralValue). Used both when interning a template parameter
   /// object and by std::meta::reflect_constant.
   ///
   /// \return \c true on error (diagnosed).
@@ -6649,9 +6650,16 @@ public:
   /// std::meta::__define_static::FixedArray<char, ...> specialization holding
   /// the same characters, giving the pointer a stable cross-TU identity.
   /// Requires <experimental/meta> to have been included; diagnoses otherwise.
+  /// Also diagnoses string literals whose element type is not 'char'.
   ///
   /// \return \c true on error (diagnosed). Sets \p Changed if V was rebased.
   bool InternStringLiteralValue(APValue &V, bool &Changed, SourceLocation Loc);
+
+  /// P4340 ext: apply InternStringLiteralValue to every subobject of \p V,
+  /// without running any customization points.
+  ///
+  /// \return \c true on error (diagnosed).
+  bool InternStringLiteralSubobjects(APValue &V, SourceLocation Loc);
   void DeclareImplicitEqualityComparison(CXXRecordDecl *RD,
                                          FunctionDecl *Spaceship);
   void DefineDefaultedComparison(SourceLocation Loc, FunctionDecl *FD,

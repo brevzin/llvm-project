@@ -10791,6 +10791,9 @@ def err_reflect_constant_deleted : Error<
 def err_reflect_constant_subobject_not_copyable : Error<
   "subobject of type %0 cannot be normalized through its 'operator template' "
   "because %0 is not copyable in constant expressions">;
+def err_string_literal_template_arg_not_char : Error<
+  "pointer or reference to string literal of type %0 (not an array of "
+  "'const char') is not allowed in a template argument">;
 def err_implied_std_meta_member_not_found : Error<
   "using a string literal as a constant template parameter requires "
   "'std::meta::%0', which is not available; include <experimental/meta>">;
