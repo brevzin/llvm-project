@@ -65,6 +65,23 @@ void continuation() {
   ++x; // expected-error {{use of invalidated borrow}}
 }
 
+// A possible relocation in just one visitor arm is a caller obligation too.
+void append(Var& v, int& x) {
+  v.visit([](auto& e) {
+    if constexpr (requires { e.emplace_back(1); })
+      e.emplace_back(1);
+  });
+  ++x; // expected-note {{borrow must survive the callback for this use}}
+}
+
+void append_conflict() {
+  Var v;
+  auto& w = v.emplace<1>(1, 42);
+  int n = 0;
+  append(v, n);
+  append(v, w[0]); // expected-error {{callback may invalidate a borrow used after invocation}}
+}
+
 void observe(const Var& v) { v.visit([](auto&) {}); }
 
 void no_invalidation() {

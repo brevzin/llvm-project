@@ -174,7 +174,7 @@ bool region(QualType T) {
 bool scalarRecord(QualType T) {
   auto *D = record(T);
   return D && !D->isUnion() && !D->getNumBases() && !D->isLambda() &&
-         !D->isPolymorphic() && D->hasTrivialDestructor() && !region(T) &&
+         !D->isPolymorphic() && !region(T) &&
          !D->hasAttr<LifetimeHandleAttr>() &&
          llvm::all_of(D->fields(), [](const FieldDecl *F) {
            return F->getType()->isArithmeticType();
@@ -280,6 +280,7 @@ struct Contract {
   };
   std::optional<Choice> InvokeOne;
   const LifetimeOwnsAttr *Construct = nullptr;
+  TypeAliasTemplateDecl *RelocationSource = nullptr;
   bool Contextual = false;
   bool External = false;
   std::optional<std::pair<Path, Path>> Rebind, Invoke;
@@ -546,20 +547,34 @@ struct Contract {
       if (Op == "constructs") {
         Path P;
         if (!Trusted || Construct || (!Offset && !isa<CXXConstructorDecl>(F)) ||
-            !path(P, Construction) || P.Projections.size() != 1 ||
-            !P.Any.isNull())
+            word() != "this" || !path(P, Construction) ||
+            P.Projections.size() != 1 || !P.Any.isNull())
           return false;
-        if (ForwardPack) {
-          if (!ForwardPack->getIdentifier() || !take(",") ||
-              !take(ForwardPack->getName()) || !take("...") ||
-              llvm::any_of(F->parameters(), [](const ParmVarDecl *D) {
-                return !D->getType()->isReferenceType();
-              }))
+        // Bind either the entire pack or each reference parameter in order.
+        for (auto *Param : Source->parameters())
+          if (!Param->getIdentifier() || !take(",") ||
+              !take(Param->getName()) ||
+              (Param->isParameterPack() && !take("...")))
             return false;
-        } else if (F->getNumParams())
+        if (llvm::any_of(F->parameters(), [](const ParmVarDecl *D) {
+              return !D->getType()->isReferenceType();
+            }))
           return false;
         Construct = typedRegion(P.Projections);
         if (!Construct)
+          return false;
+      } else if (Op == "relocates") {
+        Path P;
+        if (!Offset || !Construct || RelocationSource || word() != "this" ||
+            !path(P) || P.Projections.size() != 1 || !P.Any.isNull() ||
+            typedRegion(P.Projections) != Construct || !take(","))
+          return false;
+        auto *Owner = cast<CXXMethodDecl>(F)->getParent();
+        auto Found = Owner->lookup(&F->getASTContext().Idents.get(word()));
+        if (!Found.isSingleResult() || !take(word()))
+          return false;
+        RelocationSource = dyn_cast<TypeAliasTemplateDecl>(Found.front());
+        if (!RelocationSource)
           return false;
       } else if (Op == "from" || Op == "invalidates" || Op == "destroys") {
         do {
@@ -632,7 +647,7 @@ struct Contract {
         return false;
     } while (take(","));
     return Text.empty() && (!ForwardPack || Construct) &&
-           (!(Rebind || Invoke) || Kills.empty());
+           (!(Rebind || Invoke || RelocationSource) || Kills.empty());
   }
 };
 
@@ -954,8 +969,10 @@ class Checker {
   bool Visiting = false;
   SmallVector<const CXXConstructorDecl *, 4> Constructors;
   const Value *ConstructionSite = nullptr;
-  void construct(const LifetimeOwnsAttr *Region, const FunctionDecl *F,
-                 ArrayRef<Value> Args, SourceLocation Loc);
+  void construct(const LifetimeOwnsAttr *Region, const Value *Base,
+                 ArrayRef<QualType> Refs, ArrayRef<Value> Forwarded,
+                 SourceLocation Loc);
+  void relocate(const Contract &C, const Value &Base, SourceLocation Loc);
   void invokeOne(const Contract::Choice &C, const FunctionDecl *F,
                  ArrayRef<Value> Args, SourceLocation Loc);
   bool invalidates(const Place &K, const Value &Loan, bool Destroys) const {
@@ -1269,6 +1286,11 @@ Value Checker::eval(const Expr *E) {
     }
     return unsupported(E);
   }
+  if (auto *C = dyn_cast<CXXFunctionalCastExpr>(E)) {
+    if (C->getCastKind() == CK_ConstructorConversion)
+      return eval(C->getSubExpr());
+    return unsupported(E);
+  }
   if (auto *C = dyn_cast<ImplicitCastExpr>(E)) {
     switch (C->getCastKind()) {
     case CK_NoOp:
@@ -1290,8 +1312,8 @@ Value Checker::eval(const Expr *E) {
       if (!C->getNumArgs() && canDestroy(C->getType()))
         return {};
     }
-    if (!handle(C->getType()) && !owner(C->getType()) &&
-        !scalarRecord(C->getType())) {
+    if (!handle(C->getType()) &&
+        (!supportedElement(C->getType()) || !canDestroy(C->getType()))) {
       if (region(C->getType()))
         error(E->getExprLoc(), "owner destruction is not known to be confined "
                                "to its ownership tree");
@@ -1462,11 +1484,10 @@ Value Checker::call(const CallExpr *E) {
 // second constructor body. The wrapper's substituted reference types preserve
 // cv-qualification and value category, unlike the original call expressions.
 static const CXXConstructorDecl *selectConstructor(Sema &S, QualType T,
-                                                   const FunctionDecl *F,
+                                                   ArrayRef<QualType> Refs,
                                                    SourceLocation Loc) {
   SmallVector<Expr *, 4> Args;
-  for (auto *P : F->parameters()) {
-    QualType Ref = P->getType();
+  for (QualType Ref : Refs) {
     Args.push_back(new (S.Context) OpaqueValueExpr(
         Loc, Ref.getNonReferenceType(), Expr::getValueKindForType(Ref)));
   }
@@ -1504,12 +1525,12 @@ static const CXXConstructorDecl *selectConstructor(Sema &S, QualType T,
   return Ctor;
 }
 
-void Checker::construct(const LifetimeOwnsAttr *Region, const FunctionDecl *F,
-                        ArrayRef<Value> Args, SourceLocation Loc) {
+void Checker::construct(const LifetimeOwnsAttr *Region, const Value *Base,
+                        ArrayRef<QualType> Refs, ArrayRef<Value> Forwarded,
+                        SourceLocation Loc) {
   QualType T = Region->getElement();
-  ArrayRef<Value> Forwarded = Args.drop_front(hasReceiver(F));
   for (unsigned I = 0; I < Forwarded.size(); ++I) {
-    QualType Arg = F->getParamDecl(I)->getType().getNonReferenceType();
+    QualType Arg = Refs[I].getNonReferenceType();
     if (Forwarded[I].Sources.empty() || !supportedElement(Arg)) {
       error(Loc, "unsupported forwarded construction argument");
       return;
@@ -1522,7 +1543,7 @@ void Checker::construct(const LifetimeOwnsAttr *Region, const FunctionDecl *F,
   }
   if (T->isArithmeticType())
     return;
-  auto *Ctor = selectConstructor(S, T, F, Loc);
+  auto *Ctor = selectConstructor(S, T, Refs, Loc);
   if (!Ctor) {
     error(Loc, "unsupported delegated construction or argument conversion");
     return;
@@ -1537,7 +1558,7 @@ void Checker::construct(const LifetimeOwnsAttr *Region, const FunctionDecl *F,
   // constructor. A nested construction must preserve the outer site too.
   const Value *Previous = ConstructionSite;
   Value Destination;
-  if (const Value *Base = hasReceiver(F) ? &Args.front() : Previous) {
+  if (Base) {
     Destination = Base->project(Projection(Region));
     ConstructionSite = &Destination;
   }
@@ -1545,6 +1566,42 @@ void Checker::construct(const LifetimeOwnsAttr *Region, const FunctionDecl *F,
   apply(Ctor, Forwarded, Loc);
   Constructors.pop_back();
   ConstructionSite = Previous;
+}
+
+// The library selects the reference used for each old element (for example,
+// const T& rather than T&& when a move might throw). Only instantiate the
+// selector on growth: an observer can work with an incomplete element type.
+void Checker::relocate(const Contract &C, const Value &Base,
+                       SourceLocation Loc) {
+  QualType T = C.Construct->getElement();
+  if (!canDestroy(T)) {
+    error(Loc, "element destruction is not known to be confined to its "
+               "ownership tree");
+    return;
+  }
+  TemplateArgumentListInfo Args(Loc, Loc);
+  Args.addArgument(TemplateArgumentLoc(
+      TemplateArgument(T), S.Context.getTrivialTypeSourceInfo(T, Loc)));
+  QualType Ref = S.CheckTemplateIdType(ElaboratedTypeKeyword::None,
+                                       TemplateName(C.RelocationSource), Loc,
+                                       Args, nullptr, false);
+  if (Ref.isNull() || !Ref->isReferenceType() ||
+      !S.Context.hasSameUnqualifiedType(Ref.getNonReferenceType(), T)) {
+    error(Loc, "expected a relocation source reference to the element type");
+    return;
+  }
+  // With no stored loans or owned descendants, each old element has the
+  // same independent proof. No particular capacity or trip count is assumed.
+  Value Elements = Base.project(Projection(C.Construct));
+  construct(C.Construct, &Base, Ref, Elements, Loc);
+  if (Failed) {
+    S.Diag(Loc, diag::note_place_set)
+        << ("while checking relocation from '" +
+            Ref.getCanonicalType().getAsString(S.Context.getPrintingPolicy()) +
+            "'");
+    return;
+  }
+  kill(Elements, Path{0, false, {C.Construct}}, Loc, Visiting, {});
 }
 
 // Bind a trusted template's contract on the selected specialization. Use the
@@ -1557,7 +1614,9 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
     return false;
   if (C.Construct) {
     QualType Element = C.Construct->getElement();
-    if (!supportedElement(Element))
+    // A shallow kill would preserve separately allocated descendants.
+    // Relocating an owner needs proof that it actually transfers them.
+    if (!supportedElement(Element) || (C.RelocationSource && region(Element)))
       return false;
     if (!C.From.empty() &&
         (C.From.size() != 1 ||
@@ -1581,8 +1640,7 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
     return false;
   if (T->isReferenceType() || supportedHandle(T))
     return !C.From.empty() &&
-           (supportedHandle(T) || T.getNonReferenceType()->isArithmeticType() ||
-            region(T) || (C.Construct && scalarRecord(T)));
+           (supportedHandle(T) || supportedElement(T.getNonReferenceType()));
   return (T->isArithmeticType() || T->isVoidType()) && C.From.empty();
 }
 
@@ -1678,7 +1736,13 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       return {};
   }
   if (C.Construct && !Failed) {
-    construct(C.Construct, F, Args, Loc);
+    SmallVector<QualType, 4> Refs;
+    for (auto *P : F->parameters())
+      Refs.push_back(P->getType());
+    construct(C.Construct, hasReceiver(F) ? &Args.front() : ConstructionSite,
+              Refs, Args.drop_front(hasReceiver(F)), Loc);
+    if (C.RelocationSource && !Failed)
+      relocate(C, Args.front(), Loc);
     if (Failed)
       return {};
   }
@@ -1864,10 +1928,10 @@ void Checker::contextual(const FunctionDecl *F, const CallExpr *E,
   }
 }
 
-// Admit aggregates of independent owners, not aggregates hiding handles,
-// nontrivial cleanups, or overlapping storage.
+// Beyond individual modeled elements, admit aggregates of independent
+// owners, but not aggregates hiding handles or overlapping storage.
 bool Checker::supportedObject(QualType T) const {
-  if (T->isArithmeticType() || owner(T) || scalarRecord(T))
+  if (supportedElement(T) && canDestroy(T))
     return true;
   const auto *D = T->getAsCXXRecordDecl();
   if (!D || !D->hasDefinition() || D->isUnion() || !D->isAggregate() ||
@@ -2227,7 +2291,7 @@ void Sema::CheckPlaceSetFunctions() {
           (handle(T) && !supportedHandle(T)) ||
           (!T->isVoidType() && !T->isArithmeticType() && !Borrow) ||
           (T->isReferenceType() && !SelfRef &&
-           !T.getNonReferenceType()->isArithmeticType() && !region(T)) ||
+           !supportedElement(T.getNonReferenceType())) ||
           Borrow != !C.From.empty()) {
         Diag(Loc, diag::err_place_set)
             << "unsupported result type or missing/misplaced 'from'";

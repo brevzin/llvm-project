@@ -661,8 +661,9 @@ exercise the distinction. The primary template owns `elements` of `T`.
 For raw representation pointers, Clang checks the bodies of `size()`,
 `empty()` and `capacity()` even if `~T` is unknown. `clear()` with the default
 allocator requires locally destructible `T`; it doesn't need to know how to
-move `T`. Growth and single-element erase remain restricted to arithmetic
-values and the default allocator. `~vector()` still trusts the implementation
+move `T`. At this step growth and single-element erase were restricted to
+arithmetic values and the default allocator. Step 14 lifts the arithmetic
+restriction for append. `~vector()` still trusts the implementation
 of storage reclamation, **not** arbitrary element destructors. This is not a
 proof of general `vector<T>` or a model for `vector<bool>`.
 
@@ -834,14 +835,70 @@ can be checked with `destroys(v.elements)`. The constructor reads `x` before
 clearing `v`. If a different overload taking `int&&` doesn't clear `v`,
 only the first overload invalidates a caller's existing element borrows.
 
-The current forwarding syntax names one complete parameter pack. Direct
-reference bindings and arithmetic value conversions are supported. The
-checker can verify member initializers and bodies for records with only
-arithmetic fields, no bases and trivial cleanup. Owners still need an audited
-representation. User-defined argument conversions, by-value class copies,
-omitted default arguments and new stored-borrow representations require
-additional effects and are rejected. This does not yet model the relocation
-loop inside `vector` growth.
+The forwarding syntax names one complete parameter pack or (as of Step 14)
+each reference parameter in declaration order. Direct reference bindings and
+arithmetic value conversions are supported. The checker can verify member
+initializers and bodies for records with only arithmetic fields and no bases.
+Owners still need an audited representation. User-defined argument conversions,
+by-value class copies, omitted default arguments and new stored-borrow
+representations require additional effects and are rejected.
+
+### Step 14: construction before relocation
+
+The order of two operations explains why the following works, unlike the
+`variant` example above:
+
+```cpp
+std::vector<int> v{42};
+v.push_back(v[0]);                 // OK
+int& old = v[0];
+int& fresh = v.emplace_back(old);  // OK
+++fresh;                           // OK
+++old;                             // error: growth may have relocated it
+```
+
+[libc++'s slow path](../libcxx/include/__vector/vector.h) constructs the new
+element in the new buffer **before** relocating the old elements. The fast
+path also constructs the new element but skips relocation. Its trusted
+contract, with macro spellings and the default allocator condition omitted:
+
+```cpp
+template<class... Args>
+[[clang::lifetime_checked(trusted,
+    constructs(this.elements, args...),
+    relocates(this.elements, relocation_source),
+    from(this.elements))]]
+T& emplace_back(Args&&... args);
+```
+
+`push_back` uses the same clauses except that it constructs from its one
+named parameter and returns nothing. That matters for overload resolution:
+`push_back(v[0])` passes `const T&`, while `emplace_back(v[0])` passes `T&`.
+Neither operation promises that the old loans survive. The result is bound
+after the possible invalidation. There is no capacity tracking.
+
+`relocation_source` is a member alias template supplied by the library.
+For [this relocation loop](../libcxx/include/__memory/uninitialized_algorithms.h),
+libc++ uses the result type of `move_if_noexcept` with exceptions enabled
+and `T&&` otherwise. The checker instantiates the alias only at the call,
+selects the corresponding constructor using the same rules as insertion, and
+checks cleanup of the old elements. It requires this proof even when an
+implementation might optimize relocation to a byte copy. No allocator or
+copy-versus-move policy is built into Clang.
+
+One representative old element suffices only because this slice admits
+arithmetic types and nonpolymorphic records with arithmetic fields, no bases,
+no owned descendants and no stored loans. A nontrivial destructor needs a
+local destruction contract. Insertion can have effects through forwarded
+arguments; it cannot invalidate its own destination. Relocation of nested
+owners needs a transfer model: a copy followed by destruction may retire a
+separate allocation that a move would preserve. Custom allocators, general
+reentrancy and exceptional continuations are still out of scope.
+
+See the [header-free relocation policies](../clang/test/SemaCXX/lifetime-place-relocation.cpp)
+and [vector tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-append.verify.cpp).
+The [visitor tests](../libcxx/test/libcxx/utilities/variant/lifetime-place-sets.verify.cpp)
+also propagate relocation through a single possible arm.
 
 ### Open question: virtual dispatch
 
