@@ -610,7 +610,7 @@ public:
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI iterator erase(const_iterator __position);
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI iterator erase(const_iterator __first, const_iterator __last);
 
-  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__destroys__(this.__elements__))
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__clears__(this.__elements__))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI void clear() _NOEXCEPT {
     size_type __old_size = size();
     __base_destruct_at_end(this->__begin_);

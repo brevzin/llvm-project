@@ -1164,6 +1164,39 @@ not a claim to support arbitrary allocator hooks. The [vector tests](../libcxx/t
 exercise default-allocator moves. There is still no proof of bounds, the
 current capacity or the validity of a saved past-the-end iterator.
 
+### Step 21: containers of borrows
+
+```cpp
+std::string text = "hello";
+std::vector<std::string_view> views;
+views.push_back(text);
+auto& slot = views[0];
+auto copy = slot;
+auto& ch = slot[0];
+views.clear();
+// copy and ch still refer to text. slot is dead.
+```
+
+A view stored in an owned region has **two** dependencies. The reference to
+its slot depends on `views.elements`; its payload borrows `text.characters`.
+Copying the view or borrowing a character through it sheds the slot dependency.
+The converse matters too: `text.clear(); use(views[0][0]);` is rejected even
+if the program first looks inside `views` *after* clearing `text`.
+
+The checker stores the result of the selected handle constructor or conversion
+in the ordinary loan state. This includes `string`'s conversion to `string_view`,
+`span<int>` construction from a vector, and trivial copies of those views.
+Outer relocation invalidates slot references, not the stored origins. `clears`
+promises that a region becomes empty, a stronger postcondition than the
+may-effect `destroys`. It can discard stale descriptors without reading them.
+
+This experiment starts with one conservative union of the stored origins per
+local collection. It requires trivial relocation of the handles and a tracked
+owner. It doesn't grant general permission to move a container of borrows,
+write through a reference to a slot, or index out of bounds. See the
+[generic test](../clang/test/SemaCXX/lifetime-place-stored.cpp) and
+[libc++ tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-views.verify.cpp).
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

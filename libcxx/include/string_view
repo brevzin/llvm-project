@@ -280,7 +280,7 @@ __char_traits_length_checked(const typename _Traits::char_type* __s) _NOEXCEPT {
 }
 
 template <class _CharT, class _Traits>
-class basic_string_view {
+class _LIBCPP_LIFETIME_HANDLE(__is_same(_CharT, char) && __is_same(_Traits, char_traits<char>)) basic_string_view {
   _LIBCPP_REFLECT_CONSTANT_DEFAULT
 
 public:
@@ -321,6 +321,7 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI basic_string_view& operator=(const basic_string_view&) _NOEXCEPT = default;
 
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(__s)))
   _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI basic_string_view(const _CharT* __s, size_type __len) _NOEXCEPT
       _LIBCPP_DIAGNOSE_NULLPTR_IF(__len != 0 && __s == nullptr, " if len is not zero")
       : __data_(__s), __size_(__len) {
@@ -356,6 +357,7 @@ public:
       : __data_(ranges::data(__r)), __size_(ranges::size(__r)) {}
 #  endif // _LIBCPP_STD_VER >= 23
 
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(__s)))
   _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI basic_string_view(const _CharT* _LIBCPP_DIAGNOSE_NULLPTR __s)
       : __data_(__s), __size_(std::__char_traits_length_checked<_Traits>(__s)) {}
 
@@ -414,6 +416,7 @@ public:
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR bool empty() const _NOEXCEPT { return __size_ == 0; }
 
   // [string.view.access], element access
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
   [[__nodiscard__]] _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI const_reference
   operator[](size_type __pos) const _NOEXCEPT {
     return _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(__pos < size(), "string_view[] index out of bounds"), __data_[__pos];
@@ -431,6 +434,7 @@ public:
     return _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(!empty(), "string_view::back(): string is empty"), __data_[__size_ - 1];
   }
 
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
   [[__nodiscard__]] _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI const_pointer data() const _NOEXCEPT { return __data_; }
 
   // [string.view.modifiers], modifiers:

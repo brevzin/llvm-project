@@ -155,6 +155,7 @@ template<class R>
 #  include <__cstddef/size_t.h>
 #  include <__fwd/array.h>
 #  include <__fwd/span.h>
+#  include <__fwd/vector.h>
 #  include <__iterator/bounded_iter.h>
 #  include <__iterator/concepts.h>
 #  include <__iterator/iterator_traits.h>
@@ -469,6 +470,8 @@ public:
       : __data_{__arr.data()}, __size_{_Sz} {}
 
   template <__span_compatible_range<element_type> _Range>
+  _LIBCPP_LIFETIME_WHEN(__is_same(__remove_cvref_t<_Range>, vector<value_type>))
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__r.__elements__))
   _LIBCPP_HIDE_FROM_ABI constexpr span(_Range&& __r) : __data_(ranges::data(__r)), __size_{ranges::size(__r)} {}
 
   template <__span_array_convertible<element_type> _OtherElementType, size_t _OtherExtent>
@@ -523,6 +526,7 @@ public:
   }
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr bool empty() const noexcept { return __size_ == 0; }
 
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr reference operator[](size_type __idx) const noexcept {
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(__idx < size(), "span<T>::operator[](index): index out of range");
     return __data_[__idx];

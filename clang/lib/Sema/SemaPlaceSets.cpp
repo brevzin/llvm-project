@@ -53,6 +53,24 @@ bool supportedHandle(QualType T) {
                             : handle(T);
 }
 
+// Copying one of these elements preserves the carried loan without running
+// user code. Its location in an owner is a separate, shorter-lived loan.
+bool storedHandle(QualType T) {
+  auto *D = record(T);
+  return D && handle(T) && D->isTriviallyCopyable();
+}
+
+bool handleAdapter(const FunctionDecl *F) {
+  QualType Result = F->getReturnType();
+  if (!Result->isReferenceType() || !storedHandle(Result) ||
+      F->getNumParams() != 1)
+    return false;
+  QualType Param = F->getParamDecl(0)->getType();
+  return Param->isReferenceType() &&
+         F->getASTContext().hasSameUnqualifiedType(Result.getNonReferenceType(),
+                                                   Param.getNonReferenceType());
+}
+
 // A verified single-loan representation has exactly one pointer field. Do not
 // guess which pointer an origin denotes for a more complicated representation.
 const FieldDecl *borrowField(const CXXRecordDecl *D) {
@@ -308,6 +326,7 @@ struct Contract : Effects {
     RegionPack Regions;
   };
   std::optional<Choice> InvokeOne;
+  const LifetimeOwnsAttr *Emptied = nullptr;
   const LifetimeOwnsAttr *Relocated = nullptr;
   TypeAliasTemplateDecl *RelocationSource = nullptr;
   bool Contextual = false;
@@ -593,7 +612,7 @@ struct Contract : Effects {
         auto *Dst = typedRegion(Move.Target.Projections);
         QualType Arg = F->getParamDecl(0)->getType();
         if (!Src || !Dst || !Src->getLayout() || !Dst->getLayout() ||
-            !Arg->isReferenceType() ||
+            storedHandle(Src->getElement()) || !Arg->isReferenceType() ||
             Arg.getNonReferenceType().isConstQualified() ||
             !F->getASTContext().hasSameType(Src->getElement(),
                                             Dst->getElement()))
@@ -619,7 +638,10 @@ struct Contract : Effects {
             }))
           return false;
         auto *Region = typedRegion(P.Projections);
-        if (!Region || !supportedElement(Region->getElement()))
+        if (!Region ||
+            (!supportedElement(Region->getElement()) &&
+             !(Op == "constructs" && &Arm == this && Offset &&
+               Region->getLayout() && storedHandle(Region->getElement()))))
           return false;
         if (Op == "assigns") {
           if (!Offset || F->getNumParams() != 1 || !Arm.Kills.empty() ||
@@ -695,13 +717,25 @@ struct Contract : Effects {
         } while (take(","));
         if (Outcomes.size() < 2)
           return false;
+      } else if (Op == "clears") {
+        Path P;
+        if (!Trusted || !Offset || Emptied || word() != "this" || !path(P) ||
+            P.Projections.size() != 1 || !P.Any.isNull())
+          return false;
+        Emptied = typedRegion(P.Projections);
+        if (!Emptied)
+          return false;
+        P.Destroys = true;
+        Kills.push_back(P);
       } else if (Op == "relocates") {
         Path P;
         if (!Trusted || !Offset || Relocated || word() != "this" || !path(P) ||
             P.Projections.size() != 1 || !P.Any.isNull() || !take(","))
           return false;
         Relocated = typedRegion(P.Projections);
-        if (!Relocated || !supportedElement(Relocated->getElement()) ||
+        if (!Relocated ||
+            (!supportedElement(Relocated->getElement()) &&
+             !storedHandle(Relocated->getElement())) ||
             (Construct && Relocated != Construct))
           return false;
         auto *Owner = cast<CXXMethodDecl>(F)->getParent();
@@ -723,7 +757,8 @@ struct Contract : Effects {
             return false;
           if (!P.Origin && P.Param >= Offset) {
             QualType T = F->getParamDecl(P.Param - Offset)->getType();
-            if (!T->isReferenceType() || (handle(T) && P.Any.isNull()))
+            if (!T->isReferenceType() ||
+                (handle(T) && P.Any.isNull() && !(Trusted && handleAdapter(F))))
               return false;
           }
           From.push_back(P);
@@ -769,6 +804,8 @@ struct Contract : Effects {
         return false;
     } while (take(","));
     return Text.empty() && (!ForwardPack || Construct) &&
+           (!Construct || !storedHandle(Construct->getElement()) ||
+            Relocated) &&
            (Outcomes.empty() ||
             (!Storage && !Construct && !Assign && Kills.empty())) &&
            (!Relocated || (!Storage && !Assign && Outcomes.empty())) &&
@@ -850,6 +887,9 @@ struct StorageFlow {
 
 struct Value {
   SmallVector<Place, 2> Sources;
+  // A reference to a stored handle needs the slot as well as its target.
+  // A copy or a projection through origin() needs only the latter.
+  SmallVector<Place, 0> Anchors;
   std::vector<Conflict> Conflicts;
   // A stable reference can select one of several owners. Equal may-sets
   // alone do not imply that two positions have the same sequence.
@@ -866,7 +906,8 @@ struct Value {
   Value() = default;
   explicit Value(Place P) : Sources{P} {}
   bool operator==(const Value &V) const {
-    return Sources == V.Sources && Selection == V.Selection && Dead == V.Dead &&
+    return Sources == V.Sources && Anchors == V.Anchors &&
+           Selection == V.Selection && Dead == V.Dead &&
            Callback == V.Callback && Captures == V.Captures &&
            Conflicts == V.Conflicts;
   }
@@ -883,6 +924,9 @@ struct Value {
     for (Place P : V.Sources)
       if (!llvm::is_contained(Sources, P))
         Sources.push_back(P);
+    for (const auto &P : V.Anchors)
+      if (!llvm::is_contained(Anchors, P))
+        Anchors.push_back(P);
     for (const auto &C : V.Conflicts)
       if (!llvm::is_contained(Conflicts, C))
         Conflicts.push_back(C);
@@ -1084,6 +1128,11 @@ class Checker {
   }
   static Value bind(const Path &P, ArrayRef<Value> Args) {
     const Value &V = Args[P.Param];
+    if (P.Origin && !V.Anchors.empty()) {
+      Value Target = V;
+      Target.Anchors.clear();
+      return Target;
+    }
     if (P.BoundAny ||
         (!P.Any.isNull() && P.Any->isRecordType() && !handle(P.Any)))
       return V.project(P.Projections, true);
@@ -1185,8 +1234,8 @@ class Checker {
   SmallVector<const CXXMethodDecl *, 4> Delegates;
   SmallVector<const FunctionDecl *, 4> Projections;
   const Value *Destination = nullptr;
-  void delegate(const CXXMethodDecl *Method, const Value *Site,
-                ArrayRef<Value> Args, SourceLocation Loc);
+  Value delegate(const CXXMethodDecl *Method, const Value *Site,
+                 ArrayRef<Value> Args, SourceLocation Loc);
   void applyEffects(const Effects &E, const FunctionDecl *F,
                     ArrayRef<Value> Args, SourceLocation Loc,
                     const Value *Init = nullptr);
@@ -1217,6 +1266,9 @@ class Checker {
   void construct(const LifetimeOwnsAttr *Region, const Value *Base,
                  ArrayRef<QualType> Refs, ArrayRef<Value> Forwarded,
                  SourceLocation Loc);
+  Value *contents(const Value &Storage, SourceLocation Loc);
+  Value makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
+                   ArrayRef<Value> Args, SourceLocation Loc);
   void relocate(const Contract &C, const Value &Base, SourceLocation Loc);
   void invokeOne(const Contract::Choice &C, const FunctionDecl *F,
                  ArrayRef<Value> Args, SourceLocation Loc);
@@ -1278,7 +1330,8 @@ class Checker {
       for (auto &[D, Loan] : Slots) {
         if (Loan.Dead.isValid())
           continue;
-        for (Place P : Loan.Sources) {
+        for (const Place &P :
+             llvm::concat<const Place>(Loan.Sources, Loan.Anchors)) {
           // Killing an interior spares its own ancestor, but a different
           // parameter might itself refer to an object in that interior.
           if (K.sameRoot(P) ? !K.retires(P, Effect.Destroys) : !overlaps(K, P))
@@ -1297,7 +1350,7 @@ class Checker {
   }
   void expire(const VarDecl *Root, SourceLocation Loc) {
     for (auto &[D, V] : Slots)
-      for (Place P : V.Sources)
+      for (const Place &P : llvm::concat<const Place>(V.Sources, V.Anchors))
         if (P.Root == Root && !P.external() && !V.Dead.isValid() &&
             !isa_and_nonnull<StringLiteral>(P.Temporary))
           V.Dead = Loc;
@@ -1335,6 +1388,7 @@ class Checker {
       return {};
     }
     ++Mutations;
+    V.Anchors.clear();
     Slots[D] = V;
     return V;
   }
@@ -1675,6 +1729,10 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     case CK_NoOp:
     case CK_ConstructorConversion:
       return eval(C->getSubExpr(), Init);
+    case CK_UserDefinedConversion:
+      if (storedHandle(C->getType()) && isa<CXXMemberCallExpr>(C->getSubExpr()))
+        return eval(C->getSubExpr());
+      return unsupported(E);
     case CK_ArrayToPointerDecay:
       if (isa<StringLiteral>(C->getSubExpr()->IgnoreParens()))
         return eval(C->getSubExpr());
@@ -1691,8 +1749,11 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     const auto *Ctor = C->getConstructor();
     if (Ctor->isTrivial()) {
       if (Ctor->isCopyOrMoveConstructor() && C->getNumArgs() == 1 &&
-          (handle(C->getType()) || Ctor->getParent()->isLambda()))
-        return eval(C->getArg(0));
+          (handle(C->getType()) || Ctor->getParent()->isLambda())) {
+        Value Copy = eval(C->getArg(0));
+        Copy.Anchors.clear();
+        return Copy;
+      }
       if (!C->getNumArgs() && canDestroy(C->getType()))
         return {};
     }
@@ -1902,9 +1963,10 @@ static const CXXMethodDecl *selectAssignment(Sema &S, QualType T, QualType Ref,
 // Model T(std::forward<Args>(args)...) without evaluating or instantiating a
 // second constructor body. The wrapper's substituted reference types preserve
 // cv-qualification and value category, unlike the original call expressions.
-static const CXXConstructorDecl *selectConstructor(Sema &S, QualType T,
-                                                   ArrayRef<QualType> Refs,
-                                                   SourceLocation Loc) {
+static const CXXConstructorDecl *
+selectConstructor(Sema &S, QualType T, ArrayRef<QualType> Refs,
+                  SourceLocation Loc,
+                  const CXXConversionDecl **Conversion = nullptr) {
   SmallVector<Expr *, 4> Args;
   for (QualType Ref : Refs) {
     Args.push_back(new (S.Context) OpaqueValueExpr(
@@ -1918,6 +1980,15 @@ static const CXXConstructorDecl *selectConstructor(Sema &S, QualType T,
   InitializationSequence Seq(S, Entity, Kind, Args);
   if (Seq.getKind() != InitializationSequence::NormalSequence)
     return nullptr;
+  if (Conversion && Args.size() == 1 && llvm::hasSingleElement(Seq.steps()) &&
+      Seq.step_begin()->Kind == InitializationSequence::SK_UserConversion) {
+    auto *Op = dyn_cast<CXXConversionDecl>(Seq.step_begin()->Function.Function);
+    if (Op && hasReceiver(Op) && !Op->isVirtual() && !Op->getNumParams() &&
+        Op->getParent() == record(Refs.front()) &&
+        S.Context.hasSameType(Op->getReturnType(), T))
+      *Conversion = Op;
+    return nullptr;
+  }
   const CXXConstructorDecl *Ctor = nullptr;
   for (const auto &Step : Seq.steps()) {
     if (Step.Kind == InitializationSequence::SK_ZeroInitialization)
@@ -1969,23 +2040,24 @@ void Checker::construct(const LifetimeOwnsAttr *Region, const Value *Base,
   delegate(Ctor, Base ? &Site : nullptr, Forwarded, Loc);
 }
 
-void Checker::delegate(const CXXMethodDecl *Method, const Value *Site,
-                       ArrayRef<Value> Args, SourceLocation Loc) {
+Value Checker::delegate(const CXXMethodDecl *Method, const Value *Site,
+                        ArrayRef<Value> Args, SourceLocation Loc) {
   if (Method->isTrivial() &&
       scalarRecord(Method->getFunctionObjectParameterType()))
-    return;
+    return {};
   if (Delegates.size() >= 32 || llvm::is_contained(Delegates, Method)) {
     error(Loc, isa<CXXConstructorDecl>(Method)
                    ? "recursive delegated construction"
                    : "recursive delegated assignment");
-    return;
+    return {};
   }
   const Value *Previous = Destination;
   Destination = Site;
   Delegates.push_back(Method);
-  apply(Method, Args, Loc);
+  Value Result = apply(Method, Args, Loc);
   Delegates.pop_back();
   Destination = Previous;
+  return Result;
 }
 
 bool trustedContract(const FunctionDecl *F, Contract &C);
@@ -2034,6 +2106,44 @@ static bool transfersStorage(const CXXConstructorDecl *Ctor,
   return true;
 }
 
+// The content slot participates in ordinary lifetime checking, including
+// source invalidations, moves, scope exits and joins. Relocating the outer
+// allocation doesn't change these loans.
+Value *Checker::contents(const Value &Storage, SourceLocation Loc) {
+  if (Storage.Sources.size() == 1) {
+    const Place &P = Storage.Sources.front();
+    if (P.Root && !P.Any && P.Path.size() == 1) {
+      if (auto *A = typedRegion(P.Path)) {
+        auto It = Slots.find({P.Root, A});
+        if (It != Slots.end() && storedHandle(A->getElement()))
+          return &It->second;
+      }
+    }
+  }
+  error(Loc, "untracked storage for borrowed elements");
+  return nullptr;
+}
+
+Value Checker::makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
+                          ArrayRef<Value> Args, SourceLocation Loc) {
+  SmallVector<QualType, 4> Refs;
+  for (auto *P : F->parameters())
+    Refs.push_back(P->getType());
+  const CXXConversionDecl *Conversion = nullptr;
+  auto *Ctor = selectConstructor(S, T, Refs, Loc, &Conversion);
+  if (Ctor && Ctor->isCopyOrMoveConstructor() && Ctor->isTrivial()) {
+    Value Copy = Args.front();
+    Copy.Anchors.clear();
+    return Copy;
+  }
+  auto *Op = Ctor ? static_cast<const CXXMethodDecl *>(Ctor) : Conversion;
+  if (!Op) {
+    error(Loc, "unsupported borrowed element construction");
+    return {};
+  }
+  return delegate(Op, &Site, Args, Loc);
+}
+
 // The library selects the reference used for each old element (for example,
 // const T& rather than T&& when a move might throw). Only instantiate the
 // selector on growth: an observer can work with an incomplete element type.
@@ -2058,7 +2168,11 @@ void Checker::relocate(const Contract &C, const Value &Base,
   }
   Value Elements = Base.project(Projection(C.Relocated));
   Path Retirement{0, false, {C.Relocated}};
-  if (region(T)) {
+  if (storedHandle(T)) {
+    auto *Ctor = selectConstructor(S, T, Ref, Loc);
+    if (!Ctor || !Ctor->isCopyOrMoveConstructor() || !Ctor->isTrivial())
+      error(Loc, "cannot verify borrowed element relocation");
+  } else if (region(T)) {
     const auto *Ctor = selectConstructor(S, T, Ref, Loc);
     Contract Move;
     if (!Ctor || !Ctor->isCopyOrMoveConstructor() ||
@@ -2111,8 +2225,16 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
     if (C.namesHandleSlot(F))
       return C.returnsSelf(F);
   }
-  if (T->isReferenceType() && handle(T))
-    return false;
+  if (T->isReferenceType() && handle(T)) {
+    if (!storedHandle(T) || C.From.size() != 1)
+      return false;
+    const Path &P = C.From.front();
+    if (auto *A = typedRegion(P.Projections))
+      return F->getASTContext().hasSameUnqualifiedType(A->getElement(),
+                                                       T.getNonReferenceType());
+    return !hasReceiver(F) && handleAdapter(F) && !P.Origin &&
+           P.Projections.empty() && P.Any.isNull();
+  }
   if (T->isReferenceType() || supportedHandle(T))
     return !C.From.empty() &&
            (supportedHandle(T) || supportedElement(T.getNonReferenceType()));
@@ -2161,7 +2283,8 @@ static bool projectCall(const FunctionDecl *F, ProjectedCall &Out) {
   if (!Body || Body->size() != 1 ||
       isa<CXXConstructorDecl, CXXDestructorDecl>(F) ||
       llvm::any_of(F->parameters(), [](const ParmVarDecl *P) {
-        return !P->getType()->isReferenceType() || handle(P->getType());
+        return !P->getType()->isReferenceType() ||
+               (handle(P->getType()) && !storedHandle(P->getType()));
       }))
     return false;
   auto *Return = dyn_cast<ReturnStmt>(Body->body_front());
@@ -2475,7 +2598,21 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "cannot prove arguments belong to the same sequence");
   if (Failed)
     return {};
-  if (C.Outcomes.empty()) {
+  Value Inserted;
+  if (C.Construct && storedHandle(C.Construct->getElement())) {
+    Value Storage = Args.front().project(Projection(C.Construct));
+    Inserted = makeHandle(C.Construct->getElement(), Storage, F,
+                          Args.drop_front(), Loc);
+    if (Inserted.Sources.empty()) {
+      error(Loc, "cannot establish stored borrow origin");
+      return {};
+    }
+    relocate(C, Args.front(), Loc);
+    if (Failed)
+      return {};
+    if (auto *Data = contents(Storage, Loc))
+      Data->merge(Inserted);
+  } else if (C.Outcomes.empty()) {
     applyEffects(C, F, Args, Loc, Init);
     if (C.Relocated && !Failed)
       relocate(C, Args.front(), Loc);
@@ -2485,6 +2622,10 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   }
   if (Failed)
     return {};
+  if (C.Emptied && storedHandle(C.Emptied->getElement())) {
+    if (auto *Data = contents(Args.front().project(Projection(C.Emptied)), Loc))
+      *Data = Value{};
+  }
   if (C.Infer && !C.Infer->Flows.empty()) {
     SmallVector<StorageFlow, 2> Flows;
     for (const auto &F : C.Infer->Flows) {
@@ -2512,6 +2653,18 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   Value Result;
   for (const Path &P : C.From) {
     Value V = bindResult(P, Args, F->getReturnType());
+    if (F->getReturnType()->isReferenceType() &&
+        storedHandle(F->getReturnType()) && typedRegion(P.Projections)) {
+      auto *Data = contents(V, Loc);
+      if (!Data)
+        return {};
+      Value Loan = C.Construct ? Inserted : *Data;
+      use(Loan, Loc);
+      Loan.Anchors.append(V.Sources.begin(), V.Sources.end());
+      V = std::move(Loan);
+    } else if (!F->getReturnType()->isReferenceType() ||
+               !handle(F->getReturnType()))
+      V.Anchors.clear();
     if (V.Sources.empty()) {
       error(Loc, "cannot establish result origin");
       return {};
@@ -2762,10 +2915,17 @@ void Checker::declare(const VarDecl *D) {
       // Check the call before using the from(this) guarantee above. A
       // reference bound to ++i must follow later assignments to i.
       const Expr *Init = D->getInit()->IgnoreParenImpCasts();
+      if (auto *Clean = dyn_cast<ExprWithCleanups>(Init))
+        Init = Clean->getSubExpr()->IgnoreParenImpCasts();
       if (Init->isLValue() && isa<CallExpr>(Init)) {
-        eval(Init);
+        Value Loan = eval(Init);
         if (Failed)
           return;
+        if (!Loan.Anchors.empty()) {
+          Slots[{D, nullptr}] = Loan;
+          expire(nullptr, D->getEndLoc());
+          return;
+        }
         if (auto *M = dyn_cast<CXXMemberCallExpr>(Init))
           Target = slot(M->getImplicitObjectArgument());
         else if (auto *Op = dyn_cast<CXXOperatorCallExpr>(Init))
@@ -2796,6 +2956,10 @@ void Checker::declare(const VarDecl *D) {
     Slots[{D, nullptr}] = V;
   } else if (!supportedObject(T))
     error(D->getLocation(), "unsupported local object type");
+  else if (auto *Owner = record(T))
+    for (auto *A : Owner->specific_attrs<LifetimeOwnsAttr>())
+      if (storedHandle(A->getElement()))
+        Slots.try_emplace({D, A});
   expire(nullptr, D->getEndLoc());
 }
 

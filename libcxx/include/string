@@ -1171,6 +1171,7 @@ public:
     __reset_internal_buffer(__rep(__uninitialized_tag()));
   }
 
+  _LIBCPP_STRING_BORROW
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 operator __self_view() const _NOEXCEPT {
     return __self_view(typename __self_view::__assume_valid(), data(), size());
   }
