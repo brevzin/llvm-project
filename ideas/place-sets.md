@@ -1400,6 +1400,40 @@ source still invalidates all three. The checker rejects returning a slot of
 a local collection and doesn't guess positions after changing an unknown
 incoming prefix. See the [read tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-read-views.verify.cpp).
 
+### Step 28: returning a fresh owner with borrowed contents
+
+[split.cpp](../examples/place-sets/split.cpp) implements both tokenizers with
+one template. It constructs each part from `input.substr(0, pos)`. A view
+copies the loan; a string copies the characters. Neither wrapper has a
+handwritten lifetime contract.
+
+```cpp
+auto a = split(s, ',');      // fresh(result.elements), stores(result.elements, origin(input))
+auto b = split_copy(s, ','); // fresh(result.elements)
+s.clear();
+use(b[0][0]); // OK
+use(a[0][0]); // error
+```
+
+The result has its own allocation and an independent summary of the loans
+inside it. Returning a named local requires an audited move that transfers
+that allocation, even if NRVO is enabled. Returning another call's prvalue
+binds its fresh result directly to the destination. Every normal return must
+justify every stored target. A local string backing a returned token fails
+in the function; a temporary supplied by the caller expires at the end of
+the caller's full-expression. A literal has static storage.
+
+Moving or swapping two tracked local view collections moves the stored
+origins and the references to the slots, not the external characters.
+Unknown incoming collections, custom ownership transfers, and general
+aggregate results are outside this slice. See the [result tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-results.verify.cpp).
+
+```sh
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
+    -Rlifetime-contract -fsyntax-only examples/place-sets/split.cpp
+# Add -DBAD_SPLIT for the intentionally invalid cases. Never run those.
+```
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

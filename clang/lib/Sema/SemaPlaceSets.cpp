@@ -250,6 +250,7 @@ bool hasReceiver(const FunctionDecl *F) {
 // The attribute parser preserved token boundaries. Resolve roots to parameter
 // numbers, not caller spellings. No C++ lookup or evaluation in a contract.
 struct Path {
+  static constexpr unsigned Result = ~0u;
   unsigned Param;
   bool Origin = false;
   RegionPath Projections;
@@ -284,6 +285,7 @@ struct Inference {
   enum { Pending, Computing, Complete, Invalid } Status = Pending;
   bool OnDemand = false;
   bool ReturnsCallable = false;
+  const LifetimeOwnsAttr *OwnerResult = nullptr;
   SmallVector<StoredRead, 0> Reads;
   SmallVector<Path, 0> Anchors;
   struct Requirement {
@@ -418,6 +420,17 @@ struct Contract : Effects {
     }
     if (!Infer)
       Infer.emplace();
+    // Model a fresh owner with one typed allocation, distinct from every
+    // input. The return expression must also prove how it gets there.
+    QualType R = F->getReturnType();
+    if (!hasReceiver(F) && !R->isReferenceType() && region(R)) {
+      auto *D = record(R);
+      auto *A = D->getAttr<LifetimeOwnsAttr>();
+      if (A && A->getLayout() && A->getPackIndex() < 0 &&
+          llvm::all_of(D->specific_attrs<LifetimeOwnsAttr>(),
+                       [&](auto *Other) { return Other == A; }))
+        Infer->OwnerResult = A;
+    }
     return true;
   }
 
@@ -667,7 +680,7 @@ struct Contract : Effects {
         auto *Dst = typedRegion(Move.Target.Projections);
         QualType Arg = F->getParamDecl(0)->getType();
         if (!Src || !Dst || !Src->getLayout() || !Dst->getLayout() ||
-            storedHandle(Src->getElement()) || !Arg->isReferenceType() ||
+            !Arg->isReferenceType() ||
             Arg.getNonReferenceType().isConstQualified() ||
             !F->getASTContext().hasSameType(Src->getElement(),
                                             Dst->getElement()))
@@ -1039,30 +1052,35 @@ struct Value {
   void transfer(ArrayRef<StorageFlow> Flows, SourceLocation Loc) {
     if (Dead.isValid())
       return;
-    SmallVector<Place, 2> Next;
-    for (const Place &P : Sources) {
-      bool Moved = false;
-      for (const auto &Flow : Flows) {
-        if (P.Any && P.contains(Flow.Before)) {
-          Dead = Loc; // The wildcard may straddle the ownership boundary.
-          return;
+    auto rebase = [&](SmallVectorImpl<Place> &Places) {
+      SmallVector<Place, 2> Next;
+      for (const Place &P : Places) {
+        bool Moved = false;
+        for (const auto &Flow : Flows) {
+          if (P.Any && P.contains(Flow.Before)) {
+            Dead = Loc; // The wildcard may straddle the ownership boundary.
+            return;
+          }
+          if (!Flow.Before.contains(P))
+            continue;
+          Moved = true;
+          Selection = nullptr;
+          for (Place To : Flow.After) {
+            To.Path.append(P.Path.begin() + Flow.Before.Path.size(),
+                           P.Path.end());
+            To.Any = P.Any;
+            if (!llvm::is_contained(Next, To))
+              Next.push_back(std::move(To));
+          }
         }
-        if (!Flow.Before.contains(P))
-          continue;
-        Moved = true;
-        Selection = nullptr;
-        for (Place To : Flow.After) {
-          To.Path.append(P.Path.begin() + Flow.Before.Path.size(),
-                         P.Path.end());
-          To.Any = P.Any;
-          if (!llvm::is_contained(Next, To))
-            Next.push_back(std::move(To));
-        }
+        if (!Moved && !llvm::is_contained(Next, P))
+          Next.push_back(P);
       }
-      if (!Moved && !llvm::is_contained(Next, P))
-        Next.push_back(P);
-    }
-    Sources = std::move(Next);
+      Places = std::move(Next);
+    };
+    rebase(Sources);
+    if (!Anchors.empty())
+      rebase(Anchors);
     for (auto &Capture : Captures)
       Capture.transfer(Flows, Loc);
   }
@@ -1157,9 +1175,12 @@ struct Contents {
   }
 };
 
+using CollectionRoot = llvm::PointerUnion<const VarDecl *, const Expr *>;
+using CollectionKey = std::pair<CollectionRoot, const LifetimeOwnsAttr *>;
+
 struct State {
   std::map<Slot, Value> Loans;
-  std::map<Slot, Contents> Collections;
+  std::map<CollectionKey, Contents> Collections;
   bool operator==(const State &S) const {
     return Loans == S.Loans && Collections == S.Collections;
   }
@@ -1231,14 +1252,15 @@ class Checker {
     bool Lost = false;
   };
   struct Sink {
-    Slot Key;
+    CollectionKey Key;
     Path Target;
     std::optional<Contents> Exits;
   };
   SmallVector<Sink, 0> Sinks;
-  void trackContents(const VarDecl *Root, QualType T,
+  void trackContents(CollectionRoot Root, QualType T,
                      std::optional<unsigned> Input = std::nullopt);
-  void checkStores(SourceLocation Loc);
+  void checkStores(SourceLocation Loc, bool Returning);
+  void checkOwnerResult(const Expr *E, SourceLocation Loc);
   void finishStores(SourceLocation Loc);
   SmallVector<Witness, 0> Witnesses;
   bool MovedInput = false;
@@ -1563,6 +1585,14 @@ class Checker {
             !isa_and_nonnull<StringLiteral>(P.Temporary))
           V.Dead = Loc;
     });
+    if (!Root)
+      for (auto I = Memory.Collections.begin();
+           I != Memory.Collections.end();) {
+        if (isa_and_present<const Expr *>(I->first.first))
+          I = Memory.Collections.erase(I);
+        else
+          ++I;
+      }
   }
   Slot slot(const Expr *E) const {
     E = E->IgnoreParenImpCasts();
@@ -1637,7 +1667,8 @@ class Checker {
   void transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
                 const Value *Object, bool Initializing, SourceLocation Loc);
   Value eval(const Expr *E, const Value *Init = nullptr);
-  Value call(const CallExpr *E, const Value *Replacement = nullptr);
+  Value call(const CallExpr *E, const Value *Replacement = nullptr,
+             const Value *Init = nullptr);
   Value replaceElement(const CallExpr *E, ArrayRef<Value> Args,
                        Value Replacement);
   Value apply(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc,
@@ -1662,9 +1693,9 @@ class Checker {
                    ArrayRef<Value> Args, SourceLocation Loc);
   void applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
                      const Value &Closure, Value Protected);
-  void checkExit(SourceLocation Loc) {
+  void checkExit(SourceLocation Loc, bool Returning = false) {
     if (!Failed)
-      checkStores(Loc);
+      checkStores(Loc, Returning);
     for (auto &W : Witnesses) {
       const Value &V = Slots.at(W.Key);
       if (V.Dead.isValid())
@@ -1736,6 +1767,8 @@ public:
       if (P->getType()->isReferenceType())
         trackContents(P, P->getType(), Inputs.size() - 1);
     }
+    if (Spec.Infer && Spec.Infer->OwnerResult)
+      trackContents(nullptr, Function->getReturnType(), Path::Result);
     if (Spec.Infer)
       trackStorage();
     if (Spec.Infer && Spec.Infer->Callable) {
@@ -1801,7 +1834,9 @@ void Checker::reportContract() const {
     }
     if (P.Origin)
       OS << "origin(";
-    if (hasReceiver(Function) && !P.Param)
+    if (P.Param == Path::Result)
+      OS << "result";
+    else if (hasReceiver(Function) && !P.Param)
       OS << "this";
     else if (unsigned I = P.Param - hasReceiver(Function);
              I < Function->getNumParams()) {
@@ -1846,7 +1881,7 @@ void Checker::reportContract() const {
   auto path = [&](const Path &P) {
     unsigned Base = Function->getNumParams() + hasReceiver(Function) +
                     Spec.Infer->Captures.size();
-    if (P.Param < Base || P.Literal)
+    if (P.Param < Base || P.Literal || P.Param == Path::Result)
       return plain(P);
     OS << "origin(";
     read(Spec.Infer->Reads[P.Param - Base]);
@@ -1883,6 +1918,8 @@ void Checker::reportContract() const {
   }
   for (const auto &P : Spec.Clears)
     clause("clears", P);
+  if (Spec.Infer->OwnerResult)
+    clause("fresh", Path{Path::Result, false, {Spec.Infer->OwnerResult}});
   for (const auto &Store : Spec.Stores)
     for (const auto &From : Store.Sources)
       clause("stores", Store.Target, &From);
@@ -1926,6 +1963,8 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     use(V, E->getExprLoc());
     return V;
   }
+  if (auto *Default = dyn_cast<CXXDefaultArgExpr>(E))
+    return eval(Default->getExpr());
   if (isa<StringLiteral>(E))
     return Value(Place{nullptr, E});
   if (isa<CXXThisExpr>(E)) {
@@ -1938,8 +1977,12 @@ Value Checker::eval(const Expr *E, const Value *Init) {
   if (auto *D = dyn_cast<DeclRefExpr>(E)) {
     Slot Key = slot(D);
     const auto *V = Key.first;
-    if (!V || !V->hasLocalStorage())
+    if (!V || !V->hasLocalStorage()) {
+      if (V && V->getType()->isIntegerType() &&
+          V->isUsableInConstantExpressions(S.Context))
+        return {};
       return unsupported(E);
+    }
     if (auto I = Slots.find(Key); I != Slots.end()) {
       use(I->second, E->getExprLoc());
       return I->second;
@@ -1953,6 +1996,12 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     if (Key.first && Slots.count(Key)) {
       use(Slots.at(Key), E->getExprLoc());
       return Slots.at(Key);
+    }
+    if (auto *V = dyn_cast<VarDecl>(M->getMemberDecl());
+        V && V->isStaticDataMember() && V->getType()->isIntegerType() &&
+        V->isUsableInConstantExpressions(S.Context)) {
+      eval(M->getBase());
+      return {};
     }
     auto *Field = dyn_cast<FieldDecl>(M->getMemberDecl());
     if (!Field ||
@@ -1991,7 +2040,11 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     return V.project(Projection(Field));
   }
   if (auto *M = dyn_cast<MaterializeTemporaryExpr>(E)) {
-    Value Temp(Place{dyn_cast_or_null<VarDecl>(M->getExtendingDecl()), M});
+    auto *Root = dyn_cast_or_null<VarDecl>(M->getExtendingDecl());
+    Value Temp(Place{Root, M});
+    if (region(M->getType()))
+      trackContents(Root ? CollectionRoot(Root) : CollectionRoot(M),
+                    M->getType());
     Value V = eval(M->getSubExpr(), &Temp);
     if (handle(M->getType()) || V.Callback)
       return V;
@@ -2112,7 +2165,7 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     return V;
   }
   if (auto *C = dyn_cast<CallExpr>(E))
-    return call(C);
+    return call(C, nullptr, Init);
   if (auto *R = dyn_cast<CXXRewrittenBinaryOperator>(E))
     return eval(R->getSemanticForm());
   if (auto *B = dyn_cast<BinaryOperator>(E)) {
@@ -2162,7 +2215,8 @@ Value Checker::eval(const Expr *E, const Value *Init) {
 
 static const ParmVarDecl *forwardedParameter(const Expr *E);
 
-Value Checker::call(const CallExpr *E, const Value *Replacement) {
+Value Checker::call(const CallExpr *E, const Value *Replacement,
+                    const Value *Init) {
   auto *F = E->getDirectCallee();
   // An explicit destructor call ends the receiver's lifetime, unlike an
   // ordinary method with an empty contract. Only model implicit cleanup.
@@ -2263,7 +2317,7 @@ Value Checker::call(const CallExpr *E, const Value *Replacement) {
     contextual(F, E, Args);
     return {};
   }
-  return apply(F, Args, Loc, E);
+  return apply(F, Args, Loc, E, Init);
 }
 
 // Direct reference binding and arithmetic value conversions have no hidden
@@ -2358,7 +2412,8 @@ void Checker::construct(const LifetimeOwnsAttr *Region, const Value *Base,
     const auto &Sources = Forwarded[I].Sources;
     bool Literal = Arg->isArrayType() && Sources.size() == 1 &&
                    isa_and_nonnull<StringLiteral>(Sources.front().Temporary);
-    if (Sources.empty() || (!supportedElement(Arg) && !Literal)) {
+    if (Sources.empty() ||
+        (!supportedElement(Arg) && !storedHandle(Arg) && !Literal)) {
       error(Loc, "unsupported forwarded construction argument");
       return;
     }
@@ -2447,7 +2502,7 @@ static bool transfersStorage(const CXXConstructorDecl *Ctor,
   return true;
 }
 
-void Checker::trackContents(const VarDecl *Root, QualType T,
+void Checker::trackContents(CollectionRoot Root, QualType T,
                             std::optional<unsigned> Input) {
   auto *D = record(T);
   if (!D)
@@ -2455,7 +2510,7 @@ void Checker::trackContents(const VarDecl *Root, QualType T,
   for (auto *A : D->specific_attrs<LifetimeOwnsAttr>()) {
     if (!storedHandle(A->getElement()))
       continue;
-    Slot Key{Root, A};
+    CollectionKey Key{Root, A};
     Memory.Collections.try_emplace(Key);
     if (Input)
       Sinks.push_back({Key, Path{*Input, false, {A}}});
@@ -2465,9 +2520,15 @@ void Checker::trackContents(const VarDecl *Root, QualType T,
 // Only dependencies still present on a normal exit escape. A may-store
 // accumulates across exits, whereas forgetting the entry contents requires
 // a proven clear on every exit.
-void Checker::checkStores(SourceLocation Loc) {
+void Checker::checkStores(SourceLocation Loc, bool Returning) {
   for (auto &Sink : Sinks) {
+    if (Sink.Target.Param == Path::Result && !Returning)
+      continue;
     const auto &Data = Memory.Collections.at(Sink.Key);
+    if (Sink.Target.Param == Path::Result && Data.UnknownPrefix) {
+      error(Loc, "unknown borrowed elements in returned owner");
+      return;
+    }
     if (Data.UnknownPrefix && llvm::is_contained(Spec.Clears, Sink.Target)) {
       error(Loc, "entry contents may survive the declared clear");
       return;
@@ -2499,7 +2560,7 @@ void Checker::finishStores(SourceLocation Loc) {
     if (!Sink.Exits)
       continue;
     const Contents &Data = *Sink.Exits;
-    if (!Data.UnknownPrefix)
+    if (!Data.UnknownPrefix && Sink.Target.Param != Path::Result)
       Spec.Clears.push_back(Sink.Target);
     for (const auto &Item : Data.Items) {
       if (Item.Sources.empty())
@@ -2521,9 +2582,12 @@ void Checker::finishStores(SourceLocation Loc) {
 Contents *Checker::contents(const Value &Storage, SourceLocation Loc) {
   if (Storage.Sources.size() == 1) {
     const Place &P = Storage.Sources.front();
-    if ((P.Root || P.Receiver) && !P.Any && P.Path.size() == 1) {
+    if (!P.Any && P.Path.size() == 1) {
       if (auto *A = typedRegion(P.Path)) {
-        auto It = Memory.Collections.find({P.Root, A});
+        auto It = Memory.Collections.find({P.Root || !P.Temporary
+                                               ? CollectionRoot(P.Root)
+                                               : CollectionRoot(P.Temporary),
+                                           A});
         if (It != Memory.Collections.end())
           return &It->second;
       }
@@ -2599,6 +2663,42 @@ Value Checker::makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
     return {};
   }
   return delegate(Op, &Site, Args, Loc);
+}
+
+// Returning a named local must be safe even if NRVO is disabled. Verify
+// the selected move, then let the normal storage transfer populate the
+// result slot. A prvalue call constructs directly in that same slot.
+void Checker::checkOwnerResult(const Expr *E, SourceLocation Loc) {
+  const Expr *R = E->IgnoreParens();
+  if (auto *Clean = dyn_cast<ExprWithCleanups>(R))
+    R = Clean->getSubExpr();
+  if (auto *Temp = dyn_cast<CXXBindTemporaryExpr>(R))
+    R = Temp->getSubExpr();
+  if (auto *Init = dyn_cast<CXXConstructExpr>(R)) {
+    auto *Ctor = Init->getConstructor();
+    Contract C;
+    if (!trustedContract(Ctor, C)) {
+      error(Loc, "unverified owner result construction");
+      return;
+    }
+    if (!C.InitiallyEmpty) {
+      auto *Ref =
+          Init->getNumArgs() == 1
+              ? dyn_cast<DeclRefExpr>(Init->getArg(0)->IgnoreParenImpCasts())
+              : nullptr;
+      auto *Local = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
+      if (!Local || !Local->hasLocalStorage() ||
+          Local->getType()->isReferenceType() || !transfersStorage(Ctor, C)) {
+        error(Loc, "expected transfer of a local owner to the result");
+        return;
+      }
+    }
+  } else if (!isa<CallExpr>(R) || !R->isPRValue()) {
+    error(Loc, "unsupported owner return expression");
+    return;
+  }
+  Value Result(Place{});
+  eval(E, &Result);
 }
 
 // The library selects the reference used for each old element (for example,
@@ -2987,6 +3087,38 @@ void Checker::transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
     error(Loc, "unknown storage transfer endpoint");
     return;
   }
+  // A collection of handles transfers two distinct things: addresses of
+  // the descriptors, and their contents. The latter still point outside.
+  if (storedHandle(typedRegion(Move.Source.Projections)->getElement())) {
+    auto *From = contents(Src, Loc);
+    auto *To = Object ? contents(Dst, Loc) : nullptr;
+    if (!From || !To || From->UnknownPrefix || Src.Sources.front().external() ||
+        Dst.Sources.front().external()) {
+      error(Loc, "cannot transfer unknown collection contents");
+      return;
+    }
+    if (From == To) {
+      if (!Move.Exchange) {
+        kill(Dst, Move.Target, Loc, {});
+        *To = Contents{};
+      }
+      return;
+    }
+    if (Move.Exchange)
+      std::swap(*From, *To);
+    else {
+      if (!Initializing)
+        kill(Dst, Move.Target, Loc, {});
+      *To = std::move(*From);
+      *From = Contents{};
+    }
+    const Place &A = Src.Sources.front(), &B = Dst.Sources.front();
+    if (Move.Exchange)
+      renameStorage({{A, {B}}, {B, {A}}}, Loc);
+    else
+      renameStorage({{A, {B}}}, Loc);
+    return;
+  }
   auto known = [&](const Place &P) { return trackable(P); };
   if (!Object || !llvm::all_of(Src.Sources, known) ||
       !llvm::all_of(Dst.Sources, known) ||
@@ -3170,7 +3302,17 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     if (auto *Data = contents(bind(P, Args), Loc))
       *Data = Contents{false};
   }
+  if (C.Infer && C.Infer->OwnerResult && Init &&
+      storedHandle(C.Infer->OwnerResult->getElement())) {
+    auto *Data = contents(Init->project(Projection(C.Infer->OwnerResult)), Loc);
+    if (!Data)
+      return {};
+    *Data = Contents{false};
+  }
   for (const auto &Store : C.Stores) {
+    bool ToResult = Store.Target.Param == Path::Result;
+    if (ToResult && !Init)
+      continue;
     Value Loan;
     for (const auto &From : Store.Sources)
       Loan.merge(bind(From, Args));
@@ -3179,9 +3321,12 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       return {};
     }
     Loan.Anchors.clear();
-    if (auto *Data = contents(bind(Store.Target, Args), Loc))
+    auto Storage = ToResult ? Init->project(Store.Target.Projections)
+                            : bind(Store.Target, Args);
+    if (auto *Data = contents(Storage, Loc))
       Data->add(Loan, Store.Append);
-    ++Mutations;
+    if (!ToResult)
+      ++Mutations;
   }
   if (C.Infer && !C.Infer->Flows.empty()) {
     SmallVector<StorageFlow, 2> Flows;
@@ -3649,6 +3794,8 @@ bool Checker::statement(const Stmt *St) {
         return false;
       }
       eval(Copy);
+    } else if (Spec.Infer && Spec.Infer->OwnerResult) {
+      checkOwnerResult(R->getRetValue(), R->getReturnLoc());
     } else if (handle(T) && T->isReferenceType() &&
                !(Spec.Infer && storedHandle(T))) {
       // Returning an equivalent value does not establish slot identity.
@@ -3663,7 +3810,7 @@ bool Checker::statement(const Stmt *St) {
       checkResult(R->getRetValue(), R->getReturnLoc());
     else
       eval(R->getRetValue());
-    checkExit(R->getReturnLoc());
+    checkExit(R->getReturnLoc(), true);
     return false;
   }
   if (auto *If = dyn_cast<IfStmt>(St)) {
@@ -3864,7 +4011,7 @@ void Sema::CheckPlaceSetFunctions() {
       if (F->isDependentContext() || (C.namesHandleSlot(F) && !SelfRef) ||
           (handle(T) && !supportedHandle(T)) ||
           (!T->isVoidType() && !T->isArithmeticType() && !Borrow &&
-           !(C.Infer && C.Infer->ReturnsCallable)) ||
+           !(C.Infer && (C.Infer->ReturnsCallable || C.Infer->OwnerResult))) ||
           (T->isReferenceType() && !SelfRef && !(C.Infer && storedHandle(T)) &&
            !supportedElement(T.getNonReferenceType())) ||
           Borrow != !C.From.empty()) {

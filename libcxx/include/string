@@ -1112,6 +1112,7 @@ public:
             __enable_if_t<__can_be_converted_to_string_view_v<_CharT, _Traits, _Tp> &&
                               !is_same<__remove_cvref_t<_Tp>, basic_string>::value,
                           int> = 0>
+  _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_WHEN(__is_same(_Tp, __self_view)) _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 explicit basic_string(const _Tp& __t) {
     __self_view __sv = __t;
     __init(__sv.data(), __sv.size());

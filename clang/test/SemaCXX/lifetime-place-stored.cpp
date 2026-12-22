@@ -12,6 +12,7 @@ struct [[clang::lifetime_handle]] View {
 };
 struct [[clang::owns(entries, View, disjoint)]] List {
   [[clang::lifetime_checked(trusted, empty(this.entries))]] List();
+  [[clang::lifetime_checked(trusted, transfers(src.entries, this.entries))]] List(List &&src);
   template <class T> using Move = T &&;
   template <class... Args>
   [[clang::lifetime_checked(trusted, appends(this.entries, args...),
@@ -160,6 +161,23 @@ void slots(List &list) {
   list.clear(); // expected-note {{borrow invalidated here}}
   ++copy.get();
   ++slot.get(); // expected-error {{use of invalidated borrow}}
+}
+List build(Source &s) { // inspect-remark {{fresh(result.entries), stores(result.entries, s.values)}}
+  List result;
+  result.append(s);
+  return result;
+}
+void returned_owner() {
+  Source s;
+  auto v = build(s);
+  s.reset(); // expected-note {{borrow invalidated here}}
+  ++v.read().get(); // expected-error {{use of invalidated borrow}}
+}
+List bad_owner() {
+  Source local;
+  List result;
+  result.append(local);
+  return result; // expected-error {{stored borrow escapes its source}}
 }
 [[clang::lifetime_checked]] void unknown(List &out) {
   ++out.read().get(); // expected-error {{cannot read unknown incoming borrowed elements}}
