@@ -269,6 +269,7 @@ struct Inference {
   SmallVector<const VarDecl *, 2> Captures;
   enum { Pending, Computing, Complete, Invalid } Status = Pending;
   bool OnDemand = false;
+  bool ReturnsCallable = false;
   struct Requirement {
     Path Kill, Use;
     SourceLocation Where;
@@ -379,14 +380,14 @@ struct Contract : Effects {
       if (!D || !D->isLambda())
         continue;
       if (isa<CXXMethodDecl>(F) || !F->isTemplateInstantiation() || Infer ||
-          T->isReferenceType() || D->isGenericLambda() ||
           !D->isTriviallyCopyable() || !D->hasTrivialDestructor())
         return false;
-      auto *Op = D->getLambdaCallOperator();
-      if (Op->getNumParams() || !Op->getReturnType()->isVoidType())
-        return false;
+      // Validate the selected operator() at the invocation, after substitution
+      // of a generic lambda's parameter and return types.
       Infer.emplace();
       Infer->Callable = P;
+      Infer->ReturnsCallable = !F->getReturnType()->isReferenceType() &&
+                               record(F->getReturnType()) == D;
       for (auto &Capture : D->captures()) {
         auto *V = captureRoot(Capture);
         if (!V)
@@ -1205,6 +1206,7 @@ class Checker {
   unsigned Mutations = 0;
   unsigned LoopDepth = 0;
   SmallVector<SourceLocation, 2> Calls;
+  const ReturnStmt *CallbackResult = nullptr;
 
   void error(SourceLocation Loc, const Twine &Message) {
     if (Failed)
@@ -2010,6 +2012,7 @@ Value Checker::eval(const Expr *E, const Value *Init) {
       return {};
     }
     if (!B->isComparisonOp() && !B->isAdditiveOp() &&
+        !B->isMultiplicativeOp() &&
         !(B->isCompoundAssignmentOp() && B->getType()->isIntegerType()))
       return unsupported(E);
     unsigned Before = Mutations;
@@ -2039,6 +2042,8 @@ Value Checker::eval(const Expr *E, const Value *Init) {
   return unsupported(E);
 }
 
+static const ParmVarDecl *forwardedParameter(const Expr *E);
+
 Value Checker::call(const CallExpr *E, const Value *Replacement) {
   auto *F = E->getDirectCallee();
   // An explicit destructor call ends the receiver's lifetime, unlike an
@@ -2067,8 +2072,14 @@ Value Checker::call(const CallExpr *E, const Value *Replacement) {
   SmallVector<Value, 4> Args;
   if (Member)
     Args.push_back(eval(Member->getImplicitObjectArgument()));
-  for (auto *A : E->arguments())
-    Args.push_back(eval(A));
+  // Forwarders may adapt the receiver's value category.
+  // The capture slots already describe that receiver; evaluate only the
+  // actual invocation arguments, not the verified reference adapter again.
+  bool Callback = Spec.Infer && Spec.Infer->Callable && Op &&
+                  Op->getOperator() == OO_Call && Op->getNumArgs() &&
+                  forwardedParameter(Op->getArg(0)) == Spec.Infer->Callable;
+  for (unsigned I = Callback; I < E->getNumArgs(); ++I)
+    Args.push_back(eval(E->getArg(I)));
   if (Failed)
     return {};
   if (Before != Mutations)
@@ -2076,14 +2087,33 @@ Value Checker::call(const CallExpr *E, const Value *Replacement) {
   if (Replacement)
     return replaceElement(E, Args, *Replacement);
 
-  if (Spec.Infer && Spec.Infer->Callable && Op &&
-      Op->getOperator() == OO_Call && Args.size() == 1 &&
-      slot(Op->getArg(0)).first == Spec.Infer->Callable) {
-    if (!F->hasBody() || !Calls.empty())
+  if (Callback) {
+    auto *Body = dyn_cast_or_null<CompoundStmt>(F->getBody());
+    if (!Body || !Calls.empty() || !hasReceiver(F) || F->isVariadic() ||
+        Args.size() != F->getNumParams() ||
+        (!F->getReturnType()->isVoidType() &&
+         !F->getReturnType()->isArithmeticType()))
       return unsupported(E);
+    for (unsigned I = 0; I < Args.size(); ++I) {
+      auto *P = F->getParamDecl(I);
+      if (!P->getType().getNonReferenceType()->isArithmeticType())
+        return unsupported(E);
+      if (P->getType()->isReferenceType()) {
+        if (Args[I].Sources.empty())
+          return unsupported(E);
+        Slots[{P, nullptr}] = Args[I];
+      }
+    }
+    if (!Body->body_empty())
+      CallbackResult = dyn_cast<ReturnStmt>(Body->body_back());
     Calls.push_back(Loc);
-    statement(F->getBody());
+    statement(Body);
     Calls.pop_back();
+    CallbackResult = nullptr;
+    for (auto *P : F->parameters()) {
+      Slots.erase({P, nullptr});
+      expire(P, Loc);
+    }
     return {};
   }
   if (Spec.Invoke && Op && Op->getOperator() == OO_Call && !Args.empty() &&
@@ -2540,9 +2570,11 @@ static bool referenceAdapter(const CallExpr *E) {
       !isa<DeclRefExpr>(E->getCallee()->IgnoreParenImpCasts()))
     return false;
   Contract C;
-  return trustedContract(F, C) && C.From.size() == 1 &&
-         C.From.front().Projections.empty() && C.From.front().Any.isNull() &&
-         !C.From.front().Origin && C.Kills.empty() && C.Separate.empty() &&
+  const auto *Source = contractSource(F);
+  return Source && available(F) && C.parse(F, Source) && C.Trusted &&
+         C.From.size() == 1 && C.From.front().Projections.empty() &&
+         C.From.front().Any.isNull() && !C.From.front().Origin &&
+         C.Kills.empty() && C.Stores.empty() && C.Separate.empty() &&
          C.Same.empty() &&
          F->getASTContext().hasSameUnqualifiedType(
              E->getType(), F->getParamDecl(0)->getType().getNonReferenceType());
@@ -2976,6 +3008,8 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   if (C.Invoke && Call)
     applyCallback(Call, F->getParamDecl(C.Invoke->first.Param),
                   Args[C.Invoke->first.Param], bind(C.Invoke->second, Args));
+  if (C.Infer && C.Infer->ReturnsCallable)
+    return Args[C.Infer->Callable->getFunctionScopeIndex()];
   Value Result;
   for (const Path &P : C.From) {
     Value V = bindResult(P, Args, F->getReturnType());
@@ -3351,9 +3385,23 @@ bool Checker::statement(const Stmt *St) {
   }
   if (auto *R = dyn_cast<ReturnStmt>(St)) {
     QualType T = Function->getReturnType();
+    if (R == CallbackResult) {
+      eval(R->getRetValue());
+      return false;
+    }
     if (!Calls.empty())
       unsupported(St);
-    else if (handle(T) && T->isReferenceType()) {
+    else if (Spec.Infer && Spec.Infer->ReturnsCallable) {
+      auto *Copy =
+          dyn_cast<CXXConstructExpr>(R->getRetValue()->IgnoreParenImpCasts());
+      if (!Copy || !Copy->getConstructor()->isTrivial() ||
+          Copy->getNumArgs() != 1 ||
+          slot(Copy->getArg(0)).first != Spec.Infer->Callable) {
+        unsupported(St);
+        return false;
+      }
+      eval(Copy);
+    } else if (handle(T) && T->isReferenceType()) {
       // Returning an equivalent value does not establish slot identity.
       const auto *Deref =
           dyn_cast<UnaryOperator>(R->getRetValue()->IgnoreParenImpCasts());
@@ -3370,7 +3418,12 @@ bool Checker::statement(const Stmt *St) {
     return false;
   }
   if (auto *If = dyn_cast<IfStmt>(St)) {
-    if (If->getInit() || If->getConditionVariable() || If->isConsteval()) {
+    auto *Init = dyn_cast_or_null<DeclStmt>(If->getInit());
+    bool TypeOnly = Init && llvm::all_of(Init->decls(), [](const Decl *D) {
+                      return isa<TypedefNameDecl>(D);
+                    });
+    if ((If->getInit() && !TypeOnly) || If->getConditionVariable() ||
+        If->isConsteval()) {
       unsupported(St);
       return false;
     }
@@ -3561,7 +3614,8 @@ void Sema::CheckPlaceSetFunctions() {
       }
       if (F->isDependentContext() || (C.namesHandleSlot(F) && !SelfRef) ||
           (handle(T) && !supportedHandle(T)) ||
-          (!T->isVoidType() && !T->isArithmeticType() && !Borrow) ||
+          (!T->isVoidType() && !T->isArithmeticType() && !Borrow &&
+           !(C.Infer && C.Infer->ReturnsCallable)) ||
           (T->isReferenceType() && !SelfRef &&
            !supportedElement(T.getNonReferenceType())) ||
           Borrow != !C.From.empty()) {

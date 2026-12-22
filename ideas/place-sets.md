@@ -1294,6 +1294,35 @@ nothing about endpoint ordering, overlap restrictions or destination capacity.
 See the [template tests](../clang/test/SemaCXX/lifetime-place-infer-template.cpp)
 and [algorithm tests](../libcxx/test/libcxx/algorithms/lifetime-pairs.verify.cpp).
 
+### Step 25: callbacks in the actual loops
+
+The classic [for_each](../libcxx/include/__algorithm/for_each.h) and
+[unary and binary transform](../libcxx/include/__algorithm/transform.h)
+templates also use on-demand inference. Bind the parameters of the selected
+lambda call operator (including a generic specialization) to the actual
+loans for reference arguments. Arithmetic arguments passed by value are
+local copies. A terminal scalar return is checked as part of the callback,
+not as a return from the enclosing algorithm. Returning the same trivial
+closure by value preserves its actual capture bindings.
+
+```cpp
+std::for_each(v.begin(), v.end(), [&](int& x) {
+    ++x;
+    ++v.front(); // mutable alias, no invalidation
+    w.clear();   // OK for an independent w; the caller sees the kill
+});
+std::transform(v.begin(), v.end(), v.begin(), [](int x) { return x * 2; });
+```
+
+Changing `w.clear()` to `v.clear()` fails because the loop still increments
+its iterator. Invalidating the output in `transform` fails even earlier:
+the assignment needs the output position **after** the callback. The
+checker derives these requirements from uses and back edges, not from an
+algorithm-specific prohibition on aliasing. See the [tests](../libcxx/test/libcxx/algorithms/lifetime-callbacks.verify.cpp).
+This slice requires trivial lambda lifecycle, supported reference captures,
+arithmetic callback inputs and void or arithmetic results; no general callable
+erasure or arbitrary early returns inside the callback.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

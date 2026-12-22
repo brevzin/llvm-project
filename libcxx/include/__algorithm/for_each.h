@@ -25,6 +25,7 @@
 _LIBCPP_BEGIN_NAMESPACE_STD
 
 template <class _InputIterator, class _Sent, class _Func, class _Proj>
+_LIBCPP_LIFETIME_CHECKED(__infer__)
 _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 _InputIterator
 __for_each(_InputIterator __first, _Sent __last, _Func&& __func, _Proj& __proj) {
 #ifndef _LIBCPP_CXX03_LANG
@@ -47,6 +48,7 @@ __for_each(_InputIterator __first, _Sent __last, _Func&& __func, _Proj& __proj) 
 }
 
 template <class _InputIterator, class _Func>
+_LIBCPP_LIFETIME_CHECKED(__infer__)
 _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 _Func
 for_each(_InputIterator __first, _InputIterator __last, _Func __f) {
   __identity __proj;
