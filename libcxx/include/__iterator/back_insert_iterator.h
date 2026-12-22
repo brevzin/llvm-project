@@ -27,7 +27,7 @@ _LIBCPP_PUSH_MACROS
 _LIBCPP_BEGIN_NAMESPACE_STD
 
 template <class _Container>
-class back_insert_iterator
+class _LIBCPP_LIFETIME_HANDLE(__lifetime_position<back_insert_iterator<_Container>>::append) back_insert_iterator
     : public __iterator_base<back_insert_iterator<_Container>, output_iterator_tag, void, void, void, void> {
 protected:
   _Container* container;
@@ -44,23 +44,28 @@ public:
   typedef void reference;
   typedef _Container container_type;
 
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__x))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 explicit back_insert_iterator(_Container& __x)
       : container(std::addressof(__x)) {}
+  _LIBCPP_LIFETIME_CHECKED(__effects_of__)
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 back_insert_iterator&
   operator=(const typename _Container::value_type& __value) {
     container->push_back(__value);
     return *this;
   }
 #ifndef _LIBCPP_CXX03_LANG
+  _LIBCPP_LIFETIME_CHECKED(__effects_of__)
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 back_insert_iterator&
   operator=(typename _Container::value_type&& __value) {
     container->push_back(std::move(__value));
     return *this;
   }
 #endif // _LIBCPP_CXX03_LANG
+  _LIBCPP_LIFETIME_CHECKED(__from__(this))
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 back_insert_iterator& operator*() {
     return *this;
   }
+  _LIBCPP_LIFETIME_CHECKED(__from__(this))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 back_insert_iterator& operator++() { return *this; }
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 back_insert_iterator operator++(int) { return *this; }
 
@@ -69,6 +74,7 @@ public:
 _LIBCPP_CTAD_SUPPORTED_FOR_TYPE(back_insert_iterator);
 
 template <class _Container>
+_LIBCPP_LIFETIME_CHECKED(__infer__)
 inline _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 back_insert_iterator<_Container>
 back_inserter(_Container& __x) {
   return back_insert_iterator<_Container>(__x);

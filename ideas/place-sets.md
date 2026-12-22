@@ -1323,6 +1323,58 @@ This slice requires trivial lambda lifecycle, supported reference captures,
 arithmetic callback inputs and void or arithmetic results; no general callable
 erasure or arbitrary early returns inside the callback.
 
+### Step 26: projecting output assignment
+
+```cpp
+using Strings = std::vector<std::string>;
+using Views = std::vector<std::string_view>;
+
+void collect(Strings const& src, Views& dst) {
+    std::copy(src.begin(), src.end(), std::back_inserter(dst));
+}
+```
+
+The inferred contract includes `invalidates(dst.elements)` and
+`stores(dst.elements, src.elements.characters)`. Both the input sequence and
+the source characters must survive insertion. No annotation on `collect`
+mentions an allocator, a conversion or a callback.
+
+The [copy contract](../libcxx/include/__algorithm/copy.h), with the domain
+restriction omitted, is now:
+
+```cpp
+[[clang::lifetime_checked(trusted, same_sequence(first, last),
+                         writes(out, first), from(origin(out)))]]
+```
+
+`writes` describes zero or more assignments with lifetime-neutral iterator
+access and advancement. The library promises that dereferencing the two
+positions yields lvalues designating their respective loans. The checker
+asks Sema to resolve `*out = *first`, **not** just `operator=(T const&)`.
+It binds the two dereferences to the actual places, checks any argument
+conversion and applies the selected operation until the loop state stabilizes.
+Both positions must remain usable for another iteration. In particular,
+writing through an inserter for the input itself can retire the next input
+position. There is no corresponding requirement that every mutable output
+be disjoint from every mutable input.
+
+[back_insert_iterator](../libcxx/include/__iterator/back_insert_iterator.h)
+borrows the container object, not its current elements. Its assignment
+operators are checked `effects_of` forwarders: a call through the sole
+representation pointer followed by `return *this;`. The checker follows that
+loan through `push_back` to `emplace_back`. For `collect`, the inserted view
+carries the result of the input string's conversion operator. Clearing the
+strings invalidates the stored targets, not the view slots. Moving the entire
+source buffer can instead preserve the character loans. As the algorithm can
+write an unknown number of entries, the stored origins are joined, not paired
+with individual source indices.
+
+This does not verify the optimized dispatch or arbitrary output proxies.
+The library restricts `copy` to arithmetic positions or audited arithmetic
+and string inputs with default-allocator vector inserters. See the
+[header-free sink](../clang/test/SemaCXX/lifetime-place-writes.cpp) and
+[libc++ tests](../libcxx/test/libcxx/algorithms/lifetime-output.verify.cpp).
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

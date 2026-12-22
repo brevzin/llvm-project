@@ -22,6 +22,10 @@
 #include <__config>
 #include <__cstddef/ptrdiff_t.h>
 #include <__fwd/pair.h>
+#if _LIBCPP_STD_VER >= 20 && __has_cpp_attribute(_Clang::__lifetime_when__)
+#  include <__fwd/string.h>
+#  include <__fwd/vector.h>
+#endif
 #include <__iterator/incrementable_traits.h>
 #include <__iterator/readable_traits.h>
 #include <__tuple/tuple_element.h>
@@ -400,6 +404,31 @@ struct __libcpp_is_contiguous_iterator<_Up*> : true_type {};
 
 template <class _Iter>
 class __wrap_iter;
+
+// Only model iterator operations whose effects we have audited. Copying out
+// of an owner additionally requires checking the actual output assignment.
+#if _LIBCPP_STD_VER >= 20 && __has_cpp_attribute(_Clang::__lifetime_when__)
+template <class>
+class back_insert_iterator;
+template <class>
+struct __lifetime_position {
+  enum { scalar = false, input = false, append = false };
+};
+template <class _Tp>
+struct __lifetime_position<_Tp*> {
+  enum {
+    scalar = __is_arithmetic(_Tp),
+    input  = scalar || __is_same(_Tp, string) || __is_same(_Tp, const string),
+    append = false
+  };
+};
+template <class _Tp>
+struct __lifetime_position<__wrap_iter<_Tp*>> : __lifetime_position<_Tp*> {};
+template <class _Tp>
+struct __lifetime_position<back_insert_iterator<vector<_Tp>>> {
+  enum { scalar = false, input = false, append = true };
+};
+#endif
 
 template <class _Tp>
 using __has_exactly_input_iterator_category _LIBCPP_NODEBUG =

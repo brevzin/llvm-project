@@ -71,18 +71,24 @@ bool handleAdapter(const FunctionDecl *F) {
                                                    Param.getNonReferenceType());
 }
 
+bool region(QualType T);
+
 // A verified single-loan representation has exactly one pointer field. Do not
 // guess which pointer an origin denotes for a more complicated representation.
 const FieldDecl *borrowField(const CXXRecordDecl *D) {
-  if (!D || D->isUnion() || D->getNumBases() ||
-      !D->hasAttr<LifetimeHandleAttr>())
+  if (!D || D->isUnion() || !D->hasAttr<LifetimeHandleAttr>() ||
+      llvm::any_of(D->bases(), [](const CXXBaseSpecifier &Base) {
+        auto *B = record(Base.getType());
+        return !B || !B->isEmpty();
+      }))
     return nullptr;
   const FieldDecl *Result = nullptr;
   for (auto *F : D->fields()) {
     QualType T = F->getType();
     if (T->isIntegerType())
       continue;
-    if (Result || !T->isPointerType() || !supportedHandle(T))
+    if (Result || !T->isPointerType() ||
+        (!supportedHandle(T) && !region(T->getPointeeType())))
       return nullptr;
     Result = F;
   }
@@ -300,6 +306,7 @@ const VarDecl *captureRoot(const LambdaCapture &Capture) {
 struct ProjectedCall {
   const FunctionDecl *Target;
   SmallVector<unsigned, 4> Inputs;
+  bool ReturnsSelf = false;
 };
 
 // Each possible outcome can retire old storage before delegating one
@@ -335,6 +342,10 @@ struct Contract : Effects {
     RegionPack Regions;
   };
   std::optional<Choice> InvokeOne;
+  struct Write {
+    unsigned Output, Input;
+  };
+  std::optional<Write> Writes;
   enum Position { Any, First, Last, Argument } Index = Any;
   const LifetimeOwnsAttr *InitiallyEmpty = nullptr;
   bool Appends = false;
@@ -853,6 +864,20 @@ struct Contract : Effects {
         for (auto *P : F->parameters())
           if (P != F->getParamDecl(A.Param) && P->getType()->isReferenceType())
             return false;
+      } else if (Op == "writes") {
+        Path Out, In;
+        if (!Trusted || Writes || Offset || !path(Out) || !take(",") ||
+            !path(In) || Out.Param == In.Param || Out.Origin || In.Origin ||
+            !Out.Projections.empty() || !In.Projections.empty() ||
+            !Out.Any.isNull() || !In.Any.isNull())
+          return false;
+        for (unsigned I : {Out.Param, In.Param}) {
+          QualType T = F->getParamDecl(I)->getType();
+          if (!supportedHandle(T) || T->isReferenceType() ||
+              (!T->isPointerType() && !storedHandle(T)))
+            return false;
+        }
+        Writes = Write{Out.Param, In.Param};
       } else if (Op == "same_sequence" || Op == "disjoint") {
         Path A, B;
         if (!path(A) || !take(",") || !path(B) || !A.Any.isNull() ||
@@ -1207,6 +1232,7 @@ class Checker {
   unsigned LoopDepth = 0;
   SmallVector<SourceLocation, 2> Calls;
   const ReturnStmt *CallbackResult = nullptr;
+  llvm::DenseMap<const Expr *, Slot> WriteOperands;
 
   void error(SourceLocation Loc, const Twine &Message) {
     if (Failed)
@@ -1576,6 +1602,24 @@ class Checker {
                        Value Replacement);
   Value apply(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc,
               const CallExpr *Call = nullptr, const Value *Init = nullptr);
+  // A repeated operation may execute zero times. Recheck its inputs after
+  // each iteration and join the loop-carried state to a fixed point.
+  template <class Action> void repeat(SourceLocation Loc, Action Step) {
+    for (unsigned N = 0; N != 64; ++N) {
+      State Before = Memory;
+      Step();
+      if (Failed)
+        return;
+      State Next = Before;
+      join(Next, Memory);
+      Memory = std::move(Next);
+      if (Memory == Before)
+        return;
+    }
+    error(Loc, "repeated operation did not converge");
+  }
+  void applyWrites(const Contract::Write &W, const FunctionDecl *F,
+                   ArrayRef<Value> Args, SourceLocation Loc);
   void applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
                      const Value &Closure, Value Protected);
   void checkExit(SourceLocation Loc) {
@@ -1807,6 +1851,11 @@ Value Checker::eval(const Expr *E, const Value *Init) {
   if (++Steps > 100000) {
     error(E->getExprLoc(), "analysis step limit exceeded");
     return {};
+  }
+  if (auto It = WriteOperands.find(E); It != WriteOperands.end()) {
+    const Value &V = Slots.at(It->second);
+    use(V, E->getExprLoc());
+    return V;
   }
   if (isa<StringLiteral>(E))
     return Value(Place{nullptr, E});
@@ -2063,7 +2112,11 @@ Value Checker::call(const CallExpr *E, const Value *Replacement) {
     const auto *M = cast<CXXMethodDecl>(F);
     if (M->isTrivial() && M->isCopyOrMoveConstructorOrAssignment())
       return assign(Op->getArg(0), Op->getArg(1));
-    return unsupported(E);
+    // An output proxy can instead forward the assignment through its loan.
+    auto I = Specs.find(M->getCanonicalDecl());
+    if (I == Specs.end() || !I->second.Project ||
+        !I->second.Project->ReturnsSelf)
+      return unsupported(E);
   }
 
   // Do not assume an order among side-effecting arguments. Initially reject
@@ -2602,13 +2655,29 @@ static const ParmVarDecl *forwardedParameter(const Expr *E) {
 // default arguments, local cleanups or unmodeled control flow may be hidden.
 static bool projectCall(const FunctionDecl *F, ProjectedCall &Out) {
   auto *Body = dyn_cast_or_null<CompoundStmt>(F->getBody());
-  if (!Body || Body->size() != 1 ||
+  if (!Body || Body->body_empty() || Body->size() > 2 ||
       isa<CXXConstructorDecl, CXXDestructorDecl>(F) ||
       llvm::any_of(F->parameters(), [](const ParmVarDecl *P) {
         return !P->getType()->isReferenceType() ||
                (handle(P->getType()) && !storedHandle(P->getType()));
       }))
     return false;
+  // Permit the idiom `target->write(x); return *this;` on single-loan
+  // adapters. The result identifies the adapter, not the delegated result.
+  if (Body->size() == 2) {
+    auto *R = dyn_cast<ReturnStmt>(Body->body_back());
+    auto *Deref =
+        R && R->getRetValue()
+            ? dyn_cast<UnaryOperator>(R->getRetValue()->IgnoreParens())
+            : nullptr;
+    if (!isa<Expr>(Body->body_front()) || !Deref ||
+        Deref->getOpcode() != UO_Deref ||
+        !isa<CXXThisExpr>(Deref->getSubExpr()->IgnoreParens()) ||
+        !hasReceiver(F) || !F->getReturnType()->isLValueReferenceType() ||
+        !handle(F->getReturnType()))
+      return false;
+    Out.ReturnsSelf = true;
+  }
   auto *Return = dyn_cast<ReturnStmt>(Body->body_front());
   auto *E = Return ? Return->getRetValue() : dyn_cast<Expr>(Body->body_front());
   auto *Call = E ? dyn_cast<CallExpr>(E->IgnoreParens()) : nullptr;
@@ -2620,7 +2689,7 @@ static bool projectCall(const FunctionDecl *F, ProjectedCall &Out) {
   if ((!Result->isVoidType() && !Result->isReferenceType() &&
        !Result->isArithmeticType()) ||
       (Return ? !F->getASTContext().hasSameType(Result, F->getReturnType())
-              : !F->getReturnType()->isVoidType()))
+              : !Out.ReturnsSelf && !F->getReturnType()->isVoidType()))
     return false;
   auto bind = [&](const Expr *Arg) {
     auto *P = forwardedParameter(Arg);
@@ -2634,6 +2703,11 @@ static bool projectCall(const FunctionDecl *F, ProjectedCall &Out) {
       return false;
     auto *Self = M->getImplicitObjectArgument();
     if (hasReceiver(F) && isa<CXXThisExpr>(Self))
+      Out.Inputs.push_back(0);
+    else if (auto *Field = dyn_cast<MemberExpr>(Self->IgnoreParenImpCasts());
+             Field && hasReceiver(F) && isa<CXXThisExpr>(Field->getBase()) &&
+             Field->getMemberDecl() ==
+                 borrowField(cast<CXXMethodDecl>(F)->getParent()))
       Out.Inputs.push_back(0);
     else if (!bind(Self))
       return false;
@@ -2855,6 +2929,8 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     Projections.push_back(F);
     Value Result = apply(C.Project->Target, Bound, Loc);
     Projections.pop_back();
+    if (C.Project->ReturnsSelf)
+      return Args.front();
     return F->getReturnType()->isVoidType() ? Value{} : Result;
   }
   if (C.InvokeOne) {
@@ -3003,6 +3079,8 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     if (!Flows.empty())
       renameStorage(Flows, Loc);
   }
+  if (C.Writes)
+    applyWrites(*C.Writes, F, Args, Loc);
   if (C.Rebind && Call)
     store(Call->getArg(C.Rebind->first.Param), bind(C.Rebind->second, Args));
   if (C.Invoke && Call)
@@ -3097,6 +3175,63 @@ void Checker::invokeOne(const Contract::Choice &C, const FunctionDecl *F,
   Visiting = false;
 }
 
+// writes(out, in) promises lifetime-neutral iteration and lvalue projections
+// of the two input loans. It does *not* promise a harmless assignment. Ask
+// Sema to resolve *out = *in, including conversions, then check that operation
+// zero or more times. Both positions must survive for the next iteration.
+void Checker::applyWrites(const Contract::Write &W, const FunctionDecl *F,
+                          ArrayRef<Value> Args, SourceLocation Loc) {
+  if (Args[W.Input].Sources.empty() || Args[W.Output].Sources.empty() ||
+      !WriteOperands.empty()) {
+    error(Loc, "unknown or recursive output operation");
+    return;
+  }
+  EnterExpressionEvaluationContext Unevaluated(
+      S, Sema::ExpressionEvaluationContext::Unevaluated);
+  auto deref = [&](unsigned I) {
+    QualType T = F->getParamDecl(I)->getType();
+    auto *Iterator = new (S.Context) OpaqueValueExpr(Loc, T, VK_LValue);
+    auto Result = S.BuildUnaryOp(nullptr, Loc, UO_Deref, Iterator);
+    return Result.isUsable() ? Result.get() : nullptr;
+  };
+  auto *In = deref(W.Input), *Out = deref(W.Output);
+  if (!In || !Out || !In->isLValue() || !Out->isLValue()) {
+    error(Loc, "unsupported iterator projection");
+    return;
+  }
+  if (In->getType()->isArithmeticType() && Out->getType()->isArithmeticType())
+    return;
+  auto Assignment = S.BuildBinOp(nullptr, Loc, BO_Assign, Out, In);
+  if (!Assignment.isUsable() || !isa<CXXOperatorCallExpr>(Assignment.get()) ||
+      (Assignment.get()->isPRValue() &&
+       Assignment.get()->getType()->isRecordType())) {
+    error(Loc, "unsupported output assignment");
+    return;
+  }
+  Slot Input{F->getParamDecl(W.Input), nullptr};
+  Slot Output{F->getParamDecl(W.Output), nullptr};
+  Slots[Input] = Args[W.Input];
+  Slots[Output] = Args[W.Output];
+  WriteOperands[In] = Input;
+  WriteOperands[Out] = Output;
+  llvm::scope_exit Finish([&] {
+    WriteOperands.clear();
+    Slots.erase(Input);
+    Slots.erase(Output);
+  });
+  repeat(Loc, [&] {
+    eval(Assignment.get());
+    if (Failed)
+      return;
+    if (Slots.at(Input).Dead.isValid()) {
+      error(Loc, "output assignment may invalidate the input sequence");
+      return;
+    }
+    use(Slots.at(Input), Loc);
+    use(Slots.at(Output), Loc);
+  });
+}
+
 // A call may run the callback zero or more times. Evaluate its effects in the
 // caller, where captures are bound, and keep a witness to test disjointness.
 void Checker::applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
@@ -3124,8 +3259,7 @@ void Checker::applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
   }
   Slots[Witness] = Protected;
   llvm::scope_exit Exit([&] { Slots.erase(Witness); });
-  for (unsigned N = 0; N != 64 && !Failed; ++N) {
-    State Before = Memory;
+  repeat(Loc, [&] {
     contextual(Op, Call, {Value{}}, &Closure);
     if (auto Kill = Slots.at(Witness).Dead; Kill.isValid() && !Failed) {
       error(Loc, "callback may invalidate the protected sequence");
@@ -3133,13 +3267,7 @@ void Checker::applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
       return;
     }
     use(Slots.at(Witness), Loc);
-    State Next = Before;
-    join(Next, Memory);
-    Memory = std::move(Next);
-    if (Memory == Before)
-      return;
-  }
-  error(Loc, "callback analysis did not converge");
+  });
 }
 
 // Analyze a small void algorithm in the caller's state. Reference parameters

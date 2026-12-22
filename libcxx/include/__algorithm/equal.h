@@ -254,7 +254,7 @@ equal(_InputIterator1 __first1, _InputIterator1 __last1, _InputIterator2 __first
 }
 
 template <class _InputIterator1, class _InputIterator2>
-_LIBCPP_LIFETIME_WHEN(__lifetime_scalar_iterator<_InputIterator1>::value && __lifetime_scalar_iterator<_InputIterator2>::value)
+_LIBCPP_LIFETIME_WHEN(__lifetime_position<_InputIterator1>::scalar && __lifetime_position<_InputIterator2>::scalar)
 _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__first1, __last1))
 [[__nodiscard__]] inline _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 bool
 equal(_InputIterator1 __first1, _InputIterator1 __last1, _InputIterator2 __first2) {
@@ -313,7 +313,7 @@ equal(_InputIterator1 __first1,
 }
 
 template <class _InputIterator1, class _InputIterator2>
-_LIBCPP_LIFETIME_WHEN(__lifetime_scalar_iterator<_InputIterator1>::value && __lifetime_scalar_iterator<_InputIterator2>::value)
+_LIBCPP_LIFETIME_WHEN(__lifetime_position<_InputIterator1>::scalar && __lifetime_position<_InputIterator2>::scalar)
 _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__first1, __last1), __same_sequence__(__first2, __last2))
 [[__nodiscard__]] inline _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 bool
 equal(_InputIterator1 __first1, _InputIterator1 __last1, _InputIterator2 __first2, _InputIterator2 __last2) {
