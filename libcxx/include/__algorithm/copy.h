@@ -14,6 +14,7 @@
 #include <__algorithm/in_out_result.h>
 #include <__algorithm/min.h>
 #include <__algorithm/specialized_algorithms.h>
+#include <__algorithm/unwrap_iter.h>
 #include <__config>
 #include <__iterator/iterator_traits.h>
 #include <__iterator/segmented_iterator.h>
@@ -124,6 +125,8 @@ __copy(_InIter __first, _Sent __last, _OutIter __result) {
 }
 
 template <class _InputIterator, class _OutputIterator>
+_LIBCPP_LIFETIME_WHEN(__lifetime_scalar_iterator<_InputIterator>::value && __lifetime_scalar_iterator<_OutputIterator>::value)
+_LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__first, __last), __from__(__origin__(__result)))
 _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 _OutputIterator
 copy(_InputIterator __first, _InputIterator __last, _OutputIterator __result) {
   return std::__copy(__first, __last, __result).__out_;

@@ -26,6 +26,7 @@ struct __is_identity : false_type {};
 
 struct __identity {
   template <class _Tp>
+  _LIBCPP_LIFETIME_CHECKED(__effects_of__)
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR _Tp&& operator()(_Tp&& __t) const _NOEXCEPT {
     return std::forward<_Tp>(__t);
   }

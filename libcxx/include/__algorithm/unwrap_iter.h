@@ -26,6 +26,21 @@ _LIBCPP_PUSH_MACROS
 
 _LIBCPP_BEGIN_NAMESPACE_STD
 
+// Limit audited algorithm shortcuts to positions and values that cannot
+// dispatch a user-defined iterator operation, comparison or assignment.
+#if _LIBCPP_STD_VER >= 20 && __has_cpp_attribute(_Clang::__lifetime_when__)
+template <class>
+struct __lifetime_scalar_iterator {
+  enum { value = false };
+};
+template <class _Tp>
+struct __lifetime_scalar_iterator<_Tp*> {
+  enum { value = __is_arithmetic(_Tp) };
+};
+template <class _Tp>
+struct __lifetime_scalar_iterator<__wrap_iter<_Tp*>> : __lifetime_scalar_iterator<_Tp*> {};
+#endif
+
 // TODO: Change the name of __unwrap_iter_impl to something more appropriate
 // The job of __unwrap_iter is to remove iterator wrappers (like reverse_iterator or __wrap_iter),
 // to reduce the number of template instantiations and to enable pointer-based optimizations e.g. in std::copy.

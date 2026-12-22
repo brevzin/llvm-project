@@ -26,6 +26,7 @@ _LIBCPP_BEGIN_NAMESPACE_STD
 // fill isn't specialized for std::memset, because the compiler already optimizes the loop to a call to std::memset.
 
 template <class _ForwardIterator, class _Sentinel, class _Tp>
+_LIBCPP_LIFETIME_CHECKED(__infer__)
 inline _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 _ForwardIterator
 __fill(_ForwardIterator __first, _Sentinel __last, const _Tp& __value) {
 #ifndef _LIBCPP_CXX03_LANG
@@ -47,12 +48,14 @@ template <class _RandomAccessIterator,
           __enable_if_t<__has_random_access_iterator_category<_RandomAccessIterator>::value &&
                             !__is_segmented_iterator_v<_RandomAccessIterator>,
                         int> = 0>
+_LIBCPP_LIFETIME_CHECKED(__infer__)
 inline _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 _RandomAccessIterator
 __fill(_RandomAccessIterator __first, _RandomAccessIterator __last, const _Tp& __value) {
   return std::__fill_n(__first, __last - __first, __value);
 }
 
 template <class _ForwardIterator, class _Tp>
+_LIBCPP_LIFETIME_CHECKED(__infer__)
 inline _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 void
 fill(_ForwardIterator __first, _ForwardIterator __last, const _Tp& __value) {
   std::__fill(__first, __last, __value);

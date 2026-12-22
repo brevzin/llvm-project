@@ -1270,6 +1270,30 @@ Saved references to the descriptor slots are conservatively invalidated by
 a write; detached copies and character references keep their original loans.
 Mutation through an alias, general erase, and permutations are not yet modeled.
 
+### Step 24: classic iterator-pair algorithms
+
+`[[clang::lifetime_checked(infer)]]` opts a library template into inference
+on demand: a checked call needs a checked specialization, but instantiating
+an algorithm on an unsupported iterator in legacy code doesn't opt that code
+into checking. Try `-Rlifetime-contract -Wsystem-headers` to see the internal
+specializations too.
+
+For ordinary vector iterators, the [actual fill implementation](../libcxx/include/__algorithm/fill.h)
+derives `same_sequence` from subtraction in its random-access dispatch.
+The selected `__fill_n` loop verifies that writing each element doesn't
+retire the sequence. [count](../libcxx/include/__algorithm/count.h) derives
+its pairing from the loop comparison, following `__invoke` through the
+identity projection. Neither algorithm has a handwritten pairing clause.
+
+The optimized paths of `find`, `equal` and `copy` are still trusted for raw
+arithmetic pointers and their libc++ iterator wrappers. `find` additionally
+requires an arithmetic search value. Equality of two ranges requires two
+independent pairs, **not** all four positions in one sequence. `find` returns
+an input position; `copy` returns an output position. These checks say
+nothing about endpoint ordering, overlap restrictions or destination capacity.
+See the [template tests](../clang/test/SemaCXX/lifetime-place-infer-template.cpp)
+and [algorithm tests](../libcxx/test/libcxx/algorithms/lifetime-pairs.verify.cpp).
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

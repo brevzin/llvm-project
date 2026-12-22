@@ -268,6 +268,7 @@ struct Inference {
   const ParmVarDecl *Callable = nullptr;
   SmallVector<const VarDecl *, 2> Captures;
   enum { Pending, Computing, Complete, Invalid } Status = Pending;
+  bool OnDemand = false;
   struct Requirement {
     Path Kill, Use;
     SourceLocation Where;
@@ -1895,6 +1896,11 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     }
     return unsupported(E);
   }
+  if (auto *C = dyn_cast<CStyleCastExpr>(E);
+      C && C->getCastKind() == CK_ToVoid) {
+    eval(C->getSubExpr());
+    return {};
+  }
   if (auto *C = dyn_cast<CXXFunctionalCastExpr>(E)) {
     if (C->getCastKind() == CK_ConstructorConversion)
       return eval(C->getSubExpr(), Init);
@@ -1992,6 +1998,10 @@ Value Checker::eval(const Expr *E, const Value *Init) {
   if (auto *B = dyn_cast<BinaryOperator>(E)) {
     if (B->getOpcode() == BO_Assign)
       return assign(B->getLHS(), B->getRHS());
+    if (B->getOpcode() == BO_Comma) {
+      eval(B->getLHS());
+      return eval(B->getRHS());
+    }
     if (B->isLogicalOp()) {
       eval(B->getLHS());
       State Skipped = Memory;
@@ -3480,6 +3490,10 @@ void Sema::CheckPlaceSetFunctions() {
         auto *Other = D->getAttr<LifetimeCheckedAttr>();
         return !Other || Other->getContract() != A->getContract();
       });
+    // A library template can opt into body inference only when called by
+    // checked code. Its other specializations must remain usable as before.
+    bool Lazy =
+        A && A->getContract().trim() == "infer" && F->isTemplateInstantiation();
     auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
     if (Redeclared ||
         (External && llvm::any_of(F->redecls(),
@@ -3492,7 +3506,8 @@ void Sema::CheckPlaceSetFunctions() {
         (Ctor && !handle(Ctor->getFunctionObjectParameterType()) &&
          !scalarRecord(Ctor->getFunctionObjectParameterType())) ||
         (isa<CXXMethodDecl>(F) && cast<CXXMethodDecl>(F)->isVirtual())) {
-      Diag(Loc, diag::err_place_set) << "unsupported checked declaration";
+      if (!Lazy)
+        Diag(Loc, diag::err_place_set) << "unsupported checked declaration";
       continue;
     }
     if (A && A->getContract().trim() == "effects_of") {
@@ -3506,7 +3521,7 @@ void Sema::CheckPlaceSetFunctions() {
       Specs.try_emplace(First, std::move(C));
       continue;
     }
-    if (A && (!C.parse(F, F) || C.Trusted)) {
+    if (A && !Lazy && (!C.parse(F, F) || C.Trusted)) {
       Diag(Loc, diag::err_place_set) << "invalid lifetime contract";
       continue;
     }
@@ -3519,8 +3534,13 @@ void Sema::CheckPlaceSetFunctions() {
       Specs.try_emplace(First, std::move(C));
       continue;
     }
-    if (!A && !C.deduce(F))
+    if ((!A || Lazy) && !C.deduce(F))
       C.Infer.reset();
+    if (Lazy) {
+      if (!C.Infer)
+        continue;
+      C.Infer->OnDemand = true;
+    }
     if (!C.Contextual) {
       C.defaultResult(F);
       auto T = F->getReturnType();
@@ -3535,7 +3555,8 @@ void Sema::CheckPlaceSetFunctions() {
             return handle(T) ? !supportedHandle(T)
                              : !T->isReferenceType() && !T->isArithmeticType();
           })) {
-        Diag(Loc, diag::err_place_set) << "unsupported parameter type";
+        if (!Lazy)
+          Diag(Loc, diag::err_place_set) << "unsupported parameter type";
         continue;
       }
       if (F->isDependentContext() || (C.namesHandleSlot(F) && !SelfRef) ||
@@ -3544,8 +3565,9 @@ void Sema::CheckPlaceSetFunctions() {
           (T->isReferenceType() && !SelfRef &&
            !supportedElement(T.getNonReferenceType())) ||
           Borrow != !C.From.empty()) {
-        Diag(Loc, diag::err_place_set)
-            << "unsupported result type or missing/misplaced 'from'";
+        if (!Lazy)
+          Diag(Loc, diag::err_place_set)
+              << "unsupported result type or missing/misplaced 'from'";
         continue;
       }
     }
@@ -3561,7 +3583,7 @@ void Sema::CheckPlaceSetFunctions() {
       continue;
     auto I = Specs.find(First);
     if (I != Specs.end() && !I->second.Contextual && !I->second.Factory &&
-        !I->second.Project)
+        !I->second.Project && !(I->second.Infer && I->second.Infer->OnDemand))
       if (auto *Definition = F->getDefinition())
         Checker(*this, Specs, Definition, I->second).run();
   }
