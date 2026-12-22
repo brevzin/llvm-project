@@ -152,7 +152,16 @@ void replaced_descriptor() {
   ++list.at(0).get();
   ++slot.get(); // expected-error {{use of invalidated borrow}}
 }
-void unknown(List &out) {
+View first(List &list) { return list.at(0); } // inspect-remark {{reads(list.entries[0]), from(origin(list.entries[0]))}}
+View &first_ref(List &list) { return list.at(0); } // inspect-remark {{slot(list.entries), from(origin(list.entries[0]))}}
+void slots(List &list) {
+  auto copy = first(list);
+  auto &slot = first_ref(list);
+  list.clear(); // expected-note {{borrow invalidated here}}
+  ++copy.get();
+  ++slot.get(); // expected-error {{use of invalidated borrow}}
+}
+[[clang::lifetime_checked]] void unknown(List &out) {
   ++out.read().get(); // expected-error {{cannot read unknown incoming borrowed elements}}
 }
 } // namespace app

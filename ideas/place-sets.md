@@ -1375,6 +1375,31 @@ and string inputs with default-allocator vector inserters. See the
 [header-free sink](../clang/test/SemaCXX/lifetime-place-writes.cpp) and
 [libc++ tests](../libcxx/test/libcxx/algorithms/lifetime-output.verify.cpp).
 
+### Step 27: reading a caller's stored views
+
+```cpp
+using Views = std::vector<std::string_view>;
+std::string_view first(Views const& v) { return v.front(); }
+// reads(v.elements[0]), from(origin(v.elements[0]))
+std::string_view const& first_ref(Views const& v) { return v.front(); }
+// reads(v.elements[0]), slot(v.elements), from(origin(v.elements[0]))
+```
+
+The comments are `-Rlifetime-contract` output, not required syntax. A
+visible reader adds the selected payload as a symbolic input. Its caller
+looks up the actual stored loan, or forwards the obligation through another
+reader. `reads` also checks calls that return only a character by value. A
+fixed index selects one tracked entry; `last` selects the last and `*` takes
+the conservative union. A kill before the first read can invalidate this
+otherwise hidden input, so the unknown prefix carries preceding kills.
+
+Returning the slot itself adds a second dependency. Clearing `v` invalidates
+`first_ref(v)`'s result, but neither a copy from `first(v)` nor a reference
+to a character obtained through `first_ref(v)`. Destroying the character
+source still invalidates all three. The checker rejects returning a slot of
+a local collection and doesn't guess positions after changing an unknown
+incoming prefix. See the [read tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-read-views.verify.cpp).
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

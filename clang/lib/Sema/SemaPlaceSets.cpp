@@ -270,12 +270,22 @@ struct Path {
 
 // For a visible specialization, append the closure's reference captures to
 // its formal inputs. The *places* filling those inputs vary from call to call.
+// A selected descriptor's payload is an implicit input, not storage owned
+// by the descriptor. No index denotes the union of all possible elements.
+struct StoredRead {
+  Path Collection;
+  std::optional<unsigned> Index;
+  static constexpr unsigned Last = ~0u;
+};
+
 struct Inference {
   const ParmVarDecl *Callable = nullptr;
   SmallVector<const VarDecl *, 2> Captures;
   enum { Pending, Computing, Complete, Invalid } Status = Pending;
   bool OnDemand = false;
   bool ReturnsCallable = false;
+  SmallVector<StoredRead, 0> Reads;
+  SmallVector<Path, 0> Anchors;
   struct Requirement {
     Path Kill, Use;
     SourceLocation Where;
@@ -909,10 +919,12 @@ struct Place {
   bool Incoming = false;
   bool Receiver = false;
   bool Any = false;
+  unsigned StoredInput = 0;
 
   bool sameRoot(const Place &P) const {
     return Root == P.Root && Temporary == P.Temporary &&
-           Incoming == P.Incoming && Receiver == P.Receiver;
+           Incoming == P.Incoming && Receiver == P.Receiver &&
+           StoredInput == P.StoredInput;
   }
   bool operator==(const Place &P) const {
     return sameRoot(P) && Path == P.Path && Any == P.Any;
@@ -1081,10 +1093,13 @@ struct Contents {
   bool UnknownPrefix = true;
   bool Indexed = true;
   std::vector<Value> Items;
+  // A read can be the first mention of a pre-existing loan. Keep earlier
+  // potential kills with the unknown prefix, including across back edges.
+  SmallVector<Path, 0> PriorKills;
 
   bool operator==(const Contents &C) const {
     return UnknownPrefix == C.UnknownPrefix && Indexed == C.Indexed &&
-           Items == C.Items;
+           Items == C.Items && PriorKills == C.PriorKills;
   }
   Value all() const {
     Value Result;
@@ -1107,6 +1122,9 @@ struct Contents {
     Items.front().merge(V);
   }
   void merge(const Contents &Other) {
+    for (const auto &P : Other.PriorKills)
+      if (!llvm::is_contained(PriorKills, P))
+        PriorKills.push_back(P);
     if (Indexed && Other.Indexed && UnknownPrefix == Other.UnknownPrefix &&
         Items.size() == Other.Items.size()) {
       for (unsigned I = 0; I < Items.size(); ++I)
@@ -1116,22 +1134,26 @@ struct Contents {
       add(Other.all(), false);
     }
   }
-  std::optional<unsigned> position(Contract::Position Index,
-                                   const CallExpr *Call,
-                                   ASTContext &Ctx) const {
-    if (Indexed && !Items.empty()) {
-      if (Index == Contract::First)
-        return 0;
-      if (Index == Contract::Last)
-        return Items.size() - 1;
-      if (Index == Contract::Argument && Call && Call->getNumArgs()) {
-        auto I =
-            Call->getArg(Call->getNumArgs() - 1)->getIntegerConstantExpr(Ctx);
-        if (I && I->getLimitedValue() < Items.size())
-          return I->getLimitedValue();
-      }
+  static std::optional<unsigned>
+  selector(Contract::Position Index, const CallExpr *Call, ASTContext &Ctx) {
+    if (Index == Contract::First)
+      return 0;
+    if (Index == Contract::Last)
+      return StoredRead::Last;
+    if (Index == Contract::Argument && Call && Call->getNumArgs()) {
+      auto I =
+          Call->getArg(Call->getNumArgs() - 1)->getIntegerConstantExpr(Ctx);
+      if (I && I->getLimitedValue() < Limit)
+        return I->getLimitedValue();
     }
     return std::nullopt;
+  }
+  std::optional<unsigned> position(std::optional<unsigned> Index) const {
+    if (!Indexed || !Index || Items.empty())
+      return std::nullopt;
+    if (*Index == StoredRead::Last)
+      return Items.size() - 1;
+    return *Index < Items.size() ? Index : std::nullopt;
   }
 };
 
@@ -1449,6 +1471,8 @@ class Checker {
                  ArrayRef<QualType> Refs, ArrayRef<Value> Forwarded,
                  SourceLocation Loc);
   Contents *contents(const Value &Storage, SourceLocation Loc);
+  Value readStored(const Value &Storage, std::optional<unsigned> Index,
+                   SourceLocation Loc);
   Value makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
                    ArrayRef<Value> Args, SourceLocation Loc);
   void relocate(const Contract &C, const Value &Base, SourceLocation Loc);
@@ -1499,10 +1523,12 @@ class Checker {
           error(Loc, "cannot infer a wildcard invalidation target");
           return;
         }
-        if (!covered(K, Spec.Kills, NeedsDestroy)) {
-          P.Destroys = Effect.Destroys;
+        P.Destroys = Effect.Destroys;
+        if (!covered(K, Spec.Kills, NeedsDestroy))
           Spec.Kills.push_back(P);
-        }
+        for (auto &[Key, Data] : Memory.Collections)
+          if (Data.UnknownPrefix && !llvm::is_contained(Data.PriorKills, P))
+            Data.PriorKills.push_back(P);
       }
       if (K.external() && !OwnCleanup && !covered(K, Spec.Kills, NeedsDestroy))
         error(Loc,
@@ -1584,6 +1610,20 @@ class Checker {
     Value V = eval(E);
     if (V.Sources.empty())
       error(Loc, "cannot establish result origin");
+    QualType T = Function->getReturnType();
+    if (Spec.Infer && T->isReferenceType() && storedHandle(T)) {
+      if (V.Anchors.empty())
+        error(Loc, "cannot establish returned handle slot");
+      for (const auto &A : V.Anchors) {
+        if (!A.external()) {
+          error(Loc, "returned handle slot belongs to a local object");
+          return;
+        }
+        Path Anchor = inputPath(A, Loc);
+        if (!llvm::is_contained(Spec.Infer->Anchors, Anchor))
+          Spec.Infer->Anchors.push_back(Anchor);
+      }
+    }
     for (Place P : V.Sources) {
       if (!P.external() || (!Spec.Infer && !covered(P, Spec.From)))
         error(Loc, "returned borrow is not covered by 'from'");
@@ -1754,7 +1794,7 @@ public:
 void Checker::reportContract() const {
   std::string Text;
   llvm::raw_string_ostream OS(Text);
-  auto path = [&](const Path &P) {
+  auto plain = [&](const Path &P) {
     if (P.Literal) {
       OS << "static-storage";
       return;
@@ -1791,6 +1831,26 @@ void Checker::reportContract() const {
     }
     if (P.BoundAny)
       OS << ".any";
+  };
+  auto read = [&](const StoredRead &R) {
+    plain(R.Collection);
+    OS << '[';
+    if (!R.Index)
+      OS << '*';
+    else if (*R.Index == StoredRead::Last)
+      OS << "last";
+    else
+      OS << *R.Index;
+    OS << ']';
+  };
+  auto path = [&](const Path &P) {
+    unsigned Base = Function->getNumParams() + hasReceiver(Function) +
+                    Spec.Infer->Captures.size();
+    if (P.Param < Base || P.Literal)
+      return plain(P);
+    OS << "origin(";
+    read(Spec.Infer->Reads[P.Param - Base]);
+    OS << ')';
   };
   auto clause = [&](StringRef Name, const Path &A, const Path *B = nullptr) {
     if (!Text.empty())
@@ -1839,6 +1899,15 @@ void Checker::reportContract() const {
     }
     OS << ')';
   }
+  for (const auto &R : Spec.Infer->Reads) {
+    if (!Text.empty())
+      OS << ", ";
+    OS << "reads(";
+    read(R);
+    OS << ')';
+  }
+  for (const auto &A : Spec.Infer->Anchors)
+    clause("slot", A);
   for (const Path &P : Spec.From)
     clause("from", P);
   S.Diag(Function->getLocation(), diag::remark_place_set_contract)
@@ -2464,6 +2533,54 @@ Contents *Checker::contents(const Value &Storage, SourceLocation Loc) {
   return nullptr;
 }
 
+// Resolve the payload, not the address of the descriptor. A visible helper
+// reading an untouched input can defer this lookup to each of its callers.
+Value Checker::readStored(const Value &Storage, std::optional<unsigned> Index,
+                          SourceLocation Loc) {
+  auto *Data = contents(Storage, Loc);
+  if (!Data)
+    return {};
+  Value Loan;
+  if (!Data->UnknownPrefix) {
+    if (auto I = Data->position(Index))
+      Loan = Data->Items[*I];
+    else
+      Loan = Data->all();
+  } else {
+    const Place &P = Storage.Sources.front();
+    if (!Spec.Infer || !P.external() || !Data->Items.empty()) {
+      error(Loc, "cannot read unknown incoming borrowed elements");
+      return {};
+    }
+    Path Collection = inputPath(P, Loc);
+    auto &Reads = Spec.Infer->Reads;
+    unsigned I = 0;
+    while (I < Reads.size() &&
+           !(Reads[I].Collection == Collection && Reads[I].Index == Index))
+      ++I;
+    Place Payload;
+    Payload.Incoming = true;
+    Payload.StoredInput = I + 1;
+    Payload.Any = !Index.has_value();
+    if (I == Reads.size()) {
+      Reads.push_back({Collection, Index});
+      Inputs.emplace_back(Payload);
+    }
+    for (const auto &K : Data->PriorKills) {
+      auto Dead = bind(K, Inputs);
+      protect(Dead.Sources.front(), Storage, K.Destroys, Loc,
+              "borrowed element storage may have changed before the read");
+      requireSurvival(Dead.Sources.front(), K.Destroys, Payload, Loc, Loc,
+                      false);
+    }
+    Loan = Value(Payload);
+  }
+  if (Loan.Sources.empty())
+    error(Loc, "cannot establish stored borrow origin");
+  use(Loan, Loc);
+  return Loan;
+}
+
 Value Checker::makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
                           ArrayRef<Value> Args, SourceLocation Loc) {
   SmallVector<QualType, 4> Refs;
@@ -2599,7 +2716,7 @@ Value Checker::replaceElement(const CallExpr *E, ArrayRef<Value> Args,
   if (Location.external() || Data->UnknownPrefix || Data->Items.empty())
     return unsupported(E);
   Replacement.Anchors.clear();
-  if (auto I = Data->position(C.Index, E, S.Context))
+  if (auto I = Data->position(Contents::selector(C.Index, E, S.Context)))
     Data->Items[*I] = Replacement;
   else
     for (auto &Item : Data->Items)
@@ -2967,9 +3084,15 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "unknown closure environment");
       return {};
     }
-    if (!Env.empty()) {
+    if (!Env.empty() || !C.Infer->Reads.empty()) {
       Actuals.append(Args.begin(), Args.end());
       Actuals.append(Env.begin(), Env.end());
+      for (const auto &R : C.Infer->Reads) {
+        Value Loan = readStored(bind(R.Collection, Args), R.Index, Loc);
+        if (Failed)
+          return {};
+        Actuals.push_back(std::move(Loan));
+      }
       Args = Actuals;
     }
     for (const auto &R : C.Infer->Requires) {
@@ -3093,21 +3216,13 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     Value V = bindResult(P, Args, F->getReturnType());
     if (F->getReturnType()->isReferenceType() &&
         storedHandle(F->getReturnType()) && typedRegion(P.Projections)) {
-      auto *Data = contents(V, Loc);
-      if (!Data)
-        return {};
-      if (Data->UnknownPrefix && !C.Construct) {
-        error(Loc, "cannot read unknown incoming borrowed elements");
-        return {};
-      }
-      Value Loan;
+      Value Loan =
+          C.Construct
+              ? Inserted
+              : readStored(V, Contents::selector(C.Index, Call, S.Context),
+                           Loc);
       if (C.Construct)
-        Loan = Inserted;
-      else if (auto I = Data->position(C.Index, Call, S.Context))
-        Loan = Data->Items[*I];
-      else
-        Loan = Data->all();
-      use(Loan, Loc);
+        use(Loan, Loc);
       Loan.Anchors.append(V.Sources.begin(), V.Sources.end());
       V = std::move(Loan);
     } else if (!F->getReturnType()->isReferenceType() ||
@@ -3119,6 +3234,11 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     }
     Result.merge(V);
   }
+  if (C.Infer)
+    for (const auto &P : C.Infer->Anchors) {
+      auto Slot = bind(P, Args);
+      Result.Anchors.append(Slot.Sources.begin(), Slot.Sources.end());
+    }
   // A call selecting a subowner does not identify which element was chosen.
   if (F->getReturnType()->isReferenceType() && region(F->getReturnType()))
     Result.Selection = nullptr;
@@ -3529,7 +3649,8 @@ bool Checker::statement(const Stmt *St) {
         return false;
       }
       eval(Copy);
-    } else if (handle(T) && T->isReferenceType()) {
+    } else if (handle(T) && T->isReferenceType() &&
+               !(Spec.Infer && storedHandle(T))) {
       // Returning an equivalent value does not establish slot identity.
       const auto *Deref =
           dyn_cast<UnaryOperator>(R->getRetValue()->IgnoreParenImpCasts());
@@ -3744,7 +3865,7 @@ void Sema::CheckPlaceSetFunctions() {
           (handle(T) && !supportedHandle(T)) ||
           (!T->isVoidType() && !T->isArithmeticType() && !Borrow &&
            !(C.Infer && C.Infer->ReturnsCallable)) ||
-          (T->isReferenceType() && !SelfRef &&
+          (T->isReferenceType() && !SelfRef && !(C.Infer && storedHandle(T)) &&
            !supportedElement(T.getNonReferenceType())) ||
           Borrow != !C.From.empty()) {
         if (!Lazy)
