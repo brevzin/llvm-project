@@ -100,6 +100,60 @@ char self_append() {
   views.push_back(views[0]);
   return views[1][0];
 }
+
+void remember(Views& out, const std::string& s) { out.push_back(s); }
+void remember_view(Views& out, std::string_view sv) { out.emplace_back(sv); }
+void remember_span(Spans& out, std::vector<int>& src) { out.emplace_back(src); }
+
+char after_call() {
+  std::string s = "hello";
+  Views views;
+  remember(views, s);
+  s.clear(); // expected-note {{borrow invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated borrow}}
+}
+char temporary_argument() {
+  Views views;
+  remember(views, std::string("hello")); // expected-note {{borrow invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated borrow}}
+}
+char incoming_view() {
+  std::string s = "hello";
+  Views views;
+  remember_view(views, s);
+  s.clear(); // expected-note {{borrow invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated borrow}}
+}
+int incoming_span() {
+  std::vector<int> src{1};
+  Spans spans;
+  remember_span(spans, src);
+  src.clear(); // expected-note {{borrow invalidated here}}
+  return spans.front()[0]; // expected-error {{use of invalidated borrow}}
+}
+void escape(Views& out) {
+  std::string local = "hello";
+  remember(out, local);
+} // expected-error {{stored borrow escapes its source}}
+
+void replace(Views& out, const std::string& s) {
+  out.clear();
+  remember(out, s);
+}
+char replaced() {
+  std::string a = "first", b = "second";
+  Views views;
+  remember(views, a);
+  replace(views, b);
+  a.clear();
+  return views.front()[0];
+}
+void literal(Views& out) { out.emplace_back("hello"); }
+char static_storage() {
+  Views views;
+  literal(views);
+  return views[0][0];
+}
 } // namespace app
 #else
 // expected-no-diagnostics

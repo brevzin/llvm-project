@@ -1,5 +1,6 @@
 // Copyright Jump Trading LLC
 // RUN: %clang_cc1 -std=c++26 -fsyntax-only -verify %s
+// RUN: %clang_cc1 -std=c++26 -fsyntax-only -Rlifetime-contract -verify=expected,inspect -verify-ignore-unexpected=remark %s
 
 struct [[clang::owns(values, int, disjoint)]] Source {
   [[clang::lifetime_checked(trusted, destroys(this.values))]] void reset();
@@ -56,5 +57,52 @@ void reuse() {
   list.append(b);
   a.reset();
   ++list.read().get();
+}
+
+void remember(List &out, Source &s) { // inspect-remark {{stores(out.entries, s.values)}}
+  out.append(s);
+}
+void reordered(Source &s, List &out) { // inspect-remark {{stores(out.entries, s.values)}}
+  remember(out, s);
+}
+void relay() {
+  Source s;
+  List list;
+  reordered(s, list);
+  s.reset(); // expected-note {{borrow invalidated here}}
+  ++list.read().get(); // expected-error {{use of invalidated borrow}}
+}
+void escape(List &out) {
+  Source local;
+  remember(out, local);
+} // expected-error {{stored borrow escapes its source}}
+void transient(List &out) {
+  Source local;
+  remember(out, local);
+  out.clear();
+}
+
+[[clang::lifetime_checked(invalidates(out.entries), disjoint(out, s),
+                          stores(out.entries, s.values))]]
+void declared(List &out, Source &s) { out.append(s); }
+
+[[clang::lifetime_checked(invalidates(out.entries), disjoint(out, s))]]
+void missing(List &out, Source &s) {
+  out.append(s);
+} // expected-error {{stored borrow is not covered by 'stores'}}
+
+[[clang::lifetime_checked(invalidates(out.entries), disjoint(out, a),
+                          stores(out.entries, b.values))]]
+void wrong(List &out, Source &a, Source &b) {
+  out.append(a);
+} // expected-error {{stored borrow is not covered by 'stores'}}
+
+[[clang::lifetime_checked(clears(out.entries))]]
+void not_always(List &out, bool c) {
+  if (c) out.clear();
+} // expected-error {{entry contents may survive the declared clear}}
+
+void unknown(List &out) {
+  ++out.read().get(); // expected-error {{cannot read unknown incoming borrowed elements}}
 }
 } // namespace app

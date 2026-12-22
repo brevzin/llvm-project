@@ -1197,6 +1197,38 @@ write through a reference to a slot, or index out of bounds. See the
 [generic test](../clang/test/SemaCXX/lifetime-place-stored.cpp) and
 [libc++ tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-views.verify.cpp).
 
+### Step 22: storage effects across calls
+
+```cpp
+void remember(std::vector<std::string_view>& out, std::string const& s) {
+    out.push_back(s);
+}
+// -Rlifetime-contract:
+// invalidates(out.elements), survives(s.characters, invalidates(out.elements)),
+// stores(out.elements, s.characters)
+```
+
+The last clause names a dependency that **persists after the call**, not a
+returned value. The argument's referent must survive relocation. A caller can
+append a temporary string, but on full-expression exit its characters expire
+and poison the stored loan. A `string_view` argument instead contributes
+`origin(sv)`, and a string literal can contribute static storage.
+
+At each normal exit the checker verifies the newly stored loans against
+an explicit `lifetime_checked(..., stores(out.elements, s.characters))` or
+infers their origins. Sources accumulate across alternatives. Writing a local
+into caller-owned storage and leaving it there fails; clearing the collection
+before returning can discharge the obligation. `clears(out.elements)` is a
+must-effect: **all** exits must have discarded the entry contents. Merely
+permitting destruction is not a promise that old entries have disappeared.
+An inferred relay substitutes its own parameters and republishes the effect.
+
+A sink parameter can have an unknown incoming prefix. The checker can append
+without reading it, but it rejects a read it cannot resolve. In particular,
+appending a single known view doesn't prove all earlier views have that origin.
+This is a model of direct owner regions, not arbitrary containers behind
+untracked pointers or member paths.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

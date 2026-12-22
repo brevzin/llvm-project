@@ -253,11 +253,12 @@ struct Path {
   // A wildcard already bound inside a visible definition must not be
   // narrowed again when the result crosses another call boundary.
   bool BoundAny = false;
+  const StringLiteral *Literal = nullptr;
 
   bool operator==(const Path &P) const {
     return Param == P.Param && Origin == P.Origin &&
            Projections == P.Projections && Destroys == P.Destroys &&
-           Any == P.Any && BoundAny == P.BoundAny;
+           Any == P.Any && BoundAny == P.BoundAny && Literal == P.Literal;
   }
 };
 
@@ -326,7 +327,8 @@ struct Contract : Effects {
     RegionPack Regions;
   };
   std::optional<Choice> InvokeOne;
-  const LifetimeOwnsAttr *Emptied = nullptr;
+  SmallVector<Path, 1> Clears;
+  SmallVector<std::pair<Path, Path>, 1> Stores;
   const LifetimeOwnsAttr *Relocated = nullptr;
   TypeAliasTemplateDecl *RelocationSource = nullptr;
   bool Contextual = false;
@@ -717,16 +719,29 @@ struct Contract : Effects {
         } while (take(","));
         if (Outcomes.size() < 2)
           return false;
-      } else if (Op == "clears") {
-        Path P;
-        if (!Trusted || !Offset || Emptied || word() != "this" || !path(P) ||
-            P.Projections.size() != 1 || !P.Any.isNull())
+      } else if (Op == "clears" || Op == "stores") {
+        Path Sink;
+        if (!path(Sink) || Sink.Projections.size() != 1 || !Sink.Any.isNull())
           return false;
-        Emptied = typedRegion(P.Projections);
-        if (!Emptied)
+        auto *A = typedRegion(Sink.Projections);
+        if (!A || (Sink.Param >= Offset && !F->getParamDecl(Sink.Param - Offset)
+                                                ->getType()
+                                                ->isReferenceType()))
           return false;
-        P.Destroys = true;
-        Kills.push_back(P);
+        bool Views = storedHandle(A->getElement());
+        if (Op == "stores") {
+          Path Source;
+          if (!Views || !take(",") || !path(Source))
+            return false;
+          Stores.emplace_back(Sink, Source);
+        } else {
+          if (Views)
+            Clears.push_back(Sink);
+          else if (!Trusted)
+            return false;
+          Sink.Destroys = true;
+          Kills.push_back(Sink);
+        }
       } else if (Op == "relocates") {
         Path P;
         if (!Trusted || !Offset || Relocated || word() != "this" || !path(P) ||
@@ -890,6 +905,9 @@ struct Value {
   // A reference to a stored handle needs the slot as well as its target.
   // A copy or a projection through origin() needs only the latter.
   SmallVector<Place, 0> Anchors;
+  // A sink parameter may contain pre-existing views. They are not among
+  // this body's newly stored loans and cannot be read as if they were.
+  bool UnknownPrefix = false;
   std::vector<Conflict> Conflicts;
   // A stable reference can select one of several owners. Equal may-sets
   // alone do not imply that two positions have the same sequence.
@@ -908,17 +926,20 @@ struct Value {
   bool operator==(const Value &V) const {
     return Sources == V.Sources && Anchors == V.Anchors &&
            Selection == V.Selection && Dead == V.Dead &&
-           Callback == V.Callback && Captures == V.Captures &&
-           Conflicts == V.Conflicts;
+           UnknownPrefix == V.UnknownPrefix && Callback == V.Callback &&
+           Captures == V.Captures && Conflicts == V.Conflicts;
   }
   bool hasUniquePath() const {
     return Sources.size() == 1 && Sources.front().identifiesSequence();
   }
   void merge(const Value &V) {
+    bool Unknown = UnknownPrefix || V.UnknownPrefix;
     if (Sources.empty()) {
       *this = V;
+      UnknownPrefix = Unknown;
       return;
     }
+    UnknownPrefix = Unknown;
     if (Selection != V.Selection || Sources != V.Sources)
       Selection = nullptr;
     for (Place P : V.Sources)
@@ -1045,6 +1066,15 @@ class Checker {
     Inference::Flow Flow;
     bool Lost = false;
   };
+  struct Sink {
+    Slot Key;
+    Path Target;
+    bool Cleared = true;
+  };
+  SmallVector<Sink, 0> Sinks;
+  void trackContents(const VarDecl *Root, QualType T,
+                     std::optional<unsigned> Input = std::nullopt);
+  void checkStores(SourceLocation Loc);
   SmallVector<Witness, 0> Witnesses;
   bool MovedInput = false;
   void trackStorage();
@@ -1072,6 +1102,11 @@ class Checker {
     return {};
   }
   Path inputPath(const Place &P, SourceLocation Loc) {
+    if (auto *L = dyn_cast_or_null<StringLiteral>(P.Temporary)) {
+      Path Static{0};
+      Static.Literal = L;
+      return Static;
+    }
     for (unsigned I = 0; I < Inputs.size(); ++I)
       if (P.sameRoot(Inputs[I].Sources.front())) {
         bool Origin =
@@ -1127,6 +1162,8 @@ class Checker {
       requireSurvival(C.Kill, C.Destroys, C.Loan, Loc, Loc, C.Callback);
   }
   static Value bind(const Path &P, ArrayRef<Value> Args) {
+    if (P.Literal)
+      return Value(Place{nullptr, P.Literal});
     const Value &V = Args[P.Param];
     if (P.Origin && !V.Anchors.empty()) {
       Value Target = V;
@@ -1417,6 +1454,8 @@ class Checker {
   void applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
                      const Value &Closure, Value Protected);
   void checkExit(SourceLocation Loc) {
+    if (!Failed)
+      checkStores(Loc);
     for (auto &W : Witnesses) {
       const Value &V = Slots.at(W.Key);
       if (V.Dead.isValid())
@@ -1475,6 +1514,9 @@ public:
           cast<CXXMethodDecl>(Function)->getFunctionObjectParameterType());
       Inputs.emplace_back(Self);
       Slots[{}] = Inputs.back();
+      trackContents(
+          nullptr,
+          cast<CXXMethodDecl>(Function)->getFunctionObjectParameterType(), 0);
     }
     for (auto *P : Function->parameters()) {
       Place Root{P};
@@ -1482,6 +1524,8 @@ public:
       Inputs.emplace_back(Root);
       if (Root.Incoming || P->getType()->isReferenceType())
         Slots[{P, nullptr}] = Inputs.back();
+      if (P->getType()->isReferenceType())
+        trackContents(P, P->getType(), Inputs.size() - 1);
     }
     if (Spec.Infer)
       trackStorage();
@@ -1527,6 +1571,9 @@ public:
     if (Spec.Infer && !Failed) {
       if (MovedInput)
         finishStorage();
+      for (const auto &Sink : Sinks)
+        if (Sink.Cleared)
+          Spec.Clears.push_back(Sink.Target);
       QualType T = Function->getReturnType();
       if (Spec.From.empty() && (T->isReferenceType() || handle(T)))
         error(Function->getLocation(), "cannot infer result origin");
@@ -1541,6 +1588,10 @@ void Checker::reportContract() const {
   std::string Text;
   llvm::raw_string_ostream OS(Text);
   auto path = [&](const Path &P) {
+    if (P.Literal) {
+      OS << "static-storage";
+      return;
+    }
     if (P.Origin)
       OS << "origin(";
     if (hasReceiver(Function) && !P.Param)
@@ -1603,6 +1654,10 @@ void Checker::reportContract() const {
     path(R.Kill);
     OS << "))";
   }
+  for (const auto &P : Spec.Clears)
+    clause("clears", P);
+  for (const auto &[To, From] : Spec.Stores)
+    clause("stores", To, &From);
   for (const auto &Flow : Spec.Infer->Flows) {
     if (!Text.empty())
       OS << ", ";
@@ -2106,13 +2161,62 @@ static bool transfersStorage(const CXXConstructorDecl *Ctor,
   return true;
 }
 
+void Checker::trackContents(const VarDecl *Root, QualType T,
+                            std::optional<unsigned> Input) {
+  auto *D = record(T);
+  if (!D)
+    return;
+  for (auto *A : D->specific_attrs<LifetimeOwnsAttr>()) {
+    if (!storedHandle(A->getElement()))
+      continue;
+    Slot Key{Root, A};
+    Slots[Key].UnknownPrefix = Input.has_value();
+    if (Input)
+      Sinks.push_back({Key, Path{*Input, false, {A}}});
+  }
+}
+
+// Only dependencies still present on a normal exit escape. A may-store
+// accumulates across exits, whereas forgetting the entry contents requires
+// a proven clear on every exit.
+void Checker::checkStores(SourceLocation Loc) {
+  for (auto &Sink : Sinks) {
+    const auto &Data = Slots.at(Sink.Key);
+    if (Data.UnknownPrefix) {
+      Sink.Cleared = false;
+      if (llvm::is_contained(Spec.Clears, Sink.Target)) {
+        error(Loc, "entry contents may survive the declared clear");
+        return;
+      }
+    }
+    for (const Place &P : Data.Sources) {
+      if (!P.external() && !isa_and_nonnull<StringLiteral>(P.Temporary)) {
+        error(Loc, "stored borrow escapes its source");
+        return;
+      }
+      if (Spec.Infer) {
+        auto Entry = std::make_pair(Sink.Target, inputPath(P, Loc));
+        if (!llvm::is_contained(Spec.Stores, Entry))
+          Spec.Stores.push_back(Entry);
+      } else if (!llvm::any_of(Spec.Stores, [&](const auto &Entry) {
+                   return Entry.first == Sink.Target &&
+                          covered(P, Entry.second);
+                 })) {
+        error(Loc, "stored borrow is not covered by 'stores'");
+        return;
+      }
+    }
+    use(Data, Loc);
+  }
+}
+
 // The content slot participates in ordinary lifetime checking, including
 // source invalidations, moves, scope exits and joins. Relocating the outer
 // allocation doesn't change these loans.
 Value *Checker::contents(const Value &Storage, SourceLocation Loc) {
   if (Storage.Sources.size() == 1) {
     const Place &P = Storage.Sources.front();
-    if (P.Root && !P.Any && P.Path.size() == 1) {
+    if ((P.Root || P.Receiver) && !P.Any && P.Path.size() == 1) {
       if (auto *A = typedRegion(P.Path)) {
         auto It = Slots.find({P.Root, A});
         if (It != Slots.end() && storedHandle(A->getElement()))
@@ -2607,6 +2711,13 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "cannot establish stored borrow origin");
       return {};
     }
+    // Copying a descriptor before relocation is safe, but retaining a
+    // pointer into the storage being relocated is not.
+    for (const Place &K : Storage.Sources)
+      protect(K, Inserted, false, Loc,
+              "relocation may invalidate the stored borrow");
+    if (Failed)
+      return {};
     relocate(C, Args.front(), Loc);
     if (Failed)
       return {};
@@ -2622,9 +2733,20 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   }
   if (Failed)
     return {};
-  if (C.Emptied && storedHandle(C.Emptied->getElement())) {
-    if (auto *Data = contents(Args.front().project(Projection(C.Emptied)), Loc))
+  for (const Path &P : C.Clears) {
+    if (auto *Data = contents(bind(P, Args), Loc))
       *Data = Value{};
+  }
+  for (const auto &[To, From] : C.Stores) {
+    Value Loan = bind(From, Args);
+    if (Loan.Sources.empty()) {
+      error(Loc, "cannot establish stored borrow origin");
+      return {};
+    }
+    Loan.Anchors.clear();
+    if (auto *Data = contents(bind(To, Args), Loc))
+      Data->merge(Loan);
+    ++Mutations;
   }
   if (C.Infer && !C.Infer->Flows.empty()) {
     SmallVector<StorageFlow, 2> Flows;
@@ -2658,7 +2780,12 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       auto *Data = contents(V, Loc);
       if (!Data)
         return {};
+      if (Data->UnknownPrefix && !C.Construct) {
+        error(Loc, "cannot read unknown incoming borrowed elements");
+        return {};
+      }
       Value Loan = C.Construct ? Inserted : *Data;
+      Loan.UnknownPrefix = false;
       use(Loan, Loc);
       Loan.Anchors.append(V.Sources.begin(), V.Sources.end());
       V = std::move(Loan);
@@ -2956,10 +3083,8 @@ void Checker::declare(const VarDecl *D) {
     Slots[{D, nullptr}] = V;
   } else if (!supportedObject(T))
     error(D->getLocation(), "unsupported local object type");
-  else if (auto *Owner = record(T))
-    for (auto *A : Owner->specific_attrs<LifetimeOwnsAttr>())
-      if (storedHandle(A->getElement()))
-        Slots.try_emplace({D, A});
+  else
+    trackContents(D, T);
   expire(nullptr, D->getEndLoc());
 }
 
