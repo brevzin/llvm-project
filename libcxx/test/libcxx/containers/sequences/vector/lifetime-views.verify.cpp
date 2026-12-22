@@ -154,6 +154,98 @@ char static_storage() {
   literal(views);
   return views[0][0];
 }
+
+char precise() {
+  std::string a = "first", b = "second";
+  Views views;
+  views.push_back(a);
+  views.push_back(b);
+  views.reserve(64);
+  a.clear(); // expected-note {{borrow invalidated here}}
+  const Views& cv = views;
+  char x = views[1][0] + cv.at(1)[0] + cv.back()[0];
+  return views[0][0] + x; // expected-error {{use of invalidated borrow}}
+}
+char other_order() {
+  std::string a = "first", b = "second";
+  Views views;
+  remember(views, a);
+  remember(views, b);
+  b.clear(); // expected-note {{borrow invalidated here}}
+  char x = views.front()[0];
+  return views.back()[0] + x; // expected-error {{use of invalidated borrow}}
+}
+char overwrite() {
+  std::string a = "first", b = "second";
+  Views views;
+  views.push_back(a);
+  auto copy = views[0];
+  views[0] = b;
+  char x = copy[0];
+  a.clear();
+  char y = views[0][0];
+  b.clear(); // expected-note {{borrow invalidated here}}
+  return x + y + views[0][0]; // expected-error {{use of invalidated borrow}}
+}
+char repair() {
+  std::string a = "first", b = "second";
+  Views views;
+  views.push_back(a);
+  a.clear();
+  views.front() = b; // replacing the view doesn't read its old target
+  return views[0][0];
+}
+char dynamic_write(unsigned i) {
+  std::string a = "first", b = "second";
+  Views views;
+  views.push_back(a);
+  views.push_back(a);
+  views[i] = b;
+  b.clear(); // expected-note {{borrow invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated borrow}}
+}
+void maybe_clear(Views& out, bool flag) {
+  if (flag)
+    out.clear();
+}
+char shifted(bool flag) {
+  std::string a = "first", b = "second";
+  Views views;
+  views.push_back(a);
+  maybe_clear(views, flag);
+  views.push_back(b);
+  b.clear(); // expected-note {{borrow invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated borrow}}
+}
+char dynamic(unsigned i) {
+  std::string a = "first", b = "second";
+  Views views;
+  views.push_back(a);
+  views.push_back(b);
+  a.clear(); // expected-note {{borrow invalidated here}}
+  return views[i][0]; // expected-error {{use of invalidated borrow}}
+}
+void indexed_span() {
+  std::vector<int> a{1}, b{2};
+  Spans spans;
+  spans.emplace_back(a);
+  spans.emplace_back(b);
+  std::vector<int> c(std::move(a));
+  a.clear();
+  ++spans[0][0];
+  c.clear(); // expected-note {{borrow invalidated here}}
+  ++spans[1][0];
+  ++spans[0][0]; // expected-error {{use of invalidated borrow}}
+}
+char loop(int n) {
+  std::string a = "first", b = "second";
+  Views views;
+  for (int i = 0; i < n; ++i)
+    views.push_back(a);
+  views.push_back(b);
+  a.clear(); // expected-note {{borrow invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated borrow}}
+}
 } // namespace app
 #else
 // expected-no-diagnostics

@@ -11,12 +11,14 @@ struct [[clang::lifetime_handle]] View {
   [[clang::lifetime_checked(trusted, from(origin(this)))]] int &get();
 };
 struct [[clang::owns(entries, View, disjoint)]] List {
+  [[clang::lifetime_checked(trusted, empty(this.entries))]] List();
   template <class T> using Move = T &&;
   template <class... Args>
-  [[clang::lifetime_checked(trusted, constructs(this.entries, args...),
+  [[clang::lifetime_checked(trusted, appends(this.entries, args...),
                             relocates(this.entries, Move), from(this.entries))]]
   View &append(Args &&...args);
   [[clang::lifetime_checked(trusted, from(this.entries))]] View &read();
+  [[clang::lifetime_checked(trusted, from_at(this.entries, i))]] View &at(unsigned i);
   [[clang::lifetime_checked(trusted, clears(this.entries))]] void clear();
 };
 
@@ -102,6 +104,54 @@ void not_always(List &out, bool c) {
   if (c) out.clear();
 } // expected-error {{entry contents may survive the declared clear}}
 
+void indexed() {
+  Source a, b;
+  List list;
+  list.append(a);
+  list.append(b);
+  a.reset(); // expected-note {{borrow invalidated here}}
+  ++list.at(1).get();
+  ++list.at(0).get(); // expected-error {{use of invalidated borrow}}
+}
+void via_helpers() {
+  Source a, b;
+  List list;
+  remember(list, a);
+  reordered(b, list);
+  a.reset();
+  ++list.at(1).get();
+}
+void same_length(bool flag) {
+  Source a, b;
+  List list;
+  if (flag)
+    list.append(a);
+  else
+    list.append(b);
+  list.append(b);
+  a.reset(); // expected-note {{borrow invalidated here}}
+  ++list.at(1).get();
+  ++list.at(0).get(); // expected-error {{use of invalidated borrow}}
+}
+void different_lengths(bool flag) {
+  Source a, b;
+  List list;
+  if (flag)
+    list.append(a);
+  list.append(b);
+  a.reset(); // expected-note {{borrow invalidated here}}
+  ++list.at(0).get(); // expected-error {{use of invalidated borrow}}
+}
+void replaced_descriptor() {
+  Source a, b;
+  List list;
+  View &slot = list.append(a);
+  int &old_target = slot.get();
+  list.at(0) = View(b); // expected-note {{borrow invalidated here}}
+  ++old_target;
+  ++list.at(0).get();
+  ++slot.get(); // expected-error {{use of invalidated borrow}}
+}
 void unknown(List &out) {
   ++out.read().get(); // expected-error {{cannot read unknown incoming borrowed elements}}
 }

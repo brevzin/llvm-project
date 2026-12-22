@@ -303,6 +303,12 @@ struct ProjectedCall {
 // Each possible outcome can retire old storage before delegating one
 // operation. Requirements and result origins are common to all outcomes.
 struct Effects {
+  struct Store {
+    Path Target;
+    SmallVector<Path, 2> Sources;
+    bool Append;
+  };
+  SmallVector<Store, 0> Stores;
   SmallVector<Path, 2> Kills;
   const LifetimeOwnsAttr *Construct = nullptr;
   const LifetimeOwnsAttr *Assign = nullptr;
@@ -327,8 +333,10 @@ struct Contract : Effects {
     RegionPack Regions;
   };
   std::optional<Choice> InvokeOne;
+  enum Position { Any, First, Last, Argument } Index = Any;
+  const LifetimeOwnsAttr *InitiallyEmpty = nullptr;
+  bool Appends = false;
   SmallVector<Path, 1> Clears;
-  SmallVector<std::pair<Path, Path>, 1> Stores;
   const LifetimeOwnsAttr *Relocated = nullptr;
   TypeAliasTemplateDecl *RelocationSource = nullptr;
   bool Contextual = false;
@@ -592,6 +600,28 @@ struct Contract : Effects {
       C.Callable = Callback.Param;
       return F->getParamDecl(C.Base.Param)->getType()->isLValueReferenceType();
     }
+    // A pure element accessor can also name the target of a trivial view
+    // assignment. It must not carry other effects or preconditions.
+    if (Trusted && take("from_at")) {
+      Path P;
+      if (!Offset || !take("(") || word() != "this" || !path(P) ||
+          P.Projections.size() != 1 || !typedRegion(P.Projections) ||
+          !P.Any.isNull() || !take(","))
+        return false;
+      StringRef Selector = word();
+      if (F->getNumParams() == 1 &&
+          F->getParamDecl(0)->getType()->isIntegerType() &&
+          Selector == Source->getParamDecl(0)->getName())
+        Index = Argument;
+      else if (!F->getNumParams() && regionName(Selector) == "first")
+        Index = First;
+      else if (!F->getNumParams() && regionName(Selector) == "last")
+        Index = Last;
+      else
+        return false;
+      From.push_back(P);
+      return take(Selector) && take(")") && Text.empty();
+    }
     auto operation = [&](Effects &Arm, StringRef Op) {
       if (Arm.Storage)
         return false;
@@ -622,7 +652,12 @@ struct Contract : Effects {
         Move.Source.Destroys = Move.Target.Destroys = true;
         return true;
       }
-      if (Op == "constructs" || Op == "assigns") {
+      if (Op == "constructs" || Op == "appends" || Op == "assigns") {
+        if (Op == "appends") {
+          if (&Arm != this || !Offset)
+            return false;
+          Appends = true;
+        }
         Path P;
         if (!Trusted || Relocated || Arm.Construct || Arm.Assign ||
             (!Offset && !isa<CXXConstructorDecl>(F)) || word() != "this" ||
@@ -642,7 +677,7 @@ struct Contract : Effects {
         auto *Region = typedRegion(P.Projections);
         if (!Region ||
             (!supportedElement(Region->getElement()) &&
-             !(Op == "constructs" && &Arm == this && Offset &&
+             !(Op != "assigns" && &Arm == this && Offset &&
                Region->getLayout() && storedHandle(Region->getElement()))))
           return false;
         if (Op == "assigns") {
@@ -719,6 +754,15 @@ struct Contract : Effects {
         } while (take(","));
         if (Outcomes.size() < 2)
           return false;
+      } else if (Op == "empty") {
+        Path P;
+        if (!Trusted || InitiallyEmpty || !isa<CXXConstructorDecl>(F) ||
+            word() != "this" || !path(P, Construction) ||
+            P.Projections.size() != 1 || !P.Any.isNull())
+          return false;
+        InitiallyEmpty = typedRegion(P.Projections);
+        if (!InitiallyEmpty)
+          return false;
       } else if (Op == "clears" || Op == "stores") {
         Path Sink;
         if (!path(Sink) || Sink.Projections.size() != 1 || !Sink.Any.isNull())
@@ -733,7 +777,7 @@ struct Contract : Effects {
           Path Source;
           if (!Views || !take(",") || !path(Source))
             return false;
-          Stores.emplace_back(Sink, Source);
+          Stores.push_back({Sink, {Source}, false});
         } else {
           if (Views)
             Clears.push_back(Sink);
@@ -819,6 +863,7 @@ struct Contract : Effects {
         return false;
     } while (take(","));
     return Text.empty() && (!ForwardPack || Construct) &&
+           (!Appends || Relocated) &&
            (!Construct || !storedHandle(Construct->getElement()) ||
             Relocated) &&
            (Outcomes.empty() ||
@@ -905,9 +950,6 @@ struct Value {
   // A reference to a stored handle needs the slot as well as its target.
   // A copy or a projection through origin() needs only the latter.
   SmallVector<Place, 0> Anchors;
-  // A sink parameter may contain pre-existing views. They are not among
-  // this body's newly stored loans and cannot be read as if they were.
-  bool UnknownPrefix = false;
   std::vector<Conflict> Conflicts;
   // A stable reference can select one of several owners. Equal may-sets
   // alone do not imply that two positions have the same sequence.
@@ -926,20 +968,17 @@ struct Value {
   bool operator==(const Value &V) const {
     return Sources == V.Sources && Anchors == V.Anchors &&
            Selection == V.Selection && Dead == V.Dead &&
-           UnknownPrefix == V.UnknownPrefix && Callback == V.Callback &&
-           Captures == V.Captures && Conflicts == V.Conflicts;
+           Callback == V.Callback && Captures == V.Captures &&
+           Conflicts == V.Conflicts;
   }
   bool hasUniquePath() const {
     return Sources.size() == 1 && Sources.front().identifiesSequence();
   }
   void merge(const Value &V) {
-    bool Unknown = UnknownPrefix || V.UnknownPrefix;
     if (Sources.empty()) {
       *this = V;
-      UnknownPrefix = Unknown;
       return;
     }
-    UnknownPrefix = Unknown;
     if (Selection != V.Selection || Sources != V.Sources)
       Selection = nullptr;
     for (Place P : V.Sources)
@@ -1007,7 +1046,82 @@ struct Value {
 using Slot =
     std::pair<const VarDecl *,
               llvm::PointerUnion<const FieldDecl *, const LifetimeOwnsAttr *>>;
-using State = std::map<Slot, Value>;
+// Keep an exact sequence of newly appended loans while all paths agree on
+// its length. An unknown entry prefix is different from unknown ordering:
+// the former contains loans we haven't seen, the latter can use their union.
+struct Contents {
+  static constexpr unsigned Limit = 16;
+  bool UnknownPrefix = true;
+  bool Indexed = true;
+  std::vector<Value> Items;
+
+  bool operator==(const Contents &C) const {
+    return UnknownPrefix == C.UnknownPrefix && Indexed == C.Indexed &&
+           Items == C.Items;
+  }
+  Value all() const {
+    Value Result;
+    for (const auto &Item : Items)
+      Result.merge(Item);
+    return Result;
+  }
+  void forgetOrder() {
+    if (Indexed) {
+      Items = {all()};
+      Indexed = false;
+    }
+  }
+  void add(const Value &V, bool Append) {
+    if (Append && Indexed && Items.size() < Limit) {
+      Items.push_back(V);
+      return;
+    }
+    forgetOrder();
+    Items.front().merge(V);
+  }
+  void merge(const Contents &Other) {
+    if (Indexed && Other.Indexed && UnknownPrefix == Other.UnknownPrefix &&
+        Items.size() == Other.Items.size()) {
+      for (unsigned I = 0; I < Items.size(); ++I)
+        Items[I].merge(Other.Items[I]);
+    } else {
+      UnknownPrefix |= Other.UnknownPrefix;
+      add(Other.all(), false);
+    }
+  }
+  std::optional<unsigned> position(Contract::Position Index,
+                                   const CallExpr *Call,
+                                   ASTContext &Ctx) const {
+    if (Indexed && !Items.empty()) {
+      if (Index == Contract::First)
+        return 0;
+      if (Index == Contract::Last)
+        return Items.size() - 1;
+      if (Index == Contract::Argument && Call && Call->getNumArgs()) {
+        auto I =
+            Call->getArg(Call->getNumArgs() - 1)->getIntegerConstantExpr(Ctx);
+        if (I && I->getLimitedValue() < Items.size())
+          return I->getLimitedValue();
+      }
+    }
+    return std::nullopt;
+  }
+};
+
+struct State {
+  std::map<Slot, Value> Loans;
+  std::map<Slot, Contents> Collections;
+  bool operator==(const State &S) const {
+    return Loans == S.Loans && Collections == S.Collections;
+  }
+  template <class Action> void forEachLoan(Action Visit) {
+    for (auto &[Key, Loan] : Loans)
+      Visit(Loan);
+    for (auto &[Key, Data] : Collections)
+      for (auto &Item : Data.Items)
+        Visit(Item);
+  }
+};
 static void join(State &Into, const State &Other);
 using Contracts = llvm::DenseMap<const FunctionDecl *, Contract>;
 
@@ -1060,7 +1174,8 @@ class Checker {
   const FunctionDecl *Function;
   Contract &Spec;
   SmallVector<Value, 4> Inputs;
-  State Slots;
+  State Memory;
+  std::map<Slot, Value> &Slots = Memory.Loans;
   struct Witness {
     Slot Key;
     Inference::Flow Flow;
@@ -1069,12 +1184,13 @@ class Checker {
   struct Sink {
     Slot Key;
     Path Target;
-    bool Cleared = true;
+    std::optional<Contents> Exits;
   };
   SmallVector<Sink, 0> Sinks;
   void trackContents(const VarDecl *Root, QualType T,
                      std::optional<unsigned> Input = std::nullopt);
   void checkStores(SourceLocation Loc);
+  void finishStores(SourceLocation Loc);
   SmallVector<Witness, 0> Witnesses;
   bool MovedInput = false;
   void trackStorage();
@@ -1286,24 +1402,24 @@ class Checker {
       Check(Arms.front());
       return;
     }
-    State Entry = Slots, Exits;
+    State Entry = Memory, Exits;
     for (auto [I, Arm] : llvm::enumerate(Arms)) {
       if (I)
-        Slots = Entry;
+        Memory = Entry;
       Check(Arm);
       if (Failed)
         return;
       if (I)
-        join(Exits, Slots);
+        join(Exits, Memory);
       else
-        Exits = std::move(Slots);
+        Exits = std::move(Memory);
     }
-    Slots = std::move(Exits);
+    Memory = std::move(Exits);
   }
   void construct(const LifetimeOwnsAttr *Region, const Value *Base,
                  ArrayRef<QualType> Refs, ArrayRef<Value> Forwarded,
                  SourceLocation Loc);
-  Value *contents(const Value &Storage, SourceLocation Loc);
+  Contents *contents(const Value &Storage, SourceLocation Loc);
   Value makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
                    ArrayRef<Value> Args, SourceLocation Loc);
   void relocate(const Contract &C, const Value &Base, SourceLocation Loc);
@@ -1364,9 +1480,9 @@ class Checker {
               NeedsDestroy
                   ? "destruction is not covered by the function contract"
                   : "invalidation is not covered by the function contract");
-      for (auto &[D, Loan] : Slots) {
+      Memory.forEachLoan([&](Value &Loan) {
         if (Loan.Dead.isValid())
-          continue;
+          return;
         for (const Place &P :
              llvm::concat<const Place>(Loan.Sources, Loan.Anchors)) {
           // Killing an interior spares its own ancestor, but a different
@@ -1382,15 +1498,16 @@ class Checker {
           if (!llvm::is_contained(Loan.Conflicts, C))
             Loan.Conflicts.push_back(C);
         }
-      }
+      });
     }
   }
   void expire(const VarDecl *Root, SourceLocation Loc) {
-    for (auto &[D, V] : Slots)
+    Memory.forEachLoan([&](Value &V) {
       for (const Place &P : llvm::concat<const Place>(V.Sources, V.Anchors))
         if (P.Root == Root && !P.external() && !V.Dead.isValid() &&
             !isa_and_nonnull<StringLiteral>(P.Temporary))
           V.Dead = Loc;
+    });
   }
   Slot slot(const Expr *E) const {
     E = E->IgnoreParenImpCasts();
@@ -1412,6 +1529,9 @@ class Checker {
     Value V = eval(RHS);
     if (!handle(LHS->getType()))
       return eval(LHS); // Built-in assignment yields the left-hand lvalue.
+    if (storedHandle(LHS->getType()))
+      if (auto *Access = dyn_cast<CallExpr>(LHS->IgnoreParenImpCasts()))
+        return call(Access, &V);
     return store(LHS, V);
   }
   Value store(const Expr *LHS, Value V) {
@@ -1448,7 +1568,9 @@ class Checker {
   void transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
                 const Value *Object, bool Initializing, SourceLocation Loc);
   Value eval(const Expr *E, const Value *Init = nullptr);
-  Value call(const CallExpr *E);
+  Value call(const CallExpr *E, const Value *Replacement = nullptr);
+  Value replaceElement(const CallExpr *E, ArrayRef<Value> Args,
+                       Value Replacement);
   Value apply(const FunctionDecl *F, ArrayRef<Value> Args, SourceLocation Loc,
               const CallExpr *Call = nullptr, const Value *Init = nullptr);
   void applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
@@ -1571,9 +1693,7 @@ public:
     if (Spec.Infer && !Failed) {
       if (MovedInput)
         finishStorage();
-      for (const auto &Sink : Sinks)
-        if (Sink.Cleared)
-          Spec.Clears.push_back(Sink.Target);
+      finishStores(Function->getEndLoc());
       QualType T = Function->getReturnType();
       if (Spec.From.empty() && (T->isReferenceType() || handle(T)))
         error(Function->getLocation(), "cannot infer result origin");
@@ -1656,8 +1776,9 @@ void Checker::reportContract() const {
   }
   for (const auto &P : Spec.Clears)
     clause("clears", P);
-  for (const auto &[To, From] : Spec.Stores)
-    clause("stores", To, &From);
+  for (const auto &Store : Spec.Stores)
+    for (const auto &From : Store.Sources)
+      clause("stores", Store.Target, &From);
   for (const auto &Flow : Spec.Infer->Flows) {
     if (!Text.empty())
       OS << ", ";
@@ -1873,9 +1994,9 @@ Value Checker::eval(const Expr *E, const Value *Init) {
       return assign(B->getLHS(), B->getRHS());
     if (B->isLogicalOp()) {
       eval(B->getLHS());
-      State Skipped = Slots;
+      State Skipped = Memory;
       eval(B->getRHS());
-      join(Slots, Skipped);
+      join(Memory, Skipped);
       return {};
     }
     if (!B->isComparisonOp() && !B->isAdditiveOp() &&
@@ -1908,7 +2029,7 @@ Value Checker::eval(const Expr *E, const Value *Init) {
   return unsupported(E);
 }
 
-Value Checker::call(const CallExpr *E) {
+Value Checker::call(const CallExpr *E, const Value *Replacement) {
   auto *F = E->getDirectCallee();
   // An explicit destructor call ends the receiver's lifetime, unlike an
   // ordinary method with an empty contract. Only model implicit cleanup.
@@ -1922,8 +2043,8 @@ Value Checker::call(const CallExpr *E) {
     return unsupported(E);
   // Only trivial special members are transparent copies. In particular a
   // converting constructor or arbitrary operator= needs its own contract.
-  if (Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2 &&
-      handle(Op->getArg(0)->getType())) {
+  if (!Replacement && Op && Op->getOperator() == OO_Equal &&
+      Op->getNumArgs() == 2 && handle(Op->getArg(0)->getType())) {
     const auto *M = cast<CXXMethodDecl>(F);
     if (M->isTrivial() && M->isCopyOrMoveConstructorOrAssignment())
       return assign(Op->getArg(0), Op->getArg(1));
@@ -1942,6 +2063,8 @@ Value Checker::call(const CallExpr *E) {
     return {};
   if (Before != Mutations)
     return unsupported(E);
+  if (Replacement)
+    return replaceElement(E, Args, *Replacement);
 
   if (Spec.Infer && Spec.Infer->Callable && Op &&
       Op->getOperator() == OO_Call && Args.size() == 1 &&
@@ -1959,10 +2082,11 @@ Value Checker::call(const CallExpr *E) {
     // Check the algorithm without replaying the closure. The only incoming
     // loans known to survive are those in the protected sequence.
     Value Protected = bind(Spec.Invoke->second, Inputs);
-    for (auto &[D, Loan] : Slots)
+    Memory.forEachLoan([&](Value &Loan) {
       if (llvm::any_of(Loan.Sources, [](Place P) { return P.external(); }) &&
           !same(Loan, Protected))
         Loan.Dead = Loc;
+    });
     ++Mutations;
     return {};
   }
@@ -2170,7 +2294,7 @@ void Checker::trackContents(const VarDecl *Root, QualType T,
     if (!storedHandle(A->getElement()))
       continue;
     Slot Key{Root, A};
-    Slots[Key].UnknownPrefix = Input.has_value();
+    Memory.Collections.try_emplace(Key);
     if (Input)
       Sinks.push_back({Key, Path{*Input, false, {A}}});
   }
@@ -2181,45 +2305,64 @@ void Checker::trackContents(const VarDecl *Root, QualType T,
 // a proven clear on every exit.
 void Checker::checkStores(SourceLocation Loc) {
   for (auto &Sink : Sinks) {
-    const auto &Data = Slots.at(Sink.Key);
-    if (Data.UnknownPrefix) {
-      Sink.Cleared = false;
-      if (llvm::is_contained(Spec.Clears, Sink.Target)) {
-        error(Loc, "entry contents may survive the declared clear");
-        return;
-      }
+    const auto &Data = Memory.Collections.at(Sink.Key);
+    if (Data.UnknownPrefix && llvm::is_contained(Spec.Clears, Sink.Target)) {
+      error(Loc, "entry contents may survive the declared clear");
+      return;
     }
-    for (const Place &P : Data.Sources) {
-      if (!P.external() && !isa_and_nonnull<StringLiteral>(P.Temporary)) {
-        error(Loc, "stored borrow escapes its source");
-        return;
+    for (const auto &Item : Data.Items) {
+      for (const Place &P : Item.Sources) {
+        if (!P.external() && !isa_and_nonnull<StringLiteral>(P.Temporary)) {
+          error(Loc, "stored borrow escapes its source");
+          return;
+        }
+        if (!Spec.Infer && !llvm::any_of(Spec.Stores, [&](const auto &Entry) {
+              return Entry.Target == Sink.Target && covered(P, Entry.Sources);
+            })) {
+          error(Loc, "stored borrow is not covered by 'stores'");
+          return;
+        }
       }
-      if (Spec.Infer) {
-        auto Entry = std::make_pair(Sink.Target, inputPath(P, Loc));
-        if (!llvm::is_contained(Spec.Stores, Entry))
-          Spec.Stores.push_back(Entry);
-      } else if (!llvm::any_of(Spec.Stores, [&](const auto &Entry) {
-                   return Entry.first == Sink.Target &&
-                          covered(P, Entry.second);
-                 })) {
-        error(Loc, "stored borrow is not covered by 'stores'");
-        return;
-      }
+      use(Item, Loc);
     }
-    use(Data, Loc);
+    if (Sink.Exits)
+      Sink.Exits->merge(Data);
+    else
+      Sink.Exits = Data;
+  }
+}
+
+void Checker::finishStores(SourceLocation Loc) {
+  for (const auto &Sink : Sinks) {
+    if (!Sink.Exits)
+      continue;
+    const Contents &Data = *Sink.Exits;
+    if (!Data.UnknownPrefix)
+      Spec.Clears.push_back(Sink.Target);
+    for (const auto &Item : Data.Items) {
+      if (Item.Sources.empty())
+        continue;
+      // Two sink parameters could alias; the per-sink order would not
+      // reconstruct the order in which writes reached their common owner.
+      Contract::Store Effect{
+          Sink.Target, {}, Data.Indexed && Sinks.size() == 1};
+      for (const auto &P : Item.Sources)
+        Effect.Sources.push_back(inputPath(P, Loc));
+      Spec.Stores.push_back(std::move(Effect));
+    }
   }
 }
 
 // The content slot participates in ordinary lifetime checking, including
 // source invalidations, moves, scope exits and joins. Relocating the outer
 // allocation doesn't change these loans.
-Value *Checker::contents(const Value &Storage, SourceLocation Loc) {
+Contents *Checker::contents(const Value &Storage, SourceLocation Loc) {
   if (Storage.Sources.size() == 1) {
     const Place &P = Storage.Sources.front();
     if ((P.Root || P.Receiver) && !P.Any && P.Path.size() == 1) {
       if (auto *A = typedRegion(P.Path)) {
-        auto It = Slots.find({P.Root, A});
-        if (It != Slots.end() && storedHandle(A->getElement()))
+        auto It = Memory.Collections.find({P.Root, A});
+        if (It != Memory.Collections.end())
           return &It->second;
       }
     }
@@ -2345,6 +2488,39 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   return (T->isArithmeticType() || T->isVoidType()) && C.From.empty();
 }
 
+// Writing a descriptor does not read its old (possibly stale) target. A
+// dynamic index may overwrite any entry, so no old dependency can be dropped.
+Value Checker::replaceElement(const CallExpr *E, ArrayRef<Value> Args,
+                              Value Replacement) {
+  const auto *F = E->getDirectCallee();
+  Contract C;
+  if (!trustedContract(F, C) || C.Index == Contract::Any ||
+      cast<CXXMethodDecl>(F)->isVirtual() ||
+      Args.size() != F->getNumParams() + 1 || Replacement.Sources.empty())
+    return unsupported(E);
+  Value Storage = bind(C.From.front(), Args);
+  auto *Data = contents(Storage, E->getExprLoc());
+  if (!Data)
+    return {};
+  const Place &Location = Storage.Sources.front();
+  if (Location.external() || Data->UnknownPrefix || Data->Items.empty())
+    return unsupported(E);
+  Replacement.Anchors.clear();
+  if (auto I = Data->position(C.Index, E, S.Context))
+    Data->Items[*I] = Replacement;
+  else
+    for (auto &Item : Data->Items)
+      Item.merge(Replacement);
+  ++Mutations;
+  // Saved slot references are snapshots. Do not keep using their old
+  // origins after a write; detached copies and element loans are unaffected.
+  for (auto &[Key, Loan] : Slots)
+    if (!Loan.Dead.isValid() && llvm::is_contained(Loan.Anchors, Location))
+      Loan.Dead = E->getExprLoc();
+  Replacement.Anchors.push_back(Location);
+  return Replacement;
+}
+
 // A reference adapter may change the value category used by overload
 // resolution but must not add effects, preconditions or a different origin.
 static bool referenceAdapter(const CallExpr *E) {
@@ -2446,6 +2622,18 @@ void Checker::applyEffects(const Effects &E, const FunctionDecl *F,
     if (K.Sources.empty()) {
       error(Loc, "cannot establish invalidation target");
       return;
+    }
+    // An opaque invalidation might change the length (e.g. a conditional
+    // clear). Only a definite append preserves known positions. A definite
+    // clear resets the collection after applying the kills.
+    if (auto *A = typedRegion(P.Projections);
+        A && storedHandle(A->getElement()) &&
+        !llvm::any_of(E.Stores, [&](const auto &Store) {
+          return Store.Append && Store.Target.Param == P.Param &&
+                 Store.Target.Projections == P.Projections;
+        })) {
+      if (auto *Data = contents(K, Loc))
+        Data->forgetOrder();
     }
     kill(K, P, Loc, E.Construct || E.Assign ? Forwarded : ArrayRef<Value>());
     if (Failed)
@@ -2554,8 +2742,7 @@ void Checker::renameStorage(ArrayRef<StorageFlow> Flows, SourceLocation Loc) {
       }
   }
   ++Mutations;
-  for (auto &[Key, Loan] : Slots)
-    Loan.transfer(Flows, Loc);
+  Memory.forEachLoan([&](Value &Loan) { Loan.transfer(Flows, Loc); });
 }
 
 void Checker::transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
@@ -2722,7 +2909,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     if (Failed)
       return {};
     if (auto *Data = contents(Storage, Loc))
-      Data->merge(Inserted);
+      Data->add(Inserted, C.Appends);
   } else if (C.Outcomes.empty()) {
     applyEffects(C, F, Args, Loc, Init);
     if (C.Relocated && !Failed)
@@ -2733,19 +2920,26 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   }
   if (Failed)
     return {};
+  if (Init && C.InitiallyEmpty &&
+      storedHandle(C.InitiallyEmpty->getElement())) {
+    if (auto *Data = contents(Init->project(Projection(C.InitiallyEmpty)), Loc))
+      Data->UnknownPrefix = false;
+  }
   for (const Path &P : C.Clears) {
     if (auto *Data = contents(bind(P, Args), Loc))
-      *Data = Value{};
+      *Data = Contents{false};
   }
-  for (const auto &[To, From] : C.Stores) {
-    Value Loan = bind(From, Args);
+  for (const auto &Store : C.Stores) {
+    Value Loan;
+    for (const auto &From : Store.Sources)
+      Loan.merge(bind(From, Args));
     if (Loan.Sources.empty()) {
       error(Loc, "cannot establish stored borrow origin");
       return {};
     }
     Loan.Anchors.clear();
-    if (auto *Data = contents(bind(To, Args), Loc))
-      Data->merge(Loan);
+    if (auto *Data = contents(bind(Store.Target, Args), Loc))
+      Data->add(Loan, Store.Append);
     ++Mutations;
   }
   if (C.Infer && !C.Infer->Flows.empty()) {
@@ -2784,8 +2978,13 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
         error(Loc, "cannot read unknown incoming borrowed elements");
         return {};
       }
-      Value Loan = C.Construct ? Inserted : *Data;
-      Loan.UnknownPrefix = false;
+      Value Loan;
+      if (C.Construct)
+        Loan = Inserted;
+      else if (auto I = Data->position(C.Index, Call, S.Context))
+        Loan = Data->Items[*I];
+      else
+        Loan = Data->all();
       use(Loan, Loc);
       Loan.Anchors.append(V.Sources.begin(), V.Sources.end());
       V = std::move(Loan);
@@ -2882,7 +3081,7 @@ void Checker::applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
   Slots[Witness] = Protected;
   llvm::scope_exit Exit([&] { Slots.erase(Witness); });
   for (unsigned N = 0; N != 64 && !Failed; ++N) {
-    State Before = Slots;
+    State Before = Memory;
     contextual(Op, Call, {Value{}}, &Closure);
     if (auto Kill = Slots.at(Witness).Dead; Kill.isValid() && !Failed) {
       error(Loc, "callback may invalidate the protected sequence");
@@ -2891,9 +3090,9 @@ void Checker::applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
     }
     use(Slots.at(Witness), Loc);
     State Next = Before;
-    join(Next, Slots);
-    Slots = std::move(Next);
-    if (Slots == Before)
+    join(Next, Memory);
+    Memory = std::move(Next);
+    if (Memory == Before)
       return;
   }
   error(Loc, "callback analysis did not converge");
@@ -3066,6 +3265,8 @@ void Checker::declare(const VarDecl *D) {
     return;
   }
   Value Local(Place{D});
+  if (!T->isReferenceType())
+    trackContents(D, T);
   Value V = eval(D->getInit(), T->isReferenceType() ? nullptr : &Local);
   if (V.Callback && !T->isReferenceType() &&
       record(T) == V.Callback->getLambdaClass()) {
@@ -3083,15 +3284,16 @@ void Checker::declare(const VarDecl *D) {
     Slots[{D, nullptr}] = V;
   } else if (!supportedObject(T))
     error(D->getLocation(), "unsupported local object type");
-  else
-    trackContents(D, T);
   expire(nullptr, D->getEndLoc());
 }
 
 static void join(State &Into, const State &Other) {
-  for (auto &[D, V] : Into)
-    if (auto I = Other.find(D); I != Other.end())
+  for (auto &[D, V] : Into.Loans)
+    if (auto I = Other.Loans.find(D); I != Other.Loans.end())
       V.merge(I->second);
+  for (auto &[D, Data] : Into.Collections)
+    if (auto I = Other.Collections.find(D); I != Other.Collections.end())
+      Data.merge(I->second);
 }
 
 void Checker::leave(const Stmt *St, SourceLocation End) {
@@ -3099,11 +3301,15 @@ void Checker::leave(const Stmt *St, SourceLocation End) {
     for (auto *D : DS->decls())
       if (auto *V = dyn_cast<VarDecl>(D)) {
         expire(V, End);
-        for (auto I = Slots.begin(); I != Slots.end();)
-          if (I->first.first == V)
-            I = Slots.erase(I);
-          else
-            ++I;
+        auto drop = [V](auto &Map) {
+          for (auto I = Map.begin(); I != Map.end();)
+            if (I->first.first == V)
+              I = Map.erase(I);
+            else
+              ++I;
+        };
+        drop(Slots);
+        drop(Memory.Collections);
         Aliases.erase(V);
       }
 }
@@ -3161,14 +3367,14 @@ bool Checker::statement(const Stmt *St) {
     if (auto Arm = If->getNondiscardedCase(S.Context))
       return substatement(*Arm);
     statement(If->getCond());
-    State Entry = Slots;
+    State Entry = Memory;
     bool Then = substatement(If->getThen());
-    std::swap(Entry, Slots);
+    std::swap(Entry, Memory);
     bool Else = substatement(If->getElse());
     if (!Else)
-      Slots = std::move(Entry);
+      Memory = std::move(Entry);
     else if (Then)
-      join(Slots, Entry);
+      join(Memory, Entry);
     return Then || Else;
   }
   if (isa<WhileStmt, ForStmt, CXXForRangeStmt>(St)) {
@@ -3205,23 +3411,23 @@ bool Checker::statement(const Stmt *St) {
         leave(I, St->getEndLoc());
     });
     for (unsigned N = 0; N != 64 && !Failed; ++N) {
-      State Header = Slots;
+      State Header = Memory;
       statement(Cond);
-      State After = Slots;
+      State After = Memory;
       statement(LoopVar);
       if (!substatement(Body)) {
-        Slots = std::move(After);
+        Memory = std::move(After);
         return true;
       }
       leave(LoopVar, Body->getEndLoc());
       statement(Inc);
       State Next = Header;
-      join(Next, Slots);
+      join(Next, Memory);
       if (Next == Header) {
-        Slots = std::move(After);
+        Memory = std::move(After);
         return true;
       }
-      Slots = std::move(Next);
+      Memory = std::move(Next);
     }
     error(St->getBeginLoc(), "loop analysis did not converge");
     return false;

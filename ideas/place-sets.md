@@ -1229,6 +1229,47 @@ appending a single known view doesn't prove all earlier views have that origin.
 This is a model of direct owner regions, not arbitrary containers behind
 untracked pointers or member paths.
 
+### Step 23: which stored view?
+
+```cpp
+std::string a = "first", b = "second";
+std::vector<std::string_view> views;
+views.push_back(a);
+views.push_back(b);
+a.clear();
+use(views[1][0]); // OK
+use(views[0][0]); // error
+use(views[i][0]); // error if i is unknown
+```
+
+An owner can declare `empty(this.elements)` on construction. `appends` has
+the construction obligations of `constructs` and additionally promises the
+new entry goes at the end. `from_at(this.elements, n)` identifies a pure
+element accessor; `first` and `last` select the endpoints. These clauses
+live in [libc++](../libcxx/include/__vector/vector.h), not a recognition rule
+for `vector` in Clang.
+
+The state keeps up to 16 individual view loans, not a single global lifetime
+for all the characters. Source expiry and ownership transfer visit each loan.
+Equal-length branches merge by position. Different lengths, opaque effects
+that might change the order, or exceeding the limit collapse to a union.
+A dynamic read also consults the union without discarding the known positions.
+None of these rules establish that an index is in bounds.
+
+For one output parameter, if every exit appends the same number of views,
+the inferred `stores` summary retains their order. Two calls to `remember`
+can therefore replace the two calls to `push_back` above. A handwritten
+`stores` bound alone doesn't promise an exact append count. Similarly,
+`if (flag) out.clear();` cannot justify forgetting the old loans **or**
+assuming the next append lands at the old length.
+
+A trivial assignment through a direct local accessor, `views[0] = b`, can
+replace a stale descriptor without reading its old referent. With an unknown
+index the checker adds the replacement as a possibility for every entry.
+Saved references to the descriptor slots are conservatively invalidated by
+a write; detached copies and character references keep their original loans.
+Mutation through an alias, general erase, and permutations are not yet modeled.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)
