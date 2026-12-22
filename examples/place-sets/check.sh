@@ -7,13 +7,15 @@ mkdir -p "$HOME/tmp"
 d=$(mktemp -d "$HOME/tmp/place-programs.XXXXXXXX")
 trap 'rm -rf -- "$d"' EXIT
 cxx=(build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -Wall -Wextra -Werror)
-for tool in count uniq split; do
+for tool in count uniq split borrowed; do
     "${cxx[@]}" "examples/place-sets/$tool.cpp" \
         -Wl,-rpath,"$PWD/build/lib/$(build/bin/clang++ -dumpmachine)" -o "$d/$tool"
 done
 
 "$d/split"
+"$d/borrowed"
 "${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_SPLIT examples/place-sets/split.cpp
+"${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_BORROW examples/place-sets/borrowed.cpp
 
 compare() {
     local n
@@ -59,4 +61,4 @@ void mixed_endpoints() {
     print_run(prev.cbegin(), line.cend(), 1); // expected-error {{cannot prove arguments belong to the same sequence}}
 }
 EOF
-printf 'count, uniq -c, split and lifetime diagnostics passed\n'
+printf 'count, uniq -c, split, borrowed ranges and lifetime diagnostics passed\n'

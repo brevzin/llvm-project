@@ -201,6 +201,15 @@ bool supportedElement(QualType T) {
   return T->isArithmeticType() || region(T) || scalarRecord(T);
 }
 
+// Stateless customization-point objects, default projections and empty
+// results can participate in checked calls without carrying a loan.
+bool stateless(QualType T) {
+  auto *D = record(T);
+  return D && D->isEmpty() && D->isTriviallyCopyable() &&
+         D->hasTrivialDestructor() && !D->isLambda() && !handle(T) &&
+         !region(T);
+}
+
 // Instantiation of an out-of-line definition may replace parameter names and
 // omit a non-inherited attribute on the in-class declaration. Find the source
 // of the contract on the pattern, not on a synthesized specialization.
@@ -402,8 +411,11 @@ struct Contract : Effects {
       auto *D = record(T);
       if (!D || !D->isLambda())
         continue;
-      if (isa<CXXMethodDecl>(F) || !F->isTemplateInstantiation() || Infer ||
-          !D->isTriviallyCopyable() || !D->hasTrivialDestructor())
+      if ((hasReceiver(F) &&
+           !stateless(
+               cast<CXXMethodDecl>(F)->getFunctionObjectParameterType())) ||
+          !F->isTemplateInstantiation() || Infer || !D->isTriviallyCopyable() ||
+          !D->hasTrivialDestructor())
         return false;
       // Validate the selected operator() at the invocation, after substitution
       // of a generic lambda's parameter and return types.
@@ -1273,7 +1285,11 @@ class Checker {
   bool Failed = false;
   unsigned Steps = 0;
   unsigned Mutations = 0;
-  unsigned LoopDepth = 0;
+  struct LoopFrame {
+    State &Exit;
+    SmallVector<const VarDecl *, 4> Locals;
+  };
+  LoopFrame *Loop = nullptr;
   SmallVector<SourceLocation, 2> Calls;
   const ReturnStmt *CallbackResult = nullptr;
   llvm::DenseMap<const Expr *, Slot> WriteOperands;
@@ -1655,7 +1671,9 @@ class Checker {
       }
     }
     for (Place P : V.Sources) {
-      if (!P.external() || (!Spec.Infer && !covered(P, Spec.From)))
+      if ((!P.external() &&
+           !(Spec.Infer && isa_and_nonnull<StringLiteral>(P.Temporary))) ||
+          (!Spec.Infer && !covered(P, Spec.From)))
         error(Loc, "returned borrow is not covered by 'from'");
       else if (Spec.Infer) {
         Path Source = inputPath(P, Loc);
@@ -1741,7 +1759,6 @@ public:
       if (Spec.Infer->Status != Inference::Pending)
         return;
       Spec.Infer->Status = Inference::Computing;
-      Spec.From.clear();
     }
     llvm::scope_exit Finish([&] {
       if (Spec.Infer)
@@ -1978,9 +1995,12 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     Slot Key = slot(D);
     const auto *V = Key.first;
     if (!V || !V->hasLocalStorage()) {
-      if (V && V->getType()->isIntegerType() &&
-          V->isUsableInConstantExpressions(S.Context))
-        return {};
+      if (V && V->isUsableInConstantExpressions(S.Context)) {
+        if (V->getType()->isIntegerType())
+          return {};
+        if (V->isConstexpr() && stateless(V->getType()))
+          return Value(Place{V});
+      }
       return unsupported(E);
     }
     if (auto I = Slots.find(Key); I != Slots.end()) {
@@ -2061,6 +2081,15 @@ Value Checker::eval(const Expr *E, const Value *Init) {
   }
   if (auto *P = dyn_cast<ParenExpr>(E))
     return eval(P->getSubExpr(), Init);
+  // Decay-copy in a range accessor can wrap either a prvalue of the same
+  // type or a constructor call. Check that expression, not just the cast.
+  if (auto *C = dyn_cast<ExplicitCastExpr>(E);
+      C && isa<CXXStaticCastExpr, CXXFunctionalCastExpr>(C) &&
+      (C->getCastKind() == CK_ConstructorConversion ||
+       (C->getCastKind() == CK_NoOp && C->isPRValue() &&
+        S.Context.hasSameUnqualifiedType(C->getType(),
+                                         C->getSubExpr()->getType()))))
+    return eval(C->getSubExpr(), Init);
   if (auto *C = dyn_cast<CXXStaticCastExpr>(E)) {
     if (C->getType()->isIntegerType() &&
         C->getSubExpr()->getType()->isIntegerType()) {
@@ -2073,11 +2102,6 @@ Value Checker::eval(const Expr *E, const Value *Init) {
       C && C->getCastKind() == CK_ToVoid) {
     eval(C->getSubExpr());
     return {};
-  }
-  if (auto *C = dyn_cast<CXXFunctionalCastExpr>(E)) {
-    if (C->getCastKind() == CK_ConstructorConversion)
-      return eval(C->getSubExpr(), Init);
-    return unsupported(E);
   }
   if (auto *C = dyn_cast<ImplicitCastExpr>(E)) {
     switch (C->getCastKind()) {
@@ -2130,6 +2154,11 @@ Value Checker::eval(const Expr *E, const Value *Init) {
   if (auto *L = dyn_cast<CXXStdInitializerListExpr>(E))
     return eval(L->getSubExpr());
   if (auto *L = dyn_cast<InitListExpr>(E)) {
+    // List-initialization through a conversion function can have an extra
+    // semantic wrapper around the converted handle prvalue.
+    if (storedHandle(L->getType()) && L->getNumInits() == 1 &&
+        S.Context.hasSameType(L->getType(), L->getInit(0)->getType()))
+      return eval(L->getInit(0));
     // A pointer initializer alone cannot establish ownership of its target.
     // Construct the representation through an audited primitive instead.
     if (auto *D = record(L->getType()); D && D->hasAttr<LifetimeOwnsAttr>())
@@ -3210,7 +3239,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     }
     ArrayRef<Value> Env;
     if (auto *P = C.Infer->Callable)
-      Env = Args[P->getFunctionScopeIndex()].Captures;
+      Env = Args[hasReceiver(F) + P->getFunctionScopeIndex()].Captures;
     if (Env.size() != C.Infer->Captures.size() ||
         llvm::any_of(Env, [](const Value &V) { return V.Sources.empty(); })) {
       error(Loc, "unknown closure environment");
@@ -3355,7 +3384,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     applyCallback(Call, F->getParamDecl(C.Invoke->first.Param),
                   Args[C.Invoke->first.Param], bind(C.Invoke->second, Args));
   if (C.Infer && C.Infer->ReturnsCallable)
-    return Args[C.Infer->Callable->getFunctionScopeIndex()];
+    return Args[hasReceiver(F) + C.Infer->Callable->getFunctionScopeIndex()];
   Value Result;
   for (const Path &P : C.From) {
     Value V = bindResult(P, Args, F->getReturnType());
@@ -3664,6 +3693,8 @@ bool Checker::declareAggregate(const VarDecl *V) {
 }
 
 void Checker::declare(const VarDecl *D) {
+  if (Loop)
+    Loop->Locals.push_back(D);
   QualType T = D->getType();
   if (!D->hasLocalStorage() || isa<DecompositionDecl>(D) ||
       D->hasAttr<CleanupAttr>() || (handle(T) && !supportedHandle(T))) {
@@ -3715,7 +3746,7 @@ void Checker::declare(const VarDecl *D) {
       error(D->getLocation(), "cannot establish borrow origin");
     // A declaration inside a loop or a contextual callee may execute again
     // with a different selection. Its AST identity is not a stable witness.
-    if (!LoopDepth && Calls.empty() && !V.Selection &&
+    if (!Loop && Calls.empty() && !V.Selection &&
         (!V.hasUniquePath() || (T->isReferenceType() && region(T))))
       V.Selection = D;
     Slots[{D, nullptr}] = V;
@@ -3775,6 +3806,14 @@ bool Checker::statement(const Stmt *St) {
         unsupported(DS);
     }
     return true;
+  }
+  if (isa<BreakStmt>(St) && Loop) {
+    // The break edge bypasses the increment and any later uses in the
+    // body. Close its local lifetimes before merging into the loop exit.
+    for (auto *D : Loop->Locals)
+      expire(D, St->getBeginLoc());
+    join(Loop->Exit, Memory);
+    return false;
   }
   if (auto *R = dyn_cast<ReturnStmt>(St)) {
     QualType T = Function->getReturnType();
@@ -3863,9 +3902,9 @@ bool Checker::statement(const Stmt *St) {
     }
     for (auto *I : Init)
       statement(I);
-    ++LoopDepth;
+    LoopFrame *Outer = Loop;
     llvm::scope_exit Exit([&] {
-      --LoopDepth;
+      Loop = Outer;
       for (auto *I : llvm::reverse(Init))
         leave(I, St->getEndLoc());
     });
@@ -3873,6 +3912,8 @@ bool Checker::statement(const Stmt *St) {
       State Header = Memory;
       statement(Cond);
       State After = Memory;
+      LoopFrame Frame{After, {}};
+      Loop = &Frame;
       statement(LoopVar);
       if (!substatement(Body)) {
         Memory = std::move(After);
@@ -3880,6 +3921,7 @@ bool Checker::statement(const Stmt *St) {
       }
       leave(LoopVar, Body->getEndLoc());
       statement(Inc);
+      Loop = Outer;
       State Next = Header;
       join(Next, Memory);
       if (Next == Header) {
@@ -3991,7 +4033,11 @@ void Sema::CheckPlaceSetFunctions() {
       C.Infer->OnDemand = true;
     }
     if (!C.Contextual) {
-      C.defaultResult(F);
+      // A by-value view can lend an iterator of a different handle type.
+      // Require signature candidates only for fixed contracts. Inference
+      // establishes and checks the actual origins at each return instead.
+      if (!C.Infer)
+        C.defaultResult(F);
       auto T = F->getReturnType();
       bool Borrow = (Ctor && handle(Ctor->getFunctionObjectParameterType())) ||
                     T->isReferenceType() || handle(T);
@@ -4002,7 +4048,8 @@ void Sema::CheckPlaceSetFunctions() {
               return false;
             QualType T = P->getType();
             return handle(T) ? !supportedHandle(T)
-                             : !T->isReferenceType() && !T->isArithmeticType();
+                             : !T->isReferenceType() &&
+                                   !T->isArithmeticType() && !stateless(T);
           })) {
         if (!Lazy)
           Diag(Loc, diag::err_place_set) << "unsupported parameter type";
@@ -4011,10 +4058,11 @@ void Sema::CheckPlaceSetFunctions() {
       if (F->isDependentContext() || (C.namesHandleSlot(F) && !SelfRef) ||
           (handle(T) && !supportedHandle(T)) ||
           (!T->isVoidType() && !T->isArithmeticType() && !Borrow &&
-           !(C.Infer && (C.Infer->ReturnsCallable || C.Infer->OwnerResult))) ||
+           !(C.Infer && (C.Infer->ReturnsCallable || C.Infer->OwnerResult ||
+                         stateless(T)))) ||
           (T->isReferenceType() && !SelfRef && !(C.Infer && storedHandle(T)) &&
            !supportedElement(T.getNonReferenceType())) ||
-          Borrow != !C.From.empty()) {
+          (!C.Infer && Borrow != !C.From.empty())) {
         if (!Lazy)
           Diag(Loc, diag::err_place_set)
               << "unsupported result type or missing/misplaced 'from'";

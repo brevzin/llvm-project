@@ -52,6 +52,9 @@ __is_valid_range(const _Tp* __first, const _Tp* __last) {
 // In practice, we only add explicit assumptions for bullets (1) and (3). These assumptions allow (currently only
 // clang-based compilers) to auto-vectorize algorithms that contain early returns.
 template <class _Iter, class _Sent>
+_LIBCPP_LIFETIME_WHEN(__lifetime_position<__remove_cvref_t<_Iter>>::scalar &&
+                      __is_same(__remove_cvref_t<_Iter>, __remove_cvref_t<_Sent>))
+_LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__first, __last))
 _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 void
 __assume_valid_range([[__maybe_unused__]] _Iter&& __first, [[__maybe_unused__]] _Sent&& __last) {
 #if defined(_LIBCPP_CLANG_VER) && _LIBCPP_CLANG_VER >= 2300 && !defined(_LIBCPP_CXX03_LANG)

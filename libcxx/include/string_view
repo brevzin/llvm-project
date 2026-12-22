@@ -366,8 +366,10 @@ public:
 #  endif
 
   // [string.view.iterators], iterators
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
   [[__nodiscard__]] _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI const_iterator begin() const _NOEXCEPT { return cbegin(); }
 
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
   [[__nodiscard__]] _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI const_iterator end() const _NOEXCEPT { return cend(); }
 
   [[__nodiscard__]] _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI const_iterator cbegin() const _NOEXCEPT {

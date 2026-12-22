@@ -1434,6 +1434,46 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
 # Add -DBAD_SPLIT for the intentionally invalid cases. Never run those.
 ```
 
+### Step 29: borrowed ranges and the lifetime behind a view
+
+`borrowed_range` answers a different question from the place-set checker.
+The [runnable example](../examples/place-sets/borrowed.cpp) uses a single
+iterator type with two different outcomes:
+
+```cpp
+using View = std::span<const int>;
+std::vector<int> v{1, 2, 3};
+auto i = std::ranges::find(View{v}, 2);
+auto j = std::ranges::find(View{std::vector{1, 2, 3}}, 2);
+use(*i); // OK
+use(*j); // error: the temporary vector is gone
+```
+
+Both temporary spans are gone. The element storage is alive in only the
+first case. An immediate dereference in the full-expression that created
+`j` is fine. Passing the temporary vector **directly** to `ranges::find`
+produces `ranges::dangling`, not an iterator, by ordinary library rules.
+No flow fact changes overload selection or the deduced return type.
+
+The implementation checks stateless function objects and infers the actual
+member-access `ranges::begin` and `ranges::end` wrappers. That yields a
+projection into an owner's elements for a vector but the incoming origin for
+a span or string view. A `ref_view` from `views::all(v)` holds the vector
+object itself: after a clear it can obtain fresh iterators. Its *old* iterators
+are still invalid. For `find` the optimized unwrapping helper is trusted only
+for audited arithmetic positions, matching sentinels and identity projection.
+For `find_if`, the loop and predicate are checked; a `break` edge closes its
+local lifetimes and joins the exit, not the next iteration. The optimizer's
+valid-range assumption has a restricted trusted contract. None of these
+mechanisms proves success of a search or iterator bounds.
+
+See the [header-free test](../clang/test/SemaCXX/lifetime-place-range.cpp),
+[libc++ tests](../libcxx/test/libcxx/algorithms/lifetime-borrowed-range.verify.cpp)
+and [demo instructions](../examples/place-sets/README.md). This is not a
+model of arbitrary lazy adaptors: a filter or transform iterator can depend
+on the parent view and its stored callable in addition to the underlying
+range. The eager tokenizer in Step 28 is not `views::split`.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

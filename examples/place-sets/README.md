@@ -1,0 +1,80 @@
+<!-- Copyright Jump Trading LLC -->
+
+# Two lifetime experiments you can run
+
+These are examples for this experimental Clang **and its matching libc++**.
+They're not claims about stock Clang or about all C++ programs. The application
+functions in [split.cpp](split.cpp) and [borrowed.cpp](borrowed.cpp) have no
+lifetime annotations. Compile them from the repository root:
+
+```sh
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
+    -Rlifetime-contract -fsyntax-only examples/place-sets/split.cpp
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
+    -fsyntax-only examples/place-sets/borrowed.cpp
+```
+
+For the runtime checks and expected diagnostics, run `bash examples/place-sets/check.sh`.
+It also tests `count` and `uniq -c`. **The negative cases are compile-only.**
+
+## Same loop, different dependencies
+
+`split_as<Part>` appends substrings to a local vector and returns it. Change
+only `Part` and the compiler infers two different summaries:
+
+```text
+split:      fresh(result.elements), stores(result.elements, origin(input))
+split_copy: fresh(result.elements)
+```
+
+Both returned vectors own their slots. Only the first still needs the input
+characters. A string literal lasts for the program. A temporary string
+supplied at the call site lasts to the end of that full-expression. A local
+string in the tokenizer cannot back an escaping result at all.
+
+## The same iterator type can be safe or dangling
+
+```cpp
+using V = std::vector<int>;
+using View = std::span<const int>;
+
+V v{1, 2, 3};
+auto a = std::ranges::find(V{1, 2, 3}, 2);       // std::ranges::dangling
+auto b = std::ranges::find(View{v}, 2);           // View::iterator
+auto c = std::ranges::find(View{V{1, 2, 3}}, 2); // View::iterator
+```
+
+`borrowed_range` answers whether the iterator can outlive the **range object**.
+Both spans can disappear. The elements `b` points into still exist, but the
+ones `c` points into do not. Dereferencing `c` on the next line is rejected.
+Dereferencing the result in the original full-expression works.
+
+## Reproduce the diagnostic comparison
+
+Use each pair of commands separately. The second command in each pair is
+expected to fail. The `-w` demonstrates that the new diagnostics are errors.
+
+```sh
+cxx=(build/bin/clang++ -std=c++26 -stdlib=libc++ -fsyntax-only)
+warnings=(-Wall -Wextra -Wdangling-gsl -Wlifetime-safety-all)
+"${cxx[@]}" "${warnings[@]}" -DBAD_SPLIT examples/place-sets/split.cpp
+"${cxx[@]}" -w -flifetime-checking -DBAD_SPLIT examples/place-sets/split.cpp
+
+"${cxx[@]}" "${warnings[@]}" -DBAD_BORROW examples/place-sets/borrowed.cpp
+"${cxx[@]}" -w -flifetime-checking -DBAD_BORROW examples/place-sets/borrowed.cpp
+```
+
+| Deliberately invalid case | Warning flags above | Checked mode |
+|---|---|---|
+| Read a token after clearing the source | silent | invalidated borrow |
+| Read a token backed by a temporary string | silent | invalidated borrow |
+| Return tokens backed by a local string | silent | stored borrow escapes |
+| Use an iterator through a span over a temporary vector | silent | invalidated borrow |
+| Use an iterator through a view of a temporary string | silent | invalidated borrow |
+
+These five examples are hand-picked controls, **not** a detection-rate
+benchmark. The checker relies on audited library contracts, checks only a
+subset of C++, and can reject unsupported but safe code. It does not prove
+bounds or that `find` succeeded. See [the design notes](../../ideas/place-sets.md)
+for the supported operations and the distinction between checked and trusted
+implementations.

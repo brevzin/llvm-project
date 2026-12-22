@@ -70,6 +70,7 @@ struct __fn {
 
   template <class _Tp>
     requires __member_begin<_Tp>
+  _LIBCPP_LIFETIME_CHECKED(__infer__)
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr auto operator()(_Tp&& __t) const
       noexcept(noexcept(_LIBCPP_AUTO_CAST(__t.begin()))) {
     return _LIBCPP_AUTO_CAST(__t.begin());
@@ -127,6 +128,7 @@ struct __fn {
 
   template <class _Tp>
     requires __member_end<_Tp>
+  _LIBCPP_LIFETIME_CHECKED(__infer__)
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr auto operator()(_Tp&& __t) const
       noexcept(noexcept(_LIBCPP_AUTO_CAST(__t.end()))) {
     return _LIBCPP_AUTO_CAST(__t.end());

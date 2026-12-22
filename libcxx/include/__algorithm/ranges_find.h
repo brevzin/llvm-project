@@ -38,6 +38,9 @@ _LIBCPP_BEGIN_NAMESPACE_STD
 namespace ranges {
 struct __find {
   template <class _Iter, class _Sent, class _Tp, class _Proj>
+  _LIBCPP_LIFETIME_WHEN(__lifetime_position<_Iter>::scalar && __is_same(_Iter, _Sent) &&
+                        __is_arithmetic(_Tp) && __is_same(_Proj, identity))
+  _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__first, __last), __from__(__origin__(__first)))
   _LIBCPP_HIDE_FROM_ABI static constexpr _Iter
   __find_unwrap(_Iter __first, _Sent __last, const _Tp& __value, _Proj& __proj) {
     if constexpr (forward_iterator<_Iter>) {
@@ -51,6 +54,7 @@ struct __find {
 
   template <input_iterator _Ip, sentinel_for<_Ip> _Sp, class _Tp, class _Proj = identity>
     requires indirect_binary_predicate<ranges::equal_to, projected<_Ip, _Proj>, const _Tp*>
+  _LIBCPP_LIFETIME_CHECKED(__infer__)
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr _Ip
   operator()(_Ip __first, _Sp __last, const _Tp& __value, _Proj __proj = {}) const {
     return __find_unwrap(std::move(__first), std::move(__last), __value, __proj);
@@ -58,6 +62,7 @@ struct __find {
 
   template <input_range _Rp, class _Tp, class _Proj = identity>
     requires indirect_binary_predicate<ranges::equal_to, projected<iterator_t<_Rp>, _Proj>, const _Tp*>
+  _LIBCPP_LIFETIME_CHECKED(__infer__)
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr borrowed_iterator_t<_Rp>
   operator()(_Rp&& __r, const _Tp& __value, _Proj __proj = {}) const {
     return __find_unwrap(ranges::begin(__r), ranges::end(__r), __value, __proj);

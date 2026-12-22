@@ -40,7 +40,7 @@ _LIBCPP_BEGIN_NAMESPACE_STD
 namespace ranges {
 template <range _Range>
   requires is_object_v<_Range>
-class ref_view : public view_interface<ref_view<_Range>> {
+class _LIBCPP_LIFETIME_HANDLE(true) ref_view : public view_interface<ref_view<_Range>> {
   _Range* __range_;
 
   static void __fun(_Range&);
@@ -49,6 +49,7 @@ class ref_view : public view_interface<ref_view<_Range>> {
 public:
   template <class _Tp>
     requires __different_from<_Tp, ref_view> && convertible_to<_Tp, _Range&> && requires { __fun(std::declval<_Tp>()); }
+  _LIBCPP_LIFETIME_WHEN(__is_same(_Tp, _Range&)) _LIBCPP_LIFETIME_TRUSTED(__from__(__t))
   _LIBCPP_HIDE_FROM_ABI constexpr ref_view(_Tp&& __t)
       : __range_(std::addressof(static_cast<_Range&>(std::forward<_Tp>(__t)))) {}
 
@@ -66,7 +67,9 @@ public:
   }
 #  endif
 
+  _LIBCPP_LIFETIME_CHECKED(__infer__)
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_Range> begin() const { return ranges::begin(*__range_); }
+  _LIBCPP_LIFETIME_CHECKED(__infer__)
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr sentinel_t<_Range> end() const { return ranges::end(*__range_); }
 
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr bool empty() const
