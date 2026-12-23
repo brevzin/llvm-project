@@ -1615,6 +1615,23 @@ aggregate assignment, nested product returns or a self-referential invariant
 on arbitrary incoming objects. Multi-argument emplacement of a borrowed
 handle remains unsupported; construct the view before inserting it.
 
+### Step 34: copying the same table
+
+`auto b = a;` copies the characters **and** the descriptors, but copying a
+descriptor does not change the characters it points at. For both character
+storage types, clearing `a.fields` or `b.contents` leaves `b.fields[0]`
+usable; clearing `a.contents` does not. Reassigning the copied view to
+`b.contents` before the clear repairs it. Moving `a` into a third table can
+also transfer the storage on which the copy depends.
+
+`copies(src.region)` is a trusted copy-constructor contract for a single
+region of scalars or trivial handles. The destination gets independent
+slots with the same payloads, including per-position information; no
+allocation loans are renamed. Unknown incoming collection contents are
+not assumed empty. The libc++ boundary covers `string`, and default-allocator
+vectors of arithmetic elements or `string_view`. This is not deep copying
+or a proof about arbitrary element copy constructors.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

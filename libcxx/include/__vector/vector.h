@@ -22,6 +22,7 @@
 #include <__config>
 #include <__debug_utils/sanitizers.h>
 #include <__format/enable_insertable.h>
+#include <__fwd/string_view.h>
 #include <__fwd/vector.h>
 #include <__iterator/bounded_iter.h>
 #include <__iterator/concepts.h>
@@ -279,6 +280,8 @@ public:
   _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI ~vector() { __destroy_vector (*this)(); }
 
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_WHEN(__is_arithmetic(_Tp) || __is_same(_Tp, string_view))
+  _LIBCPP_LIFETIME_TRUSTED(__copies__(__x.__elements__))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector(const vector& __x)
       : __alloc_(__alloc_traits::select_on_container_copy_construction(__x.__alloc_)) {
     __init_with_size(__x.__begin_, __x.__end_, __x.size());

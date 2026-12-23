@@ -380,6 +380,7 @@ struct Contract : Effects {
   std::optional<Write> Writes;
   enum Position { Any, First, Last, Argument } Index = Any;
   const LifetimeOwnsAttr *InitiallyEmpty = nullptr;
+  const LifetimeOwnsAttr *Copies = nullptr;
   bool Appends = false;
   bool Anchored = false;
   bool RequiresBinding = false;
@@ -654,6 +655,18 @@ struct Contract : Effects {
       Contextual = true;
       return Text.empty() && !isa<CXXConstructorDecl>(F) &&
              F->getReturnType()->isVoidType();
+    }
+    if (Trusted && take("copies")) {
+      auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
+      Path Src;
+      if (!Ctor || !Ctor->isCopyConstructor() || F->getNumParams() != 1 ||
+          !take("(") || !path(Src) || !take(")") || !Text.empty() ||
+          Src.Projections.size() != 1 || !Src.Any.isNull())
+        return false;
+      Copies = typedRegion(Src.Projections);
+      return Copies && Copies == singleRegion(Ctor->getParent()) &&
+             (Copies->getElement()->isArithmeticType() ||
+              storedHandle(Copies->getElement()));
     }
     if (Trusted && take("bound")) {
       if (!Offset || !take("(") || !take("this") || !take(")") || !take(","))
@@ -3619,6 +3632,20 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   }
   if (Failed)
     return {};
+  // A copy allocates new descriptor slots but does not retarget any
+  // borrowed payload, even one pointing into a sibling that was also copied.
+  if (C.Copies && storedHandle(C.Copies->getElement())) {
+    Projection Region(C.Copies);
+    auto *From = contents(Args.front().project(Region), Loc);
+    auto *To = Init ? contents(Init->project(Region), Loc) : nullptr;
+    if (!From || !To || From->UnknownPrefix) {
+      error(Loc, "cannot copy unknown borrowed elements");
+      return {};
+    }
+    for (const auto &Item : From->Items)
+      use(Item, Loc);
+    *To = *From;
+  }
   if (Init && C.InitiallyEmpty &&
       storedHandle(C.InitiallyEmpty->getElement())) {
     if (auto *Data = contents(Init->project(Projection(C.InitiallyEmpty)), Loc))
@@ -3940,9 +3967,8 @@ bool Checker::supportedObject(QualType T) const {
   return true;
 }
 
-// Keep descriptor contents in ordinary dataflow during memberwise moves.
-// Moving an earlier field can therefore redirect (or kill) loans stored in
-// a later field, before the descriptors themselves change owners.
+// Run the selected member constructors in order. A move can redirect (or
+// kill) a loan in a sibling, whereas a copy preserves its original target.
 bool Checker::declareOwners(const VarDecl *V) {
   QualType T = V->getType();
   auto *D = record(T);
@@ -3984,7 +4010,7 @@ bool Checker::declareOwners(const VarDecl *V) {
   }
   auto *Build = dyn_cast<CXXConstructExpr>(Init);
   auto *Ctor = Build ? Build->getConstructor() : nullptr;
-  if (!Ctor || !Ctor->isImplicit() || !Ctor->isMoveConstructor() ||
+  if (!Ctor || !Ctor->isImplicit() || !Ctor->isCopyOrMoveConstructor() ||
       Build->getNumArgs() != 1 ||
       Ctor->getNumCtorInitializers() !=
           std::distance(D->field_begin(), D->field_end())) {
@@ -3999,7 +4025,7 @@ bool Checker::declareOwners(const VarDecl *V) {
   for (auto *Member : Ctor->inits()) {
     auto *Field = Member->getMember();
     auto *Call = dyn_cast<CXXConstructExpr>(Member->getInit());
-    if (!Field || !Call || !Call->getConstructor()->isMoveConstructor() ||
+    if (!Field || !Call || !Call->getConstructor()->isCopyOrMoveConstructor() ||
         Call->getNumArgs() != 1 || Source.Sources.size() != 1) {
       unsupported(Init);
       break;

@@ -12,6 +12,7 @@ struct [[clang::lifetime_handle]] View {
 };
 struct [[clang::owns(entries, View, disjoint)]] List {
   [[clang::lifetime_checked(trusted, empty(this.entries))]] List();
+  [[clang::lifetime_checked(trusted, copies(src.entries))]] List(const List &src);
   [[clang::lifetime_checked(trusted, transfers(src.entries, this.entries))]] List(List &&src);
   template <class T> using Move = T &&;
   template <class... Args>
@@ -28,6 +29,17 @@ template<class T>
 [[clang::lifetime_checked(trusted, from(t))]] T&& take(T& t);
 
 namespace [[clang::lifetime_checked]] app {
+void copy_bundle() {
+  Source a, b;
+  Bundle p{{}, {}};
+  p.left.append(a);
+  p.right.append(b);
+  Bundle q = p;
+  p.left.clear();
+  ++q.left.read().get();
+  b.reset(); // expected-note {{borrow invalidated here}}
+  ++q.right.read().get(); // expected-error {{use of invalidated borrow}}
+}
 void independent_fields() {
   Source a, b;
   Bundle p{{}, {}};

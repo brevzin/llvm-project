@@ -16,6 +16,42 @@ struct Table {
   Views fields;
 };
 
+char copy() {
+  Table<std::vector<char>> a{{'x'}, {}};
+  a.fields.push_back(std::string_view(a.text.data(), a.text.size()));
+  auto b = a;
+  auto& slot = b.fields[0];
+  a.fields.clear();
+  b.text.clear();
+  char good = slot[0];
+  a.text.clear(); // expected-note {{borrow invalidated here}}
+  return good + slot[0]; // expected-error {{use of invalidated borrow}}
+}
+
+char copy_string() {
+  Table<std::string> a{"abc", {}};
+  a.fields.push_back(a.text);
+  a.fields.push_back("external");
+  auto b = a;
+  a.text.clear(); // expected-note {{borrow invalidated here}}
+  char good = b.text[0] + b.fields[1][0];
+  return good + b.fields[0][0]; // expected-error {{use of invalidated borrow}}
+}
+
+char repair() {
+  Table<std::string> a{"abc", {}};
+  a.fields.push_back(a.text);
+  auto b = a;
+  b.fields[0] = b.text;
+  a.text.clear();
+  return b.fields[0][0];
+}
+
+void unknown(const Views& src) {
+  auto dst = src; // expected-error {{cannot copy unknown borrowed elements}}
+  dst.clear();
+}
+
 char transfer() {
   Table<std::vector<char>> a{{'x'}, {}};
   a.fields.push_back(std::string_view(a.text.data(), a.text.size()));
