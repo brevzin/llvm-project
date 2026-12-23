@@ -17,7 +17,35 @@ struct [[clang::lifetime_handle]] Query {
 template<class F>
 [[clang::lifetime_checked(trusted, maps(p.codes, f))]] Query lookup(Packet& p, F&& f);
 
+struct [[clang::lifetime_handle]] Token {
+  [[clang::lifetime_checked(trusted, from(x))]] Token(int& x);
+  [[clang::lifetime_checked(trusted, from(origin(this)))]] int& read();
+};
+struct [[clang::lifetime_handle]] Channel {
+  [[clang::lifetime_checked(trusted, yields(this))]] Token next();
+};
+struct Bound {};
+struct Bind {
+  template<class F> [[clang::lifetime_checked(trusted, partial())]] Bound operator()(F&&) const;
+};
+inline constexpr Bind bind{};
+[[clang::lifetime_checked(trusted, compose())]] Channel connect(Token, Bound&&);
+
 namespace [[clang::lifetime_checked]] test {
+Channel pipeline(Token t) {
+  return connect(t, bind([](Token x) { return x; }));
+}
+int disconnected() {
+  int x = 1;
+  auto c = pipeline(Token(x));
+  {
+    int y = 2;
+    c = pipeline(Token(y));
+  } // expected-note {{borrow invalidated here}}
+  return c.next().read(); // expected-error {{use of invalidated borrow}}
+}
+int& read_token(int& x) { return pipeline(Token(x)).next().read(); }
+
 void projection(Packet& p, int& external) {
   auto q = lookup(p, [&](int) -> int& { return external; });
   ++q.get();

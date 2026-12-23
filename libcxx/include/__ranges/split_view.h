@@ -15,6 +15,7 @@
 #include <__config>
 #include <__functional/bind_back.h>
 #include <__functional/ranges_operations.h>
+#include <__fwd/string_view.h>
 #include <__iterator/indirectly_comparable.h>
 #include <__iterator/iterator_traits.h>
 #include <__memory/addressof.h>
@@ -48,7 +49,7 @@ namespace ranges {
 template <forward_range _View, forward_range _Pattern>
   requires view<_View> && view<_Pattern> &&
            indirectly_comparable<iterator_t<_View>, iterator_t<_Pattern>, ranges::equal_to>
-class split_view : public view_interface<split_view<_View, _Pattern>> {
+class _LIBCPP_LIFETIME_HANDLE((__is_same(_View, string_view) && __is_same(_Pattern, single_view<char>))) split_view : public view_interface<split_view<_View, _Pattern>> {
 private:
   _LIBCPP_NO_UNIQUE_ADDRESS _View __base_       = _View();
   _LIBCPP_NO_UNIQUE_ADDRESS _Pattern __pattern_ = _Pattern();
@@ -96,6 +97,7 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI constexpr _View base() && { return std::move(__base_); }
 
+  _LIBCPP_LIFETIME_TRUSTED(__anchored__(this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator begin() {
     if (!__cached_begin_.__has_value()) {
       __cached_begin_.__emplace(__find_next(ranges::begin(__base_)));
@@ -121,7 +123,8 @@ split_view(_Range&&, range_value_t<_Range>) -> split_view<views::all_t<_Range>, 
 template <forward_range _View, forward_range _Pattern>
   requires view<_View> && view<_Pattern> &&
            indirectly_comparable<iterator_t<_View>, iterator_t<_Pattern>, ranges::equal_to>
-struct split_view<_View, _Pattern>::__iterator {
+struct _LIBCPP_LIFETIME_HANDLE((__is_same(_View, string_view) && __is_same(_Pattern, single_view<char>)))
+    split_view<_View, _Pattern>::__iterator {
 private:
   split_view* __parent_                                         = nullptr;
   _LIBCPP_NO_UNIQUE_ADDRESS iterator_t<_View> __cur_            = iterator_t<_View>();
@@ -144,8 +147,10 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_View> base() const { return __cur_; }
 
+  _LIBCPP_LIFETIME_TRUSTED(__detached__(this))
   _LIBCPP_HIDE_FROM_ABI constexpr value_type operator*() const { return {__cur_, __next_.begin()}; }
 
+  _LIBCPP_LIFETIME_TRUSTED(__from__(this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator& operator++() {
     __cur_ = __next_.begin();
     if (__cur_ != ranges::end(__parent_->__base_)) {
@@ -200,6 +205,8 @@ namespace __split_view {
 struct __fn {
   // clang-format off
   template <class _Range, class _Pattern>
+  _LIBCPP_LIFETIME_WHEN(__is_same(remove_cvref_t<_Range>, string_view) && __is_same(remove_cvref_t<_Pattern>, char))
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(__range)))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI
   constexpr auto operator()(_Range&& __range, _Pattern&& __pattern) const
     noexcept(noexcept(split_view(std::forward<_Range>(__range), std::forward<_Pattern>(__pattern))))
@@ -209,6 +216,8 @@ struct __fn {
 
   template <class _Pattern>
     requires constructible_from<decay_t<_Pattern>, _Pattern>
+  _LIBCPP_LIFETIME_WHEN(__is_same(remove_cvref_t<_Pattern>, char))
+  _LIBCPP_LIFETIME_TRUSTED(__partial__())
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr auto operator()(_Pattern&& __pattern) const
       noexcept(is_nothrow_constructible_v<decay_t<_Pattern>, _Pattern>) {
     return __pipeable(std::__bind_back(*this, std::forward<_Pattern>(__pattern)));
@@ -216,10 +225,28 @@ struct __fn {
 };
 } // namespace __split_view
 
+#  if __has_cpp_attribute(_Clang::__lifetime_when__)
+namespace __transform {
+struct __fn;
+}
+#  endif
+
 inline namespace __cpo {
 inline constexpr auto split = __split_view::__fn{};
 } // namespace __cpo
 } // namespace views
+
+#  if __has_cpp_attribute(_Clang::__lifetime_when__)
+template <>
+struct __lifetime_pipe<string_view, __pipeable<__bind_back_t<views::__split_view::__fn, tuple<char>>>> {
+  enum { enabled = true };
+};
+template <class _View, class _Fn>
+struct __lifetime_pipe<split_view<_View, single_view<char>>,
+                       __pipeable<__bind_back_t<views::__transform::__fn, tuple<_Fn>>>> {
+  enum { enabled = __is_same(_View, string_view) };
+};
+#  endif
 
 } // namespace ranges
 

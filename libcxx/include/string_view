@@ -223,6 +223,7 @@ namespace std {
 #  include <__fwd/string_view.h>
 #  include <__iterator/bounded_iter.h>
 #  include <__iterator/concepts.h>
+#  include <__fwd/subrange.h>
 #  include <__iterator/iterator_traits.h>
 #  include <__iterator/reverse_iterator.h>
 #  include <__iterator/wrap_iter.h>
@@ -353,6 +354,9 @@ public:
              ranges::sized_range<_Range> && is_same_v<ranges::range_value_t<_Range>, _CharT> &&
              !is_convertible_v<_Range, const _CharT*> &&
              (!requires(remove_cvref_t<_Range>& __d) { __d.operator std::basic_string_view<_CharT, _Traits>(); }))
+  _LIBCPP_LIFETIME_WHEN(__is_same(remove_cvref_t<_Range>,
+                                  ranges::subrange<const_iterator, const_iterator, ranges::subrange_kind::sized>))
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(__r)))
   constexpr explicit _LIBCPP_HIDE_FROM_ABI basic_string_view(_Range&& __r)
       : __data_(ranges::data(__r)), __size_(ranges::size(__r)) {}
 #  endif // _LIBCPP_STD_VER >= 23

@@ -415,6 +415,7 @@ struct __fn {
 
   template <class _Fn>
     requires constructible_from<decay_t<_Fn>, _Fn>
+  _LIBCPP_LIFETIME_TRUSTED(__partial__())
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr auto operator()(_Fn&& __f) const
       noexcept(is_nothrow_constructible_v<decay_t<_Fn>, _Fn>) {
     return __pipeable(std::__bind_back(*this, std::forward<_Fn>(__f)));

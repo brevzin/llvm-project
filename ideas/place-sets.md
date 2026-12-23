@@ -1519,6 +1519,31 @@ values or references as results and the existing reference captures. No
 invalidation during the projection, implicit element conversion, unknown
 callable environment or general parent-dependent return is assumed safe.
 
+### Step 32: a lazy tokenizer
+
+```cpp
+auto split(std::string_view s) {
+    return s | std::views::split(',')
+             | std::views::transform([](auto r) { return std::string_view(r); });
+}
+```
+
+The [runnable example](../examples/place-sets/lazy.cpp) infers
+`from(origin(s))`. The pipeline itself borrows the characters. Its iterator
+also needs a living parent. Each subrange produced by `split_view` is a
+pair of underlying positions, so `detached(this)` sheds that extra dependency.
+`auto token = *split(s).begin()` is valid after the semicolon for a live `s`;
+`auto i = split(s).begin()` cannot be used after the semicolon.
+
+The libc++ boundary admits `string_view` with a character delimiter (also
+the two-argument form) and an optional captureless transformation of the
+resulting tokens. `partial()` binds a scalar or a captureless lambda and
+`compose()` carries the loan through the selected pipe. Only these immediate
+pipe shapes are enabled. A captureless projection can cross a return boundary;
+check its single instantiated unary body at dereference. The range constructor
+of `string_view` requires C++23. This does not check arbitrary pipes, custom
+patterns, or every operation on `subrange`.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

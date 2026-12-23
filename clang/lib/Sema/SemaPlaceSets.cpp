@@ -294,6 +294,7 @@ struct Inference {
   enum { Pending, Computing, Complete, Invalid } Status = Pending;
   bool OnDemand = false;
   bool ReturnsCallable = false;
+  const LambdaExpr *ReturnedProjection = nullptr;
   const LifetimeOwnsAttr *OwnerResult = nullptr;
   SmallVector<StoredRead, 0> Reads;
   SmallVector<Path, 0> Anchors;
@@ -372,7 +373,15 @@ struct Contract : Effects {
   bool Appends = false;
   bool Anchored = false;
   bool RequiresBinding = false;
-  enum Adapter { None, Observe, Map, Yield } Adapt = None;
+  enum Adapter {
+    None,
+    Observe,
+    Map,
+    Yield,
+    Partial,
+    Compose,
+    Detach
+  } Adapt = None;
   unsigned Callable = 0;
   SmallVector<Path, 1> Clears;
   const LifetimeOwnsAttr *Relocated = nullptr;
@@ -646,6 +655,23 @@ struct Contract : Effects {
     if (Trusted && take("anchored")) {
       Anchored = true;
       From.push_back({0, true});
+      return Offset && !F->getNumParams() && handle(F->getReturnType()) &&
+             !F->getReturnType()->isReferenceType() && take("(") &&
+             take("this") && take(")") && Text.empty();
+    }
+    if (Trusted && take("partial")) {
+      Adapt = Partial;
+      return take("(") && take(")") && Offset && F->getNumParams() == 1 &&
+             F->getParamDecl(0)->getType()->isReferenceType() && Text.empty();
+    }
+    if (Trusted && take("compose")) {
+      Adapt = Compose;
+      return take("(") && take(")") && !Offset && F->getNumParams() == 2 &&
+             handle(F->getParamDecl(0)->getType()) &&
+             handle(F->getReturnType()) && Text.empty();
+    }
+    if (Trusted && take("detached")) {
+      Adapt = Detach;
       return Offset && !F->getNumParams() && handle(F->getReturnType()) &&
              !F->getReturnType()->isReferenceType() && take("(") &&
              take("this") && take(")") && Text.empty();
@@ -1054,6 +1080,7 @@ struct Value {
   // with a cached position cannot follow a transfer of just the allocation.
   SmallVector<Place, 0> Parents;
   bool Pinned = false;
+  bool Partial = false;
   std::vector<Conflict> Conflicts;
   // A stable reference can select one of several owners. Equal may-sets
   // alone do not imply that two positions have the same sequence.
@@ -1071,7 +1098,7 @@ struct Value {
   explicit Value(Place P) : Sources{P} {}
   bool operator==(const Value &V) const {
     return Sources == V.Sources && Anchors == V.Anchors &&
-           Parents == V.Parents && Pinned == V.Pinned &&
+           Parents == V.Parents && Pinned == V.Pinned && Partial == V.Partial &&
            Selection == V.Selection && Dead == V.Dead &&
            Callback == V.Callback && Captures == V.Captures &&
            Conflicts == V.Conflicts;
@@ -1704,6 +1731,15 @@ class Checker {
     Value V = eval(E);
     if (V.Pinned || !V.Parents.empty())
       error(Loc, "cannot export a parent-dependent handle");
+    if (V.Callback) {
+      if (!Spec.Infer || V.Callback->capture_size() ||
+          !handle(Function->getReturnType()) ||
+          (Spec.Infer->ReturnedProjection &&
+           Spec.Infer->ReturnedProjection != V.Callback))
+        error(Loc, "cannot export a captured projection");
+      else
+        Spec.Infer->ReturnedProjection = V.Callback;
+    }
     if (V.Sources.empty())
       error(Loc, "cannot establish result origin");
     QualType T = Function->getReturnType();
@@ -2117,7 +2153,7 @@ Value Checker::eval(const Expr *E, const Value *Init) {
       trackContents(Root ? CollectionRoot(Root) : CollectionRoot(M),
                     M->getType());
     Value V = eval(M->getSubExpr(), &Temp);
-    if (handle(M->getType()) || V.Callback)
+    if (handle(M->getType()) || V.Callback || V.Partial)
       return V;
     return Temp;
   }
@@ -2861,13 +2897,18 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   QualType T = F->getReturnType();
   if (hasReceiver(F)) {
     QualType Self = cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
-    if (C.Adapt == Contract::Yield)
-      return handle(Self) && T.getNonReferenceType()->isArithmeticType();
-    if (!handle(Self) && !region(Self) && !(C.Adapt && stateless(Self)))
+    if (C.Adapt == Contract::Partial)
+      return stateless(Self) && record(T) && record(T)->hasTrivialDestructor();
+    if (C.Adapt == Contract::Yield || C.Adapt == Contract::Detach)
+      return handle(Self) &&
+             (T.getNonReferenceType()->isArithmeticType() || handle(T));
+    if (!handle(Self) && !region(Self) && !stateless(Self))
       return false;
     if (C.namesHandleSlot(F))
       return C.returnsSelf(F);
   }
+  if (C.Adapt == Contract::Compose)
+    return true;
   if (T->isReferenceType() && handle(T)) {
     if (!storedHandle(T) || C.From.size() != 1)
       return false;
@@ -3239,9 +3280,38 @@ void Checker::transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
 // but obtain any reference into a captured owner from the state at that read.
 Value Checker::adapt(const Contract &C, ArrayRef<Value> Args,
                      SourceLocation Loc) {
+  if (C.Adapt == Contract::Partial) {
+    Value Bound;
+    Bound.Partial = true;
+    Bound.Callback = Args.back().Callback;
+    if (Bound.Callback && Bound.Callback->capture_size())
+      error(Loc, "cannot bind a capturing projection by value");
+    return Bound;
+  }
+  if (C.Adapt == Contract::Compose) {
+    Value Result = Args.front();
+    if (!Args.back().Partial || Result.Callback || Result.Pinned ||
+        !Result.Parents.empty())
+      error(Loc, "unsupported adapter composition");
+    Result.Callback = Args.back().Callback;
+    return Result;
+  }
+  if (C.Adapt == Contract::Detach) {
+    Value Result;
+    Result.Sources = Args.front().Sources;
+    return Result;
+  }
   const Value &Fn = Args[C.Callable];
   auto *L = Fn.Callback;
   auto *Op = L ? L->getCallOperator() : nullptr;
+  // A captureless projection can travel in an inferred result. Its sole
+  // instantiated call operator must map a borrowed value to a borrowed value.
+  bool HandleMap = C.Adapt == Contract::Yield && !Fn.Pinned;
+  if (HandleMap && Op && Op->getDescribedFunctionTemplate()) {
+    auto Arms = Op->getDescribedFunctionTemplate()->specializations();
+    Op = llvm::hasSingleElement(Arms) ? dyn_cast<CXXMethodDecl>(*Arms.begin())
+                                      : nullptr;
+  }
   auto *Body = Op ? dyn_cast_or_null<CompoundStmt>(Op->getBody()) : nullptr;
   auto *Ret = Body && Body->size() == 1
                   ? dyn_cast<ReturnStmt>(Body->body_back())
@@ -3251,7 +3321,11 @@ Value Checker::adapt(const Contract &C, ArrayRef<Value> Args,
   if (!Ret || !P || L->capture_size() != Fn.Captures.size() ||
       Op->isVariadic() || Op->isDependentContext() ||
       Slots.count({P, nullptr}) ||
-      !Op->getReturnType().getNonReferenceType()->isArithmeticType() ||
+      (HandleMap
+           ? (!storedHandle(P->getType()) || P->getType()->isReferenceType() ||
+              !storedHandle(Op->getReturnType()) ||
+              Op->getReturnType()->isReferenceType())
+           : !Op->getReturnType().getNonReferenceType()->isArithmeticType()) ||
       (Predicate &&
        (L->capture_size() || !Op->getReturnType()->isBooleanType()))) {
     error(Loc, Predicate ? "expected a captureless scalar predicate"
@@ -3286,7 +3360,7 @@ Value Checker::adapt(const Contract &C, ArrayRef<Value> Args,
     if (Slots.try_emplace(Key, Fn.Captures[I++]).second)
       Bound.push_back(Key);
   }
-  if (P->getType()->isReferenceType())
+  if (HandleMap || P->getType()->isReferenceType())
     Slots[{P, nullptr}] = Input;
   unsigned Before = Mutations;
   Calls.push_back(Loc);
@@ -3299,11 +3373,17 @@ Value Checker::adapt(const Contract &C, ArrayRef<Value> Args,
     error(Loc, "deferred call must be lifetime-neutral");
   if (Predicate)
     return Input;
-  if (!Op->getReturnType()->isReferenceType())
+  if (!HandleMap && !Op->getReturnType()->isReferenceType())
     return {};
   if (Result.Sources.empty() ||
       llvm::any_of(Result.Sources, [&](const Place &Source) {
-        return Source.Root == P || Source.Temporary;
+        // An input temporary expires at the caller's full-expression,
+        // not on return from the projection.
+        return Source.Root == P ||
+               (Source.Temporary && !isa<StringLiteral>(Source.Temporary) &&
+                !llvm::any_of(Input.Sources, [&](const Place &A) {
+                  return A.sameRoot(Source);
+                }));
       }))
     error(Loc, "projection returns a borrow of transient storage");
   return Result;
@@ -3343,9 +3423,18 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       return Args.front();
     return F->getReturnType()->isVoidType() ? Value{} : Result;
   }
-  if (C.RequiresBinding && !Args.front().Pinned) {
+  if (C.RequiresBinding && !Args.front().Pinned && !Args.front().Callback) {
     error(Loc, "operation requires a checked callable binding");
     return {};
+  }
+  if (C.Adapt == Contract::Partial) {
+    QualType T = F->getParamDecl(0)->getType().getNonReferenceType();
+    if (!T->isArithmeticType() &&
+        (!Args.back().Callback ||
+         record(T) != Args.back().Callback->getLambdaClass())) {
+      error(Loc, "unmodeled partial application");
+      return {};
+    }
   }
   if (C.Adapt)
     return adapt(C, Args, Loc);
@@ -3574,6 +3663,8 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       auto Slot = bind(P, Args);
       Result.Anchors.append(Slot.Sources.begin(), Slot.Sources.end());
     }
+  if (C.Infer && C.Infer->ReturnedProjection)
+    Result.Callback = C.Infer->ReturnedProjection;
   // A call selecting a subowner does not identify which element was chosen.
   if (F->getReturnType()->isReferenceType() && region(F->getReturnType()))
     Result.Selection = nullptr;
