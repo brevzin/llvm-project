@@ -514,7 +514,7 @@ promises no invalidation instead, the override itself must fail. It is never
 sound to accept both the unconstrained override and the unconstrained client.
 
 **We can already test the caller half.** In `slot` in the [probes](place-sets-effects.cpp)
-I gave a trusted virtual method the bound `destroys(this.extension)` and two
+I gave a trusted final virtual method the bound `destroys(this.extension)` and two
 accessors the contracts `from(this.base)` and `from(this.extension)`. Nothing
 in this test proves that a real upcast supplies those places. Given that mapping,
 the existing checker gets all five judgments:
@@ -570,7 +570,7 @@ checks its own uses). Killing all caller loans after an unchecked call does
 not prevent dangling accesses inside the call or a hidden escape used later.
 Until the environment and override rules exist, reject unresolved dispatch,
 including through a `trusted` base. This is a recommendation, **not** a fix in
-this step. The [virtual corpus](place-sets-virtual.cpp) still exhibits the hole.
+Step 10. The post-32 review implemented that restriction: the [virtual corpus](place-sets-virtual.cpp) now expects a diagnostic at the open call.
 
 ### Why erasing a lambda is a second test of the same design
 

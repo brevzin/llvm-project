@@ -22,7 +22,8 @@ struct [[clang::lifetime_handle]] Token {
   [[clang::lifetime_checked(trusted, from(origin(this)))]] int& read();
 };
 struct [[clang::lifetime_handle]] Channel {
-  [[clang::lifetime_checked(trusted, yields(this))]] Token next();
+  using Argument = Token;
+  [[clang::lifetime_checked(trusted, yields(this, Argument))]] Token next();
 };
 struct Bound {};
 struct Bind {
@@ -45,6 +46,18 @@ int disconnected() {
   return c.next().read(); // expected-error {{use of invalidated borrow}}
 }
 int& read_token(int& x) { return pipeline(Token(x)).next().read(); }
+
+struct [[clang::lifetime_region(data)]] Base {
+  [[clang::lifetime_checked(trusted)]] virtual void touch() {}
+  [[clang::lifetime_checked(trusted)]] virtual void closed() final {}
+};
+void closed_dispatch(Base& b) {
+  b.Base::touch();
+  b.closed();
+}
+void open_dispatch(Base& b) {
+  b.touch(); // expected-error {{virtual dispatch has no lifetime contract covering overrides}}
+}
 
 void projection(Packet& p, int& external) {
   auto q = lookup(p, [&](int) -> int& { return external; });

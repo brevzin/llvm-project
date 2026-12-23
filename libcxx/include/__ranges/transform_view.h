@@ -228,7 +228,8 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_Base> base() && { return std::move(__current_); }
 
-  _LIBCPP_LIFETIME_TRUSTED(__yields__(this))
+  using __argument _LIBCPP_NODEBUG = range_reference_t<_Base>;
+  _LIBCPP_LIFETIME_TRUSTED(__yields__(this, __argument))
   _LIBCPP_HIDE_FROM_ABI constexpr decltype(auto) operator*() const
       noexcept(noexcept(std::invoke(*__parent_->__func_, *__current_))) {
     return std::invoke(*__parent_->__func_, *__current_);

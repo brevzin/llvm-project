@@ -200,7 +200,8 @@ namespace slot {
 struct [[clang::owns(base, int), clang::owns(extension, int)]] Interface {
     [[clang::lifetime_checked(trusted, from(this.base))]] int& base_value();
     [[clang::lifetime_checked(trusted, from(this.extension))]] int& hidden_value();
-    [[clang::lifetime_checked(trusted, destroys(this.extension))]] virtual void touch() {}
+    // Closed stand-in: the declared bound does not cover unknown overrides.
+    [[clang::lifetime_checked(trusted, destroys(this.extension))]] virtual void touch() final {}
 };
 
 [[clang::destroys(b.extension)]]

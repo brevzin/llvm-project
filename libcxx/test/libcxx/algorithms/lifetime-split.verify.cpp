@@ -6,6 +6,12 @@
 #include <string_view>
 
 #if __has_cpp_attribute(_Clang::__owns__) && !defined(_LIBCPP_ABI_BOUNDED_ITERATORS_IN_STRING_VIEW)
+// An unchecked conversion can invalidate storage even when the projection
+// body itself is completely harmless.
+struct [[clang::lifetime_handle]] Converted {
+  template<class T> Converted(T);
+};
+
 namespace [[clang::lifetime_checked]] app {
 using S = std::string_view;
 auto split(S s) { return s | std::views::split(','); }
@@ -46,6 +52,10 @@ char stale() {
   auto token = *i;
   s.clear(); // expected-note {{borrow invalidated here}}
   return token[0]; // expected-error {{use of invalidated borrow}}
+}
+void conversion(S s) {
+  auto p = s | std::views::split(',') | std::views::transform([](Converted) { return S("ok"); });
+  (void)*p.begin(); // expected-error {{unsupported conversion in deferred call}}
 }
 char capture(S s, S other) {
   auto p = s | std::views::split(',') | std::views::transform([&](auto) { return other; }); // expected-error {{cannot bind a capturing projection}}

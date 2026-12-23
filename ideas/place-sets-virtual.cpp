@@ -9,7 +9,7 @@
 using V = std::vector<int>;
 
 namespace trusted_base {
-// Step 9 accepts read(). The trusted body is honest, but it need not run.
+// The trusted body is honest, but it need not run.
 struct [[clang::lifetime_region(items)]] Base {
     V v{1};
     [[clang::lifetime_checked(trusted)]] virtual void touch() {}
@@ -20,7 +20,7 @@ struct Derived : Base {
 
 [[clang::lifetime_checked]] int read(Base& b) {
     auto i = b.v.begin();
-    b.touch();
+    b.touch(); // expected-error {{virtual dispatch has no lifetime contract covering overrides}}
     return *i; // dangling when called with Derived
 }
 } // namespace trusted_base

@@ -2,6 +2,7 @@
 // UNSUPPORTED: c++03, c++11, c++14, c++17
 
 #include <ranges>
+#include <utility>
 #include <vector>
 
 #if __has_cpp_attribute(_Clang::__owns__)
@@ -51,6 +52,23 @@ void fresh() {
   ++*i;
   ++*vb.begin();
   ++old; // expected-error {{use of invalidated borrow}}
+}
+
+using It = decltype(std::views::transform(std::declval<V&>(), index_into(std::declval<V&>())).begin());
+
+void unknown_branch(V& a, V& b, It opaque, bool choose) {
+  auto view = std::views::transform(a, index_into(b));
+  auto i = view.begin();
+  if (choose)
+    i = opaque;
+  ++*i; // expected-error {{operation requires a checked callable binding}}
+}
+
+void known_branch(V& a, V& b, It opaque, bool choose) {
+  auto view = std::views::transform(a, index_into(b));
+  if (choose)
+    opaque = view.begin();
+  ++*opaque; // expected-error {{operation requires a checked callable binding}}
 }
 
 void identity() {

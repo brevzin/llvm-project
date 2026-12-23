@@ -383,6 +383,7 @@ struct Contract : Effects {
     Detach
   } Adapt = None;
   unsigned Callable = 0;
+  QualType ProjectionArgument;
   SmallVector<Path, 1> Clears;
   const LifetimeOwnsAttr *Relocated = nullptr;
   TypeAliasTemplateDecl *RelocationSource = nullptr;
@@ -679,8 +680,19 @@ struct Contract : Effects {
     if (Trusted && take("yields")) {
       Adapt = Yield;
       RequiresBinding = true;
-      return Offset && !F->getNumParams() && take("(") && take("this") &&
-             take(")") && Text.empty();
+      if (!Offset || F->getNumParams() || !take("(") || !take("this"))
+        return false;
+      if (take(",")) {
+        auto *Name = &F->getASTContext().Idents.get(word());
+        auto Found = cast<CXXMethodDecl>(F)->getParent()->lookup(Name);
+        if (!Found.isSingleResult() || !take(word()))
+          return false;
+        auto *Alias = dyn_cast<TypeAliasDecl>(Found.front());
+        if (!Alias)
+          return false;
+        ProjectionArgument = Alias->getUnderlyingType();
+      }
+      return take(")") && Text.empty();
     }
     if (Trusted && (word() == "observes" || word() == "maps")) {
       Adapt = take("observes") ? Observe : Map;
@@ -1119,15 +1131,22 @@ struct Value {
     for (const auto &P : V.Anchors)
       if (!llvm::is_contained(Anchors, P))
         Anchors.push_back(P);
-    Pinned |= V.Pinned;
+    // Evidence for a deferred call must be present on *every* path.
+    // An opaque argument of the very same type has no capture bindings.
+    Pinned &= V.Pinned;
     for (const auto &P : V.Parents)
       if (!llvm::is_contained(Parents, P))
         Parents.push_back(P);
     for (const auto &C : V.Conflicts)
       if (!llvm::is_contained(Conflicts, C))
         Conflicts.push_back(C);
-    for (unsigned I = 0; I < Captures.size(); ++I)
-      Captures[I].merge(V.Captures[I]);
+    if (Callback != V.Callback || Captures.size() != V.Captures.size()) {
+      Callback = nullptr;
+      Captures.clear();
+    } else {
+      for (unsigned I = 0; I < Captures.size(); ++I)
+        Captures[I].merge(V.Captures[I]);
+    }
     if (!Dead.isValid())
       Dead = V.Dead;
   }
@@ -3332,6 +3351,15 @@ Value Checker::adapt(const Contract &C, ArrayRef<Value> Args,
                          : "expected a unary scalar projection");
     return {};
   }
+  // A by-value handle projection could silently invoke a converting
+  // constructor before entering the lambda. Require the actual argument
+  // type supplied by the adapter, not merely a compatible return type.
+  if (HandleMap &&
+      (C.ProjectionArgument.isNull() ||
+       !S.Context.hasSameUnqualifiedType(C.ProjectionArgument, P->getType()))) {
+    error(Loc, "unsupported conversion in deferred call");
+    return {};
+  }
   Value Input;
   if (C.Adapt != Contract::Yield) {
     auto *A = typedRegion(C.From.front().Projections);
@@ -3392,6 +3420,19 @@ Value Checker::adapt(const Contract &C, ArrayRef<Value> Args,
 Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
                      SourceLocation Loc, const CallExpr *Call,
                      const Value *Init) {
+  // A verified or trusted implementation is not a bound on its overrides.
+  if (auto *M = dyn_cast<CXXMethodDecl>(F);
+      M && M->isVirtual() && !M->hasAttr<FinalAttr>() &&
+      !M->getParent()->hasAttr<FinalAttr>()) {
+    auto *Access =
+        Call ? dyn_cast<MemberExpr>(Call->getCallee()->IgnoreParenImpCasts())
+             : nullptr;
+    if (!Access || Access->performsVirtualDispatch(S.getLangOpts())) {
+      error(Loc,
+            "virtual dispatch has no lifetime contract covering overrides");
+      return {};
+    }
+  }
   Contract Trusted;
   auto I = Specs.find(F->getCanonicalDecl());
   if (I == Specs.end() && !trustedContract(F, Trusted)) {

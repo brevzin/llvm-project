@@ -1544,6 +1544,27 @@ check its single instantiated unary body at dereference. The range constructor
 of `string_view` requires C++23. This does not check arbitrary pipes, custom
 patterns, or every operation on `subrange`.
 
+### Post-32 adversarial review
+
+Three failures reproduced in compile-only tests:
+
+* A projection taking a different handle by value could run an unchecked
+  converting constructor before the lambda. A scratch conversion cleared a
+  global vector while the checker inferred no effects. `yields` now checks
+  the selected parameter against the actual argument type supplied by the
+  adapter, rejecting the conversion rather than checking just the body.
+* Joining a known iterator with an opaque parameter of the same type could
+  index a missing capture array in one branch order. Keep evidence only if
+  present on both paths and reject invoking the unresolved projection. Test
+  both orders. An unknown capture is not an empty capture.
+* A trusted virtual implementation was being mistaken for a promise about
+  all overrides. Reject open dispatch, including calls with no visible
+  derived types. Qualified calls and final targets can use the direct contract.
+
+The probes also covered post-move cursors, returns through destroyed parents,
+references to by-value parameters, captured locals, iterator assignment and
+escaping tokens. These tests are not an exhaustive audit of trusted code.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)
@@ -1552,11 +1573,8 @@ region for the derived state. This is a design study, not an implementation
 of virtual contract checking.
 
 [Compile-only examples](place-sets-virtual.cpp) preserve the cases below.
-Assume nonempty vectors before taking borrows. Step 9 still accepts
-`trusted_base::read`: the checker trusts the statically selected declaration,
-but an unchecked override clears the vector. Until we can bound every possible
-target, a checked caller should reject dynamic dispatch rather than rely on
-the base body.
+`trusted_base::read` is now rejected at the call. Supporting it would require
+a bound on every override, not just a verified base body.
 
 **The contract of the virtual slot and that of the base implementation need
 not be the same.** An empty `Base::touch()` doesn't settle what an override
