@@ -7,7 +7,7 @@ mkdir -p "$HOME/tmp"
 d=$(mktemp -d "$HOME/tmp/place-programs.XXXXXXXX")
 trap 'rm -rf -- "$d"' EXIT
 cxx=(build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -Wall -Wextra -Werror)
-for tool in count uniq split borrowed lazy table; do
+for tool in count uniq split borrowed lazy table checked-table; do
     "${cxx[@]}" "examples/place-sets/$tool.cpp" \
         -Wl,-rpath,"$PWD/build/lib/$(build/bin/clang++ -dumpmachine)" -o "$d/$tool"
 done
@@ -16,6 +16,8 @@ done
 "$d/borrowed"
 "$d/lazy"
 "$d/table"
+"$d/checked-table"
+"${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_INVARIANT examples/place-sets/checked-table.cpp
 "${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_MOVE examples/place-sets/table.cpp
 "${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_LAZY examples/place-sets/lazy.cpp
 "${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_SPLIT examples/place-sets/split.cpp
@@ -65,4 +67,4 @@ void mixed_endpoints() {
     print_run(prev.cbegin(), line.cend(), 1); // expected-error {{cannot prove arguments belong to the same sequence}}
 }
 EOF
-printf 'count, uniq -c, eager and lazy split, borrowed ranges, table and lifetime diagnostics passed\n'
+printf 'count, uniq -c, eager and lazy split, borrowed ranges, tables and lifetime diagnostics passed\n'

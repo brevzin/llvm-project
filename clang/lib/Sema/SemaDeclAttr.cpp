@@ -7986,7 +7986,10 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
       Contract = Clause;
     }
     auto *FD = dyn_cast<FunctionDecl>(D);
-    if (!FD && !Contract.empty()) {
+    // Record-level storage relationships are resolved after the members
+    // and their ownership regions are known.
+    if (!FD && !Contract.empty() &&
+        !(isa<CXXRecordDecl>(D) && Contract.starts_with("stores ( "))) {
       S.Diag(AL.getLoc(), diag::err_place_set) << "a scope cannot specify lifetime effects";
       break;
     }

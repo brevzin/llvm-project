@@ -15,7 +15,7 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
 ```
 
 For the runtime checks and expected diagnostics, run `bash examples/place-sets/check.sh`.
-It also tests `count`, `uniq -c` and the two examples below.
+It also tests `count`, `uniq -c` and the three examples below.
 **The negative cases are compile-only.**
 
 ## What survives a move or a temporary pipeline?
@@ -26,13 +26,20 @@ It also tests `count`, `uniq -c` and the two examples below.
 - [table.cpp](table.cpp) stores views into another member of the same object.
   Moving the table transfers a `vector<char>` allocation. A `string` move
   need not preserve character addresses, even though both versions transfer
-  the vector of descriptors.
+  the vector of descriptors. Copying either table leaves the copied views
+  dependent on the **original** text. The free `parse` function, by contrast,
+  returns a table whose views depend only on its own freshly copied input.
+- [checked-table.cpp](checked-table.cpp) puts one storage invariant on the
+  class and rebuilds the index in its copy constructor and assignment operator.
+  The copies can outlive the original. Try `-Rlifetime-contract`: `operator[]`
+  returns `fields[i]` but infers `from(this.contents.elements)`.
 
-To see the failing cases, run these separately; both should fail:
+To see the failing cases, run these separately; all three should fail:
 
 ```sh
 build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -fsyntax-only -DBAD_LAZY examples/place-sets/lazy.cpp
 build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -fsyntax-only -DBAD_MOVE examples/place-sets/table.cpp
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -fsyntax-only -DBAD_INVARIANT examples/place-sets/checked-table.cpp
 ```
 
 ## Same loop, different dependencies

@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "SemaPlaceSets.h"
 #include "TypeLocBuilder.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
@@ -7156,6 +7157,10 @@ ReportOverrides(Sema &S, unsigned DiagID, const CXXMethodDecl *MD,
 void Sema::CheckCompletedCXXClass(Scope *S, CXXRecordDecl *Record) {
   if (!Record)
     return;
+
+  if (Record->hasAttr<LifetimeCheckedAttr>() && !Record->isInvalidDecl() &&
+      !Record->isDependentType())
+    checkPlaceSetInvariant(*this, Record);
 
   if (Record->isAbstract() && !Record->isInvalidDecl()) {
     AbstractUsageInfo Info(*this, Record);

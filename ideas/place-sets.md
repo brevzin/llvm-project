@@ -1656,6 +1656,37 @@ an extra move. The trusted forward-iterator `assign` slice requires audited
 scalar positions in one sequence, separate from the destination storage.
 The checker doesn't prove range bounds or contents.
 
+### Step 36: a checked representation invariant
+
+```cpp
+class [[clang::lifetime_checked(stores(fields.elements, contents.elements))]] Table {
+    std::vector<char> contents;
+    std::vector<std::string_view> fields;
+public:
+    std::string_view operator[](unsigned i) const { return fields[i]; }
+    // ...
+};
+```
+
+The getter infers `from(this.contents.elements)`. Returning a reference to
+one of the views would add `slot(this.fields.elements)`. The annotation
+restricts all the collection's loans at checked boundaries; it doesn't assert
+that a particular slot exists. Constructors have to establish the relationship.
+Checked calls have to prove it before using it, and definitions must restore
+it on every normal exit. An opaque reference can't be substituted for a
+verified representation.
+
+[checked-table.cpp](../examples/place-sets/checked-table.cpp) rebuilds the
+index on copy and assignment. Compare the plain table from Step 34: its
+memberwise copy could borrow the original, but that would contradict this
+class's getter. A populated memberwise copy is therefore rejected even before
+the original dies. An invalidating reparse also retires previously returned
+tokens.
+
+See the [design review](place-sets-invariants.md) for the exact limits, the
+distinction between a `stores` effect and an invariant, and the next test:
+iterators versus references across rehash.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //===----------------------------------------------------------------------===//
 
+#include "SemaPlaceSets.h"
 #include "clang/AST/Attr.h"
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/ExprCXX.h"
@@ -207,13 +208,18 @@ const LifetimeOwnsAttr *singleRegion(const CXXRecordDecl *D) {
   return Only;
 }
 
+const LifetimeCheckedAttr *invariant(const CXXRecordDecl *D) {
+  auto *A = D ? D->getAttr<LifetimeCheckedAttr>() : nullptr;
+  return A && !A->getContract().empty() ? A : nullptr;
+}
+
 // A product has distinct storage for each field, including fields with the
 // same type. Require a unique region per field for content-slot lookup.
 using Regions = SmallVector<RegionPath, 2>;
 Regions productRegions(QualType T) {
   auto *D = record(T);
-  if (!D || !D->isAggregate() || D->isUnion() || D->getNumBases() ||
-      region(T) || handle(T))
+  if (!D || (!D->isAggregate() && !invariant(D)) || D->isUnion() ||
+      D->getNumBases() || region(T) || handle(T))
     return {};
   Regions Paths;
   bool HasCollection = false;
@@ -230,6 +236,39 @@ Regions productRegions(QualType T) {
   if (!HasCollection)
     return {};
   return Paths;
+}
+
+// The first invariant relates one descriptor collection to the single
+// region of its sibling. Use the same paths for symbolic receivers and
+// concrete calls, regardless of declaration order.
+struct Invariant {
+  RegionPath Target, Source;
+};
+std::optional<Invariant> resolveInvariant(QualType T) {
+  const auto *A = invariant(record(T));
+  if (!A)
+    return std::nullopt;
+  auto Paths = productRegions(T);
+  if (Paths.size() != 2)
+    return std::nullopt;
+  if (!storedHandle(typedRegion(Paths[0])->getElement()))
+    std::swap(Paths[0], Paths[1]);
+  if (!typedRegion(Paths[1])->getElement()->isArithmeticType())
+    return std::nullopt;
+  SmallVector<StringRef, 10> Tokens;
+  A->getContract().split(Tokens, ' ', -1, false);
+  auto matches = [&](unsigned I, const RegionPath &R) {
+    auto *Field = cast<const FieldDecl *>(R.front());
+    return Field->getIdentifier() && Tokens[I] == Field->getName() &&
+           Tokens[I + 1] == "." &&
+           regionName(Tokens[I + 2]) ==
+               regionName(typedRegion(R)->getRegion()->getName());
+  };
+  if (Tokens.size() != 10 || Tokens[0] != "stores" || Tokens[1] != "(" ||
+      Tokens[5] != "," || Tokens[9] != ")" || !matches(2, Paths[0]) ||
+      !matches(6, Paths[1]))
+    return std::nullopt;
+  return Invariant{Paths[0], Paths[1]};
 }
 
 bool supportedElement(QualType T) {
@@ -283,12 +322,12 @@ bool hasEmptyTrustedContract(const FunctionDecl *F) {
              "trusted";
 }
 
-// A member call's receiver is argument zero. Constructors produce a value
-// rather than consuming an already-live receiver.
+// Primitive constructors produce a value. A checked invariant constructor
+// instead initializes its fields at a symbolic destination (argument zero).
 bool hasReceiver(const FunctionDecl *F) {
   auto *M = dyn_cast<CXXMethodDecl>(F);
   return M && M->isImplicitObjectMemberFunction() &&
-         !isa<CXXConstructorDecl>(M);
+         (!isa<CXXConstructorDecl>(M) || invariant(M->getParent()));
 }
 
 // The attribute parser preserved token boundaries. Resolve roots to parameter
@@ -331,6 +370,7 @@ struct Inference {
   bool ReturnsCallable = false;
   const LambdaExpr *ReturnedProjection = nullptr;
   Regions Fresh;
+  SmallVector<std::pair<Path, Path>, 0> Invariants;
   SmallVector<StoredRead, 0> Reads;
   SmallVector<Path, 0> Anchors;
   struct Requirement {
@@ -1263,6 +1303,9 @@ struct Contents {
   static constexpr unsigned Limit = 16;
   bool UnknownPrefix = true;
   bool Indexed = true;
+  // An invariant gives a known *source* for the entire incoming prefix,
+  // not an empty prefix. Reading it must not infer a clear or a writeback.
+  enum { None, Unchanged, MayRemain } Entry = None;
   std::vector<Value> Items;
   // A read can be the first mention of a pre-existing loan. Keep earlier
   // potential kills with the unknown prefix, including across back edges.
@@ -1270,7 +1313,7 @@ struct Contents {
 
   bool operator==(const Contents &C) const {
     return UnknownPrefix == C.UnknownPrefix && Indexed == C.Indexed &&
-           Items == C.Items && PriorKills == C.PriorKills;
+           Entry == C.Entry && Items == C.Items && PriorKills == C.PriorKills;
   }
   Value all() const {
     Value Result;
@@ -1285,6 +1328,8 @@ struct Contents {
     }
   }
   void add(const Value &V, bool Append) {
+    if (Entry == Unchanged)
+      Entry = MayRemain;
     if (Append && Indexed && Items.size() < Limit) {
       Items.push_back(V);
       return;
@@ -1302,8 +1347,11 @@ struct Contents {
         Items[I].merge(Other.Items[I]);
     } else {
       UnknownPrefix |= Other.UnknownPrefix;
-      add(Other.all(), false);
+      forgetOrder();
+      Items.front().merge(Other.all());
     }
+    if (Entry != Other.Entry)
+      Entry = MayRemain;
   }
   static std::optional<unsigned>
   selector(Contract::Position Index, const CallExpr *Call, ASTContext &Ctx) {
@@ -1410,12 +1458,15 @@ class Checker {
     CollectionKey Key;
     Path Target;
     std::optional<Contents> Exits;
+    std::optional<Path> RequiredSource;
   };
   SmallVector<Sink, 0> Sinks;
   void trackContents(CollectionRoot Root, QualType T,
                      std::optional<unsigned> Input = std::nullopt);
   void trackRegions(CollectionRoot Root, ArrayRef<RegionPath> Paths,
                     std::optional<unsigned> Input = std::nullopt);
+  void checkInvariant(const Value &Storage, const Value &Source,
+                      SourceLocation Loc);
   void checkStores(SourceLocation Loc, bool Returning);
   void checkOwnerResult(const Expr *E, SourceLocation Loc);
   void finishStores(SourceLocation Loc);
@@ -1967,7 +2018,12 @@ public:
                 "unsupported constructor initializer");
           return;
         }
-        statement(Init->getInit());
+        if (hasReceiver(Ctor)) {
+          Value Field = Inputs.front().project(Projection(Init->getMember()));
+          eval(Init->getInit(), &Field);
+          expire(nullptr, Init->getSourceLocation());
+        } else
+          statement(Init->getInit());
       }
     } else if (Ctor) {
       // Constructor initializers execute outside the CompoundStmt. The new
@@ -2698,6 +2754,27 @@ void Checker::trackContents(CollectionRoot Root, QualType T,
   auto *D = record(T);
   if (!D)
     return;
+  if (Input && invariant(D)) {
+    auto Link = resolveInvariant(T);
+    if (!Link || !Spec.Infer) {
+      error(Function->getLocation(),
+            "storage invariants require a checked definition");
+      return;
+    }
+    trackRegions(Root, {Link->Target}, Input);
+    auto &Sink = Sinks.back();
+    Sink.RequiredSource = Path{*Input, false, Link->Source};
+    // Constructors establish the relationship from scratch. Otherwise
+    // assume it at entry only because every caller must prove it.
+    if (!(*Input == 0 && isa<CXXConstructorDecl>(Function))) {
+      Spec.Infer->Invariants.emplace_back(Sink.Target, *Sink.RequiredSource);
+      auto &Data = Memory.Collections.at(Sink.Key);
+      Data.UnknownPrefix = false;
+      Data.add(bind(*Sink.RequiredSource, Inputs), false);
+      Data.Entry = Contents::Unchanged;
+    }
+    return;
+  }
   for (auto *A : D->specific_attrs<LifetimeOwnsAttr>())
     trackRegions(Root, {RegionPath{A}}, Input);
 }
@@ -2714,6 +2791,27 @@ void Checker::trackRegions(CollectionRoot Root, ArrayRef<RegionPath> Paths,
   }
 }
 
+void Checker::checkInvariant(const Value &Storage, const Value &Source,
+                             SourceLocation Loc) {
+  auto *Data = contents(Storage, Loc);
+  if (!Data)
+    return;
+  if (Data->UnknownPrefix || Source.Sources.size() != 1) {
+    error(Loc, "cannot establish storage invariant");
+    return;
+  }
+  for (const auto &Item : Data->Items) {
+    if (Item.Dead.isValid() || Item.Sources != Source.Sources ||
+        !Item.Anchors.empty() || !Item.Parents.empty() || Item.Pinned) {
+      error(Loc, "stored borrow violates the storage invariant");
+      if (Item.Dead.isValid())
+        S.Diag(Item.Dead, diag::note_place_set) << "borrow invalidated here";
+      return;
+    }
+    use(Item, Loc);
+  }
+}
+
 // Only dependencies still present on a normal exit escape. A may-store
 // accumulates across exits, whereas forgetting the entry contents requires
 // a proven clear on every exit.
@@ -2722,6 +2820,12 @@ void Checker::checkStores(SourceLocation Loc, bool Returning) {
     if (Sink.Target.Param == Path::Result && !Returning)
       continue;
     const auto &Data = Memory.Collections.at(Sink.Key);
+    if (Sink.RequiredSource) {
+      checkInvariant(bind(Sink.Target, Inputs),
+                     bind(*Sink.RequiredSource, Inputs), Loc);
+      if (Failed)
+        return;
+    }
     if (Sink.Target.Param == Path::Result && Data.UnknownPrefix) {
       error(Loc, "unknown borrowed elements in returned owner");
       return;
@@ -2761,10 +2865,11 @@ void Checker::checkStores(SourceLocation Loc, bool Returning) {
 
 void Checker::finishStores(SourceLocation Loc) {
   for (const auto &Sink : Sinks) {
-    if (!Sink.Exits)
+    if (!Sink.Exits || Sink.Exits->Entry == Contents::Unchanged)
       continue;
     const Contents &Data = *Sink.Exits;
-    if (!Data.UnknownPrefix && Sink.Target.Param != Path::Result)
+    if (!Data.UnknownPrefix && Data.Entry == Contents::None &&
+        Sink.Target.Param != Path::Result)
       Spec.Clears.push_back(Sink.Target);
     for (const auto &Item : Data.Items) {
       if (Item.Sources.empty())
@@ -3603,6 +3708,11 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "recursive or invalid inferred lifetime contract");
       return {};
     }
+    for (const auto &[Target, Source] : C.Infer->Invariants) {
+      checkInvariant(bind(Target, Args), bind(Source, Args), Loc);
+      if (Failed)
+        return {};
+    }
     ArrayRef<Value> Env;
     if (auto *P = C.Infer->Callable)
       Env = Args[hasReceiver(F) + P->getFunctionScopeIndex()].Captures;
@@ -3701,6 +3811,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     for (const auto &Item : From->Items)
       use(Item, Loc);
     *To = *From;
+    To->Entry = Contents::None; // These are new slots, not an entry prefix.
   }
   if (Init && C.InitiallyEmpty &&
       storedHandle(C.InitiallyEmpty->getElement())) {
@@ -3770,7 +3881,9 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   Value Result;
   for (const Path &P : C.From) {
     Value V = bindResult(P, Args, F->getReturnType());
-    if (F->getReturnType()->isReferenceType() &&
+    // Primitive accessors name the slot. Inferred results already separate
+    // the descriptor's anchor from the (possibly typed) payload region.
+    if (!C.Infer && F->getReturnType()->isReferenceType() &&
         storedHandle(F->getReturnType()) && typedRegion(P.Projections)) {
       Value Loan =
           C.Construct
@@ -4016,7 +4129,8 @@ bool Checker::supportedObject(QualType T) const {
   if (supportedElement(T) && canDestroy(T))
     return true;
   const auto *D = T->getAsCXXRecordDecl();
-  if (!D || !D->hasDefinition() || D->isUnion() || !D->isAggregate() ||
+  if (!D || !D->hasDefinition() || D->isUnion() ||
+      (!D->isAggregate() && !invariant(D->getDefinition())) ||
       D->getNumBases() || !canDestroy(T))
     return false;
   for (auto *F : D->fields())
@@ -4037,6 +4151,12 @@ bool Checker::declareOwners(const VarDecl *V) {
 // Run the selected member constructors in order. A move can redirect (or
 // kill) a loan in a sibling, whereas a copy preserves its original target.
 void Checker::initProduct(const Value &Local, const Expr *Init) {
+  auto Link = resolveInvariant(Init->getType());
+  llvm::scope_exit Finish([&] {
+    if (!Failed && Link)
+      checkInvariant(Local.project(Link->Target), Local.project(Link->Source),
+                     Init->getExprLoc());
+  });
   Init = Init->IgnoreParens();
   if (auto *Clean = dyn_cast<ExprWithCleanups>(Init))
     Init = Clean->getSubExpr();
@@ -4062,7 +4182,18 @@ void Checker::initProduct(const Value &Local, const Expr *Init) {
   }
   auto *Build = dyn_cast<CXXConstructExpr>(Init);
   auto *Ctor = Build ? Build->getConstructor() : nullptr;
-  if (!Ctor || !Ctor->isImplicit() ||
+  if (Ctor && !Ctor->isDefaulted() && invariant(D)) {
+    unsigned Before = Mutations;
+    SmallVector<Value, 4> Args{Local};
+    for (auto *A : Build->arguments())
+      Args.push_back(eval(A));
+    if (Mutations != Before)
+      unsupported(Build);
+    else if (!Failed)
+      apply(Ctor, Args, Build->getExprLoc());
+    return;
+  }
+  if (!Ctor || !Ctor->isDefaulted() ||
       Ctor->getNumCtorInitializers() !=
           std::distance(D->field_begin(), D->field_end())) {
     unsupported(Init);
@@ -4411,6 +4542,13 @@ bool Checker::statement(const Stmt *St) {
 
 } // namespace
 
+void clang::checkPlaceSetInvariant(Sema &S, const CXXRecordDecl *Record) {
+  if (auto *A = invariant(Record))
+    if (!resolveInvariant(S.Context.getCanonicalTagType(Record)))
+      S.Diag(A->getLocation(), diag::err_place_set)
+          << "invalid storage invariant";
+}
+
 void Sema::CheckPlaceSetFunctions() {
   Contracts Specs;
   for (const auto *F : PlaceSetFunctions) {
@@ -4453,6 +4591,8 @@ void Sema::CheckPlaceSetFunctions() {
     bool Lazy =
         A && A->getContract().trim() == "infer" && F->isTemplateInstantiation();
     auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
+    if (Ctor && Ctor->isDefaulted() && invariant(Ctor->getParent()))
+      continue; // Check the compiler-selected field operations at construction.
     if (Redeclared ||
         (External && llvm::any_of(F->redecls(),
                                   [F](const FunctionDecl *D) {
@@ -4462,7 +4602,8 @@ void Sema::CheckPlaceSetFunctions() {
                                   })) ||
         F->isVariadic() ||
         (Ctor && !handle(Ctor->getFunctionObjectParameterType()) &&
-         !scalarRecord(Ctor->getFunctionObjectParameterType())) ||
+         !scalarRecord(Ctor->getFunctionObjectParameterType()) &&
+         !invariant(Ctor->getParent())) ||
         (isa<CXXMethodDecl>(F) && cast<CXXMethodDecl>(F)->isVirtual())) {
       if (!Lazy)
         Diag(Loc, diag::err_place_set) << "unsupported checked declaration";
@@ -4528,7 +4669,8 @@ void Sema::CheckPlaceSetFunctions() {
            !(C.Infer && (C.Infer->ReturnsCallable || !C.Infer->Fresh.empty() ||
                          stateless(T)))) ||
           (T->isReferenceType() && !SelfRef && !(C.Infer && storedHandle(T)) &&
-           !supportedElement(T.getNonReferenceType())) ||
+           !supportedElement(T.getNonReferenceType()) &&
+           !invariant(record(T))) ||
           (!C.Infer && Borrow != !C.From.empty())) {
         if (!Lazy)
           Diag(Loc, diag::err_place_set)
