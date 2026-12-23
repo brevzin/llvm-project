@@ -21,9 +21,15 @@ void index_row(std::vector<std::string_view>& fields, std::string_view row) {
     }
 }
 
+Table<std::vector<char>> parse(std::string_view input) {
+    Table<std::vector<char>> t;
+    t.contents.assign(input.begin(), input.end());
+    index_row(t.fields, {t.contents.data(), t.contents.size()});
+    return t;
+}
+
 int main() {
-    Table<std::vector<char>> a{{'r', 'e', 'd', ',', 'b', 'l', 'u', 'e'}, {}};
-    index_row(a.fields, {a.contents.data(), a.contents.size()});
+    auto a = parse(std::string("red,blue"));
     auto copy = a;
     copy.contents.clear(); // The copied views still borrow a's characters.
     auto b = std::move(a);

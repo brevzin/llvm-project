@@ -207,6 +207,31 @@ const LifetimeOwnsAttr *singleRegion(const CXXRecordDecl *D) {
   return Only;
 }
 
+// A product has distinct storage for each field, including fields with the
+// same type. Require a unique region per field for content-slot lookup.
+using Regions = SmallVector<RegionPath, 2>;
+Regions productRegions(QualType T) {
+  auto *D = record(T);
+  if (!D || !D->isAggregate() || D->isUnion() || D->getNumBases() ||
+      region(T) || handle(T))
+    return {};
+  Regions Paths;
+  bool HasCollection = false;
+  for (auto *Field : D->fields()) {
+    auto *Owner = record(Field->getType());
+    if (!Owner || Field->getType()->isReferenceType())
+      return {};
+    auto *A = singleRegion(Owner);
+    if (!A)
+      return {};
+    Paths.push_back({Field, A});
+    HasCollection |= storedHandle(A->getElement());
+  }
+  if (!HasCollection)
+    return {};
+  return Paths;
+}
+
 bool supportedElement(QualType T) {
   return T->isArithmeticType() || region(T) || scalarRecord(T);
 }
@@ -305,7 +330,7 @@ struct Inference {
   bool OnDemand = false;
   bool ReturnsCallable = false;
   const LambdaExpr *ReturnedProjection = nullptr;
-  const LifetimeOwnsAttr *OwnerResult = nullptr;
+  Regions Fresh;
   SmallVector<StoredRead, 0> Reads;
   SmallVector<Path, 0> Anchors;
   struct Requirement {
@@ -457,13 +482,16 @@ struct Contract : Effects {
     }
     if (!Infer)
       Infer.emplace();
-    // Model a fresh owner with one typed allocation, distinct from every
-    // input. The return expression must also prove how it gets there.
+    // The return expression must prove how each result region gets there.
     QualType R = F->getReturnType();
-    if (!hasReceiver(F) && !R->isReferenceType() && region(R)) {
-      auto *A = singleRegion(record(R));
-      if (A && A->getLayout() && A->getPackIndex() < 0)
-        Infer->OwnerResult = A;
+    if (!hasReceiver(F) && !R->isReferenceType() && R->isRecordType()) {
+      if (region(R)) {
+        auto *A = singleRegion(record(R));
+        if (A && A->getLayout() && A->getPackIndex() < 0)
+          Infer->Fresh.push_back({A});
+      } else {
+        Infer->Fresh = productRegions(R);
+      }
     }
     return true;
   }
@@ -1386,6 +1414,8 @@ class Checker {
   SmallVector<Sink, 0> Sinks;
   void trackContents(CollectionRoot Root, QualType T,
                      std::optional<unsigned> Input = std::nullopt);
+  void trackRegions(CollectionRoot Root, ArrayRef<RegionPath> Paths,
+                    std::optional<unsigned> Input = std::nullopt);
   void checkStores(SourceLocation Loc, bool Returning);
   void checkOwnerResult(const Expr *E, SourceLocation Loc);
   void finishStores(SourceLocation Loc);
@@ -1864,6 +1894,7 @@ class Checker {
     if (!(Slots.at({P, nullptr}) == bind(Source, Inputs)))
       error(Loc, "writeback does not establish the declared origin");
   }
+  void initProduct(const Value &Local, const Expr *Init);
   bool declareOwners(const VarDecl *V);
   bool declareAggregate(const VarDecl *V);
   void declare(const VarDecl *V);
@@ -1913,10 +1944,10 @@ public:
       if (P->getType()->isReferenceType())
         trackContents(P, P->getType(), Inputs.size() - 1);
     }
-    if (Spec.Infer && Spec.Infer->OwnerResult)
-      trackContents(nullptr, Function->getReturnType(), Path::Result);
-    if (Spec.Infer)
+    if (Spec.Infer) {
+      trackRegions(nullptr, Spec.Infer->Fresh, Path::Result);
       trackStorage();
+    }
     if (Spec.Infer && Spec.Infer->Callable) {
       Value Closure;
       for (auto *V : Spec.Infer->Captures) {
@@ -2064,8 +2095,8 @@ void Checker::reportContract() const {
   }
   for (const auto &P : Spec.Clears)
     clause("clears", P);
-  if (Spec.Infer->OwnerResult)
-    clause("fresh", Path{Path::Result, false, {Spec.Infer->OwnerResult}});
+  for (const auto &R : Spec.Infer->Fresh)
+    clause("fresh", Path{Path::Result, false, R});
   for (const auto &Store : Spec.Stores)
     for (const auto &From : Store.Sources)
       clause("stores", Store.Target, &From);
@@ -2191,9 +2222,11 @@ Value Checker::eval(const Expr *E, const Value *Init) {
   if (auto *M = dyn_cast<MaterializeTemporaryExpr>(E)) {
     auto *Root = dyn_cast_or_null<VarDecl>(M->getExtendingDecl());
     Value Temp(Place{Root, M});
+    CollectionRoot Key = Root ? CollectionRoot(Root) : CollectionRoot(M);
     if (region(M->getType()))
-      trackContents(Root ? CollectionRoot(Root) : CollectionRoot(M),
-                    M->getType());
+      trackContents(Key, M->getType());
+    else if (M->getType()->isRecordType())
+      trackRegions(Key, productRegions(M->getType()));
     Value V = eval(M->getSubExpr(), &Temp);
     if (handle(M->getType()) || V.Callback || V.Partial)
       return V;
@@ -2665,13 +2698,19 @@ void Checker::trackContents(CollectionRoot Root, QualType T,
   auto *D = record(T);
   if (!D)
     return;
-  for (auto *A : D->specific_attrs<LifetimeOwnsAttr>()) {
-    if (!storedHandle(A->getElement()))
+  for (auto *A : D->specific_attrs<LifetimeOwnsAttr>())
+    trackRegions(Root, {RegionPath{A}}, Input);
+}
+
+void Checker::trackRegions(CollectionRoot Root, ArrayRef<RegionPath> Paths,
+                           std::optional<unsigned> Input) {
+  for (const auto &R : Paths) {
+    if (!storedHandle(typedRegion(R)->getElement()))
       continue;
-    CollectionKey Key{Root, A};
+    CollectionKey Key{Root, R.front()};
     Memory.Collections.try_emplace(Key);
     if (Input)
-      Sinks.push_back({Key, Path{*Input, false, {A}}});
+      Sinks.push_back({Key, Path{*Input, false, R}});
   }
 }
 
@@ -2697,6 +2736,9 @@ void Checker::checkStores(SourceLocation Loc, bool Returning) {
         return;
       }
       for (const Place &P : Item.Sources) {
+        if (Sink.Target.Param == Path::Result && P.sameRoot(Place{}) &&
+            !P.Any && llvm::is_contained(Spec.Infer->Fresh, P.Path))
+          continue;
         if (!P.external() && !isa_and_nonnull<StringLiteral>(P.Temporary)) {
           error(Loc, "stored borrow escapes its source");
           return;
@@ -2731,8 +2773,12 @@ void Checker::finishStores(SourceLocation Loc) {
       // reconstruct the order in which writes reached their common owner.
       Contract::Store Effect{
           Sink.Target, {}, Data.Indexed && Sinks.size() == 1};
-      for (const auto &P : Item.Sources)
-        Effect.Sources.push_back(inputPath(P, Loc));
+      for (const auto &P : Item.Sources) {
+        if (P.sameRoot(Place{}))
+          Effect.Sources.push_back({Path::Result, false, P.Path});
+        else
+          Effect.Sources.push_back(inputPath(P, Loc));
+      }
       Spec.Stores.push_back(std::move(Effect));
     }
   }
@@ -2836,6 +2882,17 @@ void Checker::checkOwnerResult(const Expr *E, SourceLocation Loc) {
     R = Clean->getSubExpr();
   if (auto *Temp = dyn_cast<CXXBindTemporaryExpr>(R))
     R = Temp->getSubExpr();
+  Value Result(Place{});
+  if (!region(Function->getReturnType())) {
+    if (!supportedObject(Function->getReturnType())) {
+      unsupported(E);
+      return;
+    }
+    // Analyze the actual non-elided construction. NRVO is not an
+    // alternative proof of safety for views of the local's inline storage.
+    initProduct(Result, R);
+    return;
+  }
   if (auto *Init = dyn_cast<CXXConstructExpr>(R)) {
     auto *Ctor = Init->getConstructor();
     Contract C;
@@ -2859,7 +2916,6 @@ void Checker::checkOwnerResult(const Expr *E, SourceLocation Loc) {
     error(Loc, "unsupported owner return expression");
     return;
   }
-  Value Result(Place{});
   eval(E, &Result);
 }
 
@@ -3655,20 +3711,22 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     if (auto *Data = contents(bind(P, Args), Loc))
       *Data = Contents{false};
   }
-  if (C.Infer && C.Infer->OwnerResult && Init &&
-      storedHandle(C.Infer->OwnerResult->getElement())) {
-    auto *Data = contents(Init->project(Projection(C.Infer->OwnerResult)), Loc);
-    if (!Data)
-      return {};
-    *Data = Contents{false};
-  }
+  if (C.Infer && Init)
+    for (const auto &R : C.Infer->Fresh)
+      if (storedHandle(typedRegion(R)->getElement())) {
+        auto *Data = contents(Init->project(R), Loc);
+        if (!Data)
+          return {};
+        *Data = Contents{false};
+      }
   for (const auto &Store : C.Stores) {
     bool ToResult = Store.Target.Param == Path::Result;
     if (ToResult && !Init)
       continue;
     Value Loan;
     for (const auto &From : Store.Sources)
-      Loan.merge(bind(From, Args));
+      Loan.merge(From.Param == Path::Result ? Init->project(From.Projections)
+                                            : bind(From, Args));
     if (Loan.Sources.empty()) {
       error(Loc, "cannot establish stored borrow origin");
       return {};
@@ -3967,55 +4025,59 @@ bool Checker::supportedObject(QualType T) const {
   return true;
 }
 
+bool Checker::declareOwners(const VarDecl *V) {
+  auto Paths = productRegions(V->getType());
+  if (Paths.empty() || !V->hasInit() || !supportedObject(V->getType()))
+    return false;
+  trackRegions(V, Paths);
+  initProduct(Value(Place{V}), V->getInit());
+  return true;
+}
+
 // Run the selected member constructors in order. A move can redirect (or
 // kill) a loan in a sibling, whereas a copy preserves its original target.
-bool Checker::declareOwners(const VarDecl *V) {
-  QualType T = V->getType();
-  auto *D = record(T);
-  if (!D || !D->isAggregate() || D->isUnion() || D->getNumBases() ||
-      region(T) || handle(T) || !V->hasInit())
-    return false;
-  SmallVector<const FieldDecl *, 2> Collections;
-  for (auto *Field : D->fields()) {
-    auto *Owner = record(Field->getType());
-    if (!Owner || Field->getType()->isReferenceType())
-      return false;
-    auto *Region = singleRegion(Owner);
-    if (!Region)
-      return false;
-    if (storedHandle(Region->getElement()))
-      Collections.push_back(Field);
-  }
-  if (Collections.empty() || !supportedObject(T))
-    return false;
-  for (auto *Field : Collections)
-    Memory.Collections.try_emplace(CollectionKey{V, Field});
-
-  Value Local(Place{V});
-  const Expr *Init = V->getInit()->IgnoreParens();
+void Checker::initProduct(const Value &Local, const Expr *Init) {
+  Init = Init->IgnoreParens();
   if (auto *Clean = dyn_cast<ExprWithCleanups>(Init))
     Init = Clean->getSubExpr();
+  if (auto *Temp = dyn_cast<CXXBindTemporaryExpr>(Init))
+    Init = Temp->getSubExpr();
+  if (isa<CallExpr>(Init) && Init->isPRValue()) {
+    eval(Init, &Local);
+    return;
+  }
+  auto *D = record(Init->getType());
   if (auto *List = dyn_cast<InitListExpr>(Init)) {
     if (List->getNumInits() !=
         std::distance(D->field_begin(), D->field_end())) {
       unsupported(List);
-      return true;
+      return;
     }
     unsigned I = 0;
     for (auto *Field : D->fields()) {
       Value Site = Local.project(Projection(Field));
       eval(List->getInit(I++), &Site);
     }
-    return true;
+    return;
   }
   auto *Build = dyn_cast<CXXConstructExpr>(Init);
   auto *Ctor = Build ? Build->getConstructor() : nullptr;
-  if (!Ctor || !Ctor->isImplicit() || !Ctor->isCopyOrMoveConstructor() ||
-      Build->getNumArgs() != 1 ||
+  if (!Ctor || !Ctor->isImplicit() ||
       Ctor->getNumCtorInitializers() !=
           std::distance(D->field_begin(), D->field_end())) {
     unsupported(Init);
-    return true;
+    return;
+  }
+  if (Ctor->isDefaultConstructor() && !Build->getNumArgs()) {
+    for (auto *Member : Ctor->inits()) {
+      Value Site = Local.project(Projection(Member->getMember()));
+      eval(Member->getInit(), &Site);
+    }
+    return;
+  }
+  if (!Ctor->isCopyOrMoveConstructor() || Build->getNumArgs() != 1) {
+    unsupported(Init);
+    return;
   }
   const Expr *Arg = Build->getArg(0)->IgnoreParenImpCasts();
   if (auto *Adapter = dyn_cast<CallExpr>(Arg);
@@ -4036,7 +4098,6 @@ bool Checker::declareOwners(const VarDecl *V) {
     if (Failed)
       break;
   }
-  return true;
 }
 
 // A local product of borrows has no single origin. Copy the actual loans,
@@ -4239,7 +4300,7 @@ bool Checker::statement(const Stmt *St) {
         return false;
       }
       eval(Copy);
-    } else if (Spec.Infer && Spec.Infer->OwnerResult) {
+    } else if (Spec.Infer && !Spec.Infer->Fresh.empty()) {
       checkOwnerResult(R->getRetValue(), R->getReturnLoc());
     } else if (handle(T) && T->isReferenceType() &&
                !(Spec.Infer && storedHandle(T))) {
@@ -4464,7 +4525,7 @@ void Sema::CheckPlaceSetFunctions() {
       if (F->isDependentContext() || (C.namesHandleSlot(F) && !SelfRef) ||
           (handle(T) && !supportedHandle(T)) ||
           (!T->isVoidType() && !T->isArithmeticType() && !Borrow &&
-           !(C.Infer && (C.Infer->ReturnsCallable || C.Infer->OwnerResult ||
+           !(C.Infer && (C.Infer->ReturnsCallable || !C.Infer->Fresh.empty() ||
                          stateless(T)))) ||
           (T->isReferenceType() && !SelfRef && !(C.Infer && storedHandle(T)) &&
            !supportedElement(T.getNonReferenceType())) ||

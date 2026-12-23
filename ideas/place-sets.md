@@ -1632,6 +1632,30 @@ not assumed empty. The libc++ boundary covers `string`, and default-allocator
 vectors of arithmetic elements or `string_view`. This is not deep copying
 or a proof about arbitrary element copy constructors.
 
+### Step 35: the returned object is also a borrow source
+
+The free `parse` in [table.cpp](../examples/place-sets/table.cpp) now accepts
+`string_view`, assigns its characters into a local table, indexes the local
+copy, and returns the table. The summary is:
+
+```text
+fresh(result.contents.elements), fresh(result.fields.elements),
+stores(result.fields.elements, result.contents.elements)
+```
+
+The right-hand `result` is essential. At the call, substitute the actual
+return destination for **both** occurrences. Two calls produce independent
+tables. A temporary input can die immediately. A temporary table keeps its
+tokens alive only until the end of the full-expression. Mixed results may
+also have descriptors that still borrow an argument.
+
+For a named local, check the actual non-elided special members, even when
+NRVO is available. A table returning views of its own `string` fails that
+check. Direct prvalue forwarding populates the caller's destination without
+an extra move. The trusted forward-iterator `assign` slice requires audited
+scalar positions in one sequence, separate from the destination storage.
+The checker doesn't prove range bounds or contents.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

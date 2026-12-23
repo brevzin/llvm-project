@@ -342,6 +342,10 @@ public:
       __enable_if_t<__has_forward_iterator_category<_ForwardIterator>::value &&
                         is_constructible<value_type, typename iterator_traits<_ForwardIterator>::reference>::value,
                     int> = 0>
+  _LIBCPP_VECTOR_SCALAR_OPERATION _LIBCPP_LIFETIME_WHEN(__lifetime_position<_ForwardIterator>::scalar)
+  _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__first, __last),
+                           __disjoint__(__origin__(__first), this.__elements__),
+                           __invalidates__(this.__elements__))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI void assign(_ForwardIterator __first, _ForwardIterator __last) {
     __assign_with_size<_ClassicAlgPolicy>(__first, __last, std::distance(__first, __last));
   }

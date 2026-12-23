@@ -16,6 +16,50 @@ struct Table {
   Views fields;
 };
 
+using Row = Table<std::vector<char>>;
+Row parse(std::string_view input) {
+  Row t;
+  t.text.assign(input.begin(), input.end());
+  t.fields.push_back(std::string_view(t.text.data(), t.text.size()));
+  return t;
+}
+Row relay(std::string_view input) { return parse(input); }
+char owned() {
+  auto t = relay(std::string("red"));
+  auto b = std::move(t);
+  return b.fields[0][0];
+}
+char expired_owner() {
+  auto t = parse("red");
+  t.text.clear(); // expected-note {{borrow invalidated here}}
+  return t.fields[0][0]; // expected-error {{use of invalidated borrow}}
+}
+char expired_temporary() {
+  auto word = parse("red").fields[0]; // expected-note {{borrow invalidated here}}
+  return word[0]; // expected-error {{use of invalidated borrow}}
+}
+char immediate() { return parse("red").fields[0][0]; }
+Table<std::string> depends_on_nrvo() {
+  Table<std::string> a{"abc", {}};
+  a.fields.push_back(a.text);
+  return a; // expected-error {{stored borrow escapes its source}}
+}
+Row mixed(std::string_view input) {
+  Row t{{'x'}, {}};
+  t.fields.push_back(std::string_view(t.text.data(), t.text.size()));
+  t.fields.push_back(input);
+  return t;
+}
+char two_sources() {
+  auto t = mixed(std::string("external")); // expected-note {{borrow invalidated here}}
+  char good = t.fields[0][0];
+  return good + t.fields[1][0]; // expected-error {{use of invalidated borrow}}
+}
+void self_assign() {
+  std::vector<char> v{'x'};
+  v.assign(v.begin(), v.end()); // expected-error {{cannot prove arguments are disjoint}}
+}
+
 char copy() {
   Table<std::vector<char>> a{{'x'}, {}};
   a.fields.push_back(std::string_view(a.text.data(), a.text.size()));

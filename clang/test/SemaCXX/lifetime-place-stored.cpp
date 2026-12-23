@@ -3,6 +3,8 @@
 // RUN: %clang_cc1 -std=c++26 -fsyntax-only -Rlifetime-contract -verify=expected,inspect -verify-ignore-unexpected=remark %s
 
 struct [[clang::owns(values, int, disjoint)]] Source {
+  [[clang::lifetime_checked(trusted)]] Source();
+  [[clang::lifetime_checked(trusted, transfers(s.values, this.values))]] Source(Source &&s);
   [[clang::lifetime_checked(trusted, destroys(this.values))]] void reset();
 };
 struct [[clang::lifetime_handle]] View {
@@ -25,10 +27,24 @@ struct [[clang::owns(entries, View, disjoint)]] List {
 };
 
 struct Bundle { List left, right; };
+struct Index { Source data; List links; };
 template<class T>
 [[clang::lifetime_checked(trusted, from(t))]] T&& take(T& t);
 
 namespace [[clang::lifetime_checked]] app {
+Index create() { // inspect-remark {{fresh(result.data.values), fresh(result.links.entries), stores(result.links.entries, result.data.values)}}
+  Index i;
+  i.links.append(i.data);
+  return i;
+}
+Index forward() { return create(); } // inspect-remark {{stores(result.links.entries, result.data.values)}}
+void returned() {
+  auto x = forward();
+  auto y = create();
+  x.data.reset(); // expected-note {{borrow invalidated here}}
+  ++y.links.read().get();
+  ++x.links.read().get(); // expected-error {{use of invalidated borrow}}
+}
 void copy_bundle() {
   Source a, b;
   Bundle p{{}, {}};
