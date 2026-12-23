@@ -1,0 +1,60 @@
+// Copyright Jump Trading LLC
+// UNSUPPORTED: c++03, c++11, c++14, c++17
+
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#if __has_cpp_attribute(_Clang::__owns__)
+namespace [[clang::lifetime_checked]] app {
+using Views = std::vector<std::string_view>;
+
+template<class Storage>
+struct Table {
+  Storage text;
+  Views fields;
+};
+
+char transfer() {
+  Table<std::vector<char>> a{{'x'}, {}};
+  a.fields.push_back(std::string_view(a.text.data(), a.text.size()));
+  auto& field = a.fields[0];
+  auto b = std::move(a);
+  auto c = std::move(b);
+  a.text.clear();
+  b.text.clear();
+  return c.fields[0][0] + field[0];
+}
+
+char release() {
+  Table<std::vector<char>> a{{'x'}, {}};
+  a.fields.push_back(std::string_view(a.text.data(), a.text.size()));
+  auto b = std::move(a);
+  b.text.clear(); // expected-note {{borrow invalidated here}}
+  return b.fields[0][0]; // expected-error {{use of invalidated borrow}}
+}
+
+char may_be_inline() {
+  Table<std::string> a{"abc", {}};
+  a.fields.push_back(a.text);
+  a.fields.push_back("external");
+  auto b = std::move(a); // expected-note {{borrow invalidated here}}
+  char ok = b.fields[1][0];
+  return ok + b.fields[0][0]; // expected-error {{use of invalidated borrow}}
+}
+
+struct Reversed {
+  Views fields;
+  std::string text;
+};
+char reversed() {
+  Reversed a{{}, "abc"};
+  a.fields.push_back(a.text);
+  auto b = std::move(a); // expected-note {{borrow invalidated here}}
+  return b.fields[0][0]; // expected-error {{use of invalidated borrow}}
+}
+} // namespace app
+#else
+// expected-no-diagnostics
+#endif

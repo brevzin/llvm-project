@@ -23,7 +23,21 @@ struct [[clang::owns(entries, View, disjoint)]] List {
   [[clang::lifetime_checked(trusted, clears(this.entries))]] void clear();
 };
 
+struct Bundle { List left, right; };
+template<class T>
+[[clang::lifetime_checked(trusted, from(t))]] T&& take(T& t);
+
 namespace [[clang::lifetime_checked]] app {
+void independent_fields() {
+  Source a, b;
+  Bundle p{{}, {}};
+  p.left.append(a);
+  p.right.append(b);
+  Bundle q = take(p);
+  a.reset(); // expected-note {{borrow invalidated here}}
+  ++q.right.read().get();
+  ++q.left.read().get(); // expected-error {{use of invalidated borrow}}
+}
 void source_dies() {
   Source s;
   List list;

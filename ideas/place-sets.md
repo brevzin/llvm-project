@@ -1565,6 +1565,56 @@ The probes also covered post-move cursors, returns through destroyed parents,
 references to by-value parameters, captured locals, iterator assignment and
 escaping tokens. These tests are not an exhaustive audit of trusted code.
 
+### Step 33: moving a table with views into itself
+
+```cpp
+template<class Storage>
+struct Table {
+    Storage contents;
+    std::vector<std::string_view> fields;
+};
+```
+
+[table.cpp](../examples/place-sets/table.cpp) indexes one comma-separated
+row (no quoting or escaping). The unannotated indexing loop infers
+`stores(fields.elements, origin(row))`, just as if `fields` were an
+independent local. At the call, both the collection and the characters
+are fields of the same object.
+
+```cpp
+Table<std::vector<char>> a{{'x', ',', 'y'}, {}};
+index_row(a.fields, {a.contents.data(), a.contents.size()});
+auto b = std::move(a);
+a.contents.clear();
+char good = b.fields[1][0];
+b.contents.clear();
+char bad = b.fields[1][0]; // error
+```
+
+Replace the storage with `std::string` and the first read can already
+dangle. Its move can retire the original characters; transferring the
+collection does not repair stale views. A sibling view of a string literal
+is unaffected. The checker need not classify a type as self-referential:
+it applies the member constructors selected by the implicit move in order,
+while the stored loans participate in ordinary invalidation and transfer.
+When the fields are declared in reverse order the loan moves *first* and
+is invalidated in its new home.
+
+A separate `-O2` address probe on this libc++ recorded the descriptor and
+character addresses as integers before the move, then compared only the new
+owner's addresses. Descriptor storage stayed put in all three cases. Character
+storage stayed put for `vector<char>` and a 1024-character string, but not
+for `"red"`. The observed long-string behavior is **not** a guarantee used
+by the checker. No dangling view was read.
+
+This step covers local, explicitly list-initialized aggregates of direct
+single-region owners with at least one collection of borrowed handles, and
+their implicit memberwise move construction. Collections are keyed by field,
+not merely by type. It doesn't infer custom copy/move implementations,
+aggregate assignment, nested product returns or a self-referential invariant
+on arbitrary incoming objects. Multi-argument emplacement of a borrowed
+handle remains unsupported; construct the view before inserting it.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

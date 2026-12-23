@@ -1,6 +1,6 @@
 <!-- Copyright Jump Trading LLC -->
 
-# Two lifetime experiments you can run
+# Lifetime experiments you can run
 
 These are examples for this experimental Clang **and its matching libc++**.
 They're not claims about stock Clang or about all C++ programs. The application
@@ -15,7 +15,25 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
 ```
 
 For the runtime checks and expected diagnostics, run `bash examples/place-sets/check.sh`.
-It also tests `count` and `uniq -c`. **The negative cases are compile-only.**
+It also tests `count`, `uniq -c` and the two examples below.
+**The negative cases are compile-only.**
+
+## What survives a move or a temporary pipeline?
+
+- [lazy.cpp](lazy.cpp) returns a real `views::split | views::transform` pipeline.
+  `auto token = *split(s).begin()` can outlive the pipeline. `auto it =
+  split(s).begin()` cannot. Neither can outlive the source characters.
+- [table.cpp](table.cpp) stores views into another member of the same object.
+  Moving the table transfers a `vector<char>` allocation. A `string` move
+  need not preserve character addresses, even though both versions transfer
+  the vector of descriptors.
+
+To see the failing cases, run these separately; both should fail:
+
+```sh
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -fsyntax-only -DBAD_LAZY examples/place-sets/lazy.cpp
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -fsyntax-only -DBAD_MOVE examples/place-sets/table.cpp
+```
 
 ## Same loop, different dependencies
 

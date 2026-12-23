@@ -197,6 +197,16 @@ bool scalarRecord(QualType T) {
          });
 }
 
+const LifetimeOwnsAttr *singleRegion(const CXXRecordDecl *D) {
+  const LifetimeOwnsAttr *Only = nullptr;
+  for (auto *A : D->specific_attrs<LifetimeOwnsAttr>()) {
+    if (Only)
+      return nullptr;
+    Only = A;
+  }
+  return Only;
+}
+
 bool supportedElement(QualType T) {
   return T->isArithmeticType() || region(T) || scalarRecord(T);
 }
@@ -450,11 +460,8 @@ struct Contract : Effects {
     // input. The return expression must also prove how it gets there.
     QualType R = F->getReturnType();
     if (!hasReceiver(F) && !R->isReferenceType() && region(R)) {
-      auto *D = record(R);
-      auto *A = D->getAttr<LifetimeOwnsAttr>();
-      if (A && A->getLayout() && A->getPackIndex() < 0 &&
-          llvm::all_of(D->specific_attrs<LifetimeOwnsAttr>(),
-                       [&](auto *Other) { return Other == A; }))
+      auto *A = singleRegion(record(R));
+      if (A && A->getLayout() && A->getPackIndex() < 0)
         Infer->OwnerResult = A;
     }
     return true;
@@ -1281,7 +1288,9 @@ struct Contents {
 };
 
 using CollectionRoot = llvm::PointerUnion<const VarDecl *, const Expr *>;
-using CollectionKey = std::pair<CollectionRoot, const LifetimeOwnsAttr *>;
+// A direct collection is identified by its owned region. In a product of
+// single-region owners, distinguish even fields of exactly the same type.
+using CollectionKey = std::pair<CollectionRoot, Projection>;
 
 struct State {
   std::map<Slot, Value> Loans;
@@ -1842,6 +1851,7 @@ class Checker {
     if (!(Slots.at({P, nullptr}) == bind(Source, Inputs)))
       error(Loc, "writeback does not establish the declared origin");
   }
+  bool declareOwners(const VarDecl *V);
   bool declareAggregate(const VarDecl *V);
   void declare(const VarDecl *V);
   void leave(const Stmt *St, SourceLocation End);
@@ -2721,15 +2731,15 @@ void Checker::finishStores(SourceLocation Loc) {
 Contents *Checker::contents(const Value &Storage, SourceLocation Loc) {
   if (Storage.Sources.size() == 1) {
     const Place &P = Storage.Sources.front();
-    if (!P.Any && P.Path.size() == 1) {
-      if (auto *A = typedRegion(P.Path)) {
-        auto It = Memory.Collections.find({P.Root || !P.Temporary
-                                               ? CollectionRoot(P.Root)
-                                               : CollectionRoot(P.Temporary),
-                                           A});
-        if (It != Memory.Collections.end())
-          return &It->second;
-      }
+    if (!P.Any && typedRegion(P.Path) &&
+        (P.Path.size() == 1 ||
+         (P.Path.size() == 2 && isa<const FieldDecl *>(P.Path.front())))) {
+      CollectionRoot Root = P.Root || !P.Temporary
+                                ? CollectionRoot(P.Root)
+                                : CollectionRoot(P.Temporary);
+      auto It = Memory.Collections.find({Root, P.Path.front()});
+      if (It != Memory.Collections.end())
+        return &It->second;
     }
   }
   error(Loc, "untracked storage for borrowed elements");
@@ -3930,6 +3940,79 @@ bool Checker::supportedObject(QualType T) const {
   return true;
 }
 
+// Keep descriptor contents in ordinary dataflow during memberwise moves.
+// Moving an earlier field can therefore redirect (or kill) loans stored in
+// a later field, before the descriptors themselves change owners.
+bool Checker::declareOwners(const VarDecl *V) {
+  QualType T = V->getType();
+  auto *D = record(T);
+  if (!D || !D->isAggregate() || D->isUnion() || D->getNumBases() ||
+      region(T) || handle(T) || !V->hasInit())
+    return false;
+  SmallVector<const FieldDecl *, 2> Collections;
+  for (auto *Field : D->fields()) {
+    auto *Owner = record(Field->getType());
+    if (!Owner || Field->getType()->isReferenceType())
+      return false;
+    auto *Region = singleRegion(Owner);
+    if (!Region)
+      return false;
+    if (storedHandle(Region->getElement()))
+      Collections.push_back(Field);
+  }
+  if (Collections.empty() || !supportedObject(T))
+    return false;
+  for (auto *Field : Collections)
+    Memory.Collections.try_emplace(CollectionKey{V, Field});
+
+  Value Local(Place{V});
+  const Expr *Init = V->getInit()->IgnoreParens();
+  if (auto *Clean = dyn_cast<ExprWithCleanups>(Init))
+    Init = Clean->getSubExpr();
+  if (auto *List = dyn_cast<InitListExpr>(Init)) {
+    if (List->getNumInits() !=
+        std::distance(D->field_begin(), D->field_end())) {
+      unsupported(List);
+      return true;
+    }
+    unsigned I = 0;
+    for (auto *Field : D->fields()) {
+      Value Site = Local.project(Projection(Field));
+      eval(List->getInit(I++), &Site);
+    }
+    return true;
+  }
+  auto *Build = dyn_cast<CXXConstructExpr>(Init);
+  auto *Ctor = Build ? Build->getConstructor() : nullptr;
+  if (!Ctor || !Ctor->isImplicit() || !Ctor->isMoveConstructor() ||
+      Build->getNumArgs() != 1 ||
+      Ctor->getNumCtorInitializers() !=
+          std::distance(D->field_begin(), D->field_end())) {
+    unsupported(Init);
+    return true;
+  }
+  const Expr *Arg = Build->getArg(0)->IgnoreParenImpCasts();
+  if (auto *Adapter = dyn_cast<CallExpr>(Arg);
+      Adapter && referenceAdapter(Adapter))
+    Arg = Adapter->getArg(0);
+  Value Source = eval(Arg);
+  for (auto *Member : Ctor->inits()) {
+    auto *Field = Member->getMember();
+    auto *Call = dyn_cast<CXXConstructExpr>(Member->getInit());
+    if (!Field || !Call || !Call->getConstructor()->isMoveConstructor() ||
+        Call->getNumArgs() != 1 || Source.Sources.size() != 1) {
+      unsupported(Init);
+      break;
+    }
+    Value Site = Local.project(Projection(Field));
+    apply(Call->getConstructor(), {Source.project(Projection(Field))},
+          Build->getExprLoc(), nullptr, &Site);
+    if (Failed)
+      break;
+  }
+  return true;
+}
+
 // A local product of borrows has no single origin. Copy the actual loans,
 // not the lifetime of the aggregate, and keep siblings independently usable.
 bool Checker::declareAggregate(const VarDecl *V) {
@@ -3992,6 +4075,10 @@ void Checker::declare(const VarDecl *D) {
   if (!D->hasLocalStorage() || isa<DecompositionDecl>(D) ||
       D->hasAttr<CleanupAttr>() || (handle(T) && !supportedHandle(T))) {
     error(D->getLocation(), "unsupported storage");
+    return;
+  }
+  if (!T->isReferenceType() && declareOwners(D)) {
+    expire(nullptr, D->getEndLoc());
     return;
   }
   if (!T->isReferenceType() && declareAggregate(D))
