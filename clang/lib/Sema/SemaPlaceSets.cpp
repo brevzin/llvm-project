@@ -370,6 +370,9 @@ struct Contract : Effects {
   enum Position { Any, First, Last, Argument } Index = Any;
   const LifetimeOwnsAttr *InitiallyEmpty = nullptr;
   bool Appends = false;
+  bool Anchored = false;
+  bool RequiresBinding = false;
+  std::optional<unsigned> Predicate;
   SmallVector<Path, 1> Clears;
   const LifetimeOwnsAttr *Relocated = nullptr;
   TypeAliasTemplateDecl *RelocationSource = nullptr;
@@ -633,6 +636,29 @@ struct Contract : Effects {
       Contextual = true;
       return Text.empty() && !isa<CXXConstructorDecl>(F) &&
              F->getReturnType()->isVoidType();
+    }
+    if (Trusted && take("bound")) {
+      if (!Offset || !take("(") || !take("this") || !take(")") || !take(","))
+        return false;
+      RequiresBinding = true;
+    }
+    if (Trusted && take("anchored")) {
+      Anchored = true;
+      From.push_back({0, true});
+      return Offset && !F->getNumParams() && handle(F->getReturnType()) &&
+             !F->getReturnType()->isReferenceType() && take("(") &&
+             take("this") && take(")") && Text.empty();
+    }
+    if (Trusted && take("observes")) {
+      Path Base, Fn;
+      if (!take("(") || !path(Base) || !take(",") || !path(Fn) || !take(")") ||
+          !Text.empty() || !typedRegion(Base.Projections) ||
+          Fn.Param < Offset || Base.Param == Fn.Param ||
+          !handle(F->getReturnType()))
+        return false;
+      Predicate = Fn.Param;
+      From.push_back(Base);
+      return true;
     }
     if (Trusted && take("invokes_one")) {
       auto &C = InvokeOne.emplace();
@@ -1014,6 +1040,10 @@ struct Value {
   // A reference to a stored handle needs the slot as well as its target.
   // A copy or a projection through origin() needs only the latter.
   SmallVector<Place, 0> Anchors;
+  // These dependencies survive handle copies. An owner reference paired
+  // with a cached position cannot follow a transfer of just the allocation.
+  SmallVector<Place, 0> Parents;
+  bool Pinned = false;
   std::vector<Conflict> Conflicts;
   // A stable reference can select one of several owners. Equal may-sets
   // alone do not imply that two positions have the same sequence.
@@ -1031,6 +1061,7 @@ struct Value {
   explicit Value(Place P) : Sources{P} {}
   bool operator==(const Value &V) const {
     return Sources == V.Sources && Anchors == V.Anchors &&
+           Parents == V.Parents && Pinned == V.Pinned &&
            Selection == V.Selection && Dead == V.Dead &&
            Callback == V.Callback && Captures == V.Captures &&
            Conflicts == V.Conflicts;
@@ -1051,6 +1082,10 @@ struct Value {
     for (const auto &P : V.Anchors)
       if (!llvm::is_contained(Anchors, P))
         Anchors.push_back(P);
+    Pinned |= V.Pinned;
+    for (const auto &P : V.Parents)
+      if (!llvm::is_contained(Parents, P))
+        Parents.push_back(P);
     for (const auto &C : V.Conflicts)
       if (!llvm::is_contained(Conflicts, C))
         Conflicts.push_back(C);
@@ -1075,6 +1110,8 @@ struct Value {
           }
           if (!Flow.Before.contains(P))
             continue;
+          if (Pinned)
+            Dead = Loc;
           Moved = true;
           Selection = nullptr;
           for (Place To : Flow.After) {
@@ -1576,8 +1613,8 @@ class Checker {
       Memory.forEachLoan([&](Value &Loan) {
         if (Loan.Dead.isValid())
           return;
-        for (const Place &P :
-             llvm::concat<const Place>(Loan.Sources, Loan.Anchors)) {
+        for (const Place &P : llvm::concat<const Place>(
+                 Loan.Sources, Loan.Anchors, Loan.Parents)) {
           // Killing an interior spares its own ancestor, but a different
           // parameter might itself refer to an object in that interior.
           if (K.sameRoot(P) ? !K.retires(P, Effect.Destroys) : !overlaps(K, P))
@@ -1596,7 +1633,8 @@ class Checker {
   }
   void expire(const VarDecl *Root, SourceLocation Loc) {
     Memory.forEachLoan([&](Value &V) {
-      for (const Place &P : llvm::concat<const Place>(V.Sources, V.Anchors))
+      for (const Place &P :
+           llvm::concat<const Place>(V.Sources, V.Anchors, V.Parents))
         if (P.Root == Root && !P.external() && !V.Dead.isValid() &&
             !isa_and_nonnull<StringLiteral>(P.Temporary))
           V.Dead = Loc;
@@ -1654,6 +1692,8 @@ class Checker {
   void reportContract() const;
   void checkResult(const Expr *E, SourceLocation Loc) {
     Value V = eval(E);
+    if (V.Pinned || !V.Parents.empty())
+      error(Loc, "cannot export a parent-dependent handle");
     if (V.Sources.empty())
       error(Loc, "cannot establish result origin");
     QualType T = Function->getReturnType();
@@ -2563,6 +2603,10 @@ void Checker::checkStores(SourceLocation Loc, bool Returning) {
       return;
     }
     for (const auto &Item : Data.Items) {
+      if (Item.Pinned || !Item.Parents.empty()) {
+        error(Loc, "cannot store a parent-dependent handle across calls");
+        return;
+      }
       for (const Place &P : Item.Sources) {
         if (!P.external() && !isa_and_nonnull<StringLiteral>(P.Temporary)) {
           error(Loc, "stored borrow escapes its source");
@@ -2806,7 +2850,7 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   QualType T = F->getReturnType();
   if (hasReceiver(F)) {
     QualType Self = cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
-    if (!handle(Self) && !region(Self))
+    if (!handle(Self) && !region(Self) && !(C.Predicate && stateless(Self)))
       return false;
     if (C.namesHandleSlot(F))
       return C.returnsSelf(F);
@@ -3211,6 +3255,59 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       return Args.front();
     return F->getReturnType()->isVoidType() ? Value{} : Result;
   }
+  if (C.RequiresBinding && !Args.front().Pinned) {
+    error(Loc, "operation requires a checked callable binding");
+    return {};
+  }
+  if (C.Predicate) {
+    // Traversal delegates only to this predicate. Verify that it has no
+    // lifetime effects before treating repeated calls as harmless.
+    auto *L = Args[*C.Predicate].Callback;
+    auto *Op = L ? L->getCallOperator() : nullptr;
+    auto *Body = Op ? dyn_cast_or_null<CompoundStmt>(Op->getBody()) : nullptr;
+    auto *Ret = Body && Body->size() == 1
+                    ? dyn_cast<ReturnStmt>(Body->body_back())
+                    : nullptr;
+    auto *P = Op && Op->getNumParams() == 1 ? Op->getParamDecl(0) : nullptr;
+    auto *A = typedRegion(C.From.front().Projections);
+    if (!Ret || !P || L->capture_size() || Op->isVariadic() ||
+        Op->isDependentContext() || !Op->getReturnType()->isBooleanType() ||
+        !A->getElement()->isArithmeticType() ||
+        !S.Context.hasSameUnqualifiedType(P->getType().getNonReferenceType(),
+                                          A->getElement()) ||
+        Slots.count({P, nullptr})) {
+      error(Loc, "expected a captureless scalar predicate");
+      return {};
+    }
+    Value V = bind(C.From.front(), Args);
+    unsigned Before = Mutations;
+    Slots[{P, nullptr}] = V;
+    eval(Ret->getRetValue());
+    Slots.erase({P, nullptr});
+    if (Before != Mutations)
+      error(Loc, "predicate must be lifetime-neutral");
+    V.Pinned = true;
+    return V;
+  }
+  if (C.Anchored) {
+    auto *M = dyn_cast_or_null<CXXMemberCallExpr>(Call);
+    if (M) {
+      // IgnoreParenImpCasts also strips the materialization we need here.
+      auto *Base = M->getImplicitObjectArgument()->IgnoreParens();
+      Value V = Args.front();
+      if (auto *Temp = dyn_cast<MaterializeTemporaryExpr>(Base)) {
+        V.Parents.push_back(
+            Place{dyn_cast_or_null<VarDecl>(Temp->getExtendingDecl()), Temp});
+        return V;
+      }
+      if (auto *D = slot(Base).first; D && !D->getType()->isReferenceType()) {
+        V.Parents.push_back(Place{D});
+        return V;
+      }
+    }
+    error(Loc, "cannot establish parent handle storage");
+    return {};
+  }
   if (C.InvokeOne) {
     invokeOne(*C.InvokeOne, F, Args, Loc);
     return {};
@@ -3405,6 +3502,10 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     if (V.Sources.empty()) {
       error(Loc, "cannot establish result origin");
       return {};
+    }
+    if (!handle(F->getReturnType()) && P.Origin) {
+      V.Parents.clear();
+      V.Pinned = false;
     }
     Result.merge(V);
   }

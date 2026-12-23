@@ -428,6 +428,11 @@ template <class _Tp>
 struct __lifetime_position<back_insert_iterator<vector<_Tp>>> {
   enum { scalar = false, input = false, append = true };
 };
+
+template <class>
+struct __lifetime_scalar_source : false_type {};
+template <class _Tp>
+struct __lifetime_scalar_source<vector<_Tp>&> : integral_constant<bool, __is_arithmetic(_Tp) && !__is_same(_Tp, bool)> {};
 #endif
 
 template <class _Tp>

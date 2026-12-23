@@ -1474,6 +1474,29 @@ model of arbitrary lazy adaptors: a filter or transform iterator can depend
 on the parent view and its stored callable in addition to the underlying
 range. The eager tokenizer in Step 28 is not `views::split`.
 
+### Step 30: a handle can depend on its parent
+
+```cpp
+std::vector<int> v{1, 2, 3};
+auto even = [](int i) { return i % 2 == 0; };
+auto i = std::views::filter(v, even).begin();
+++i; // error: increment needs the predicate in the dead view
+```
+
+`anchored(this)` returns a child carrying the source loan **and** a dependency
+on the receiver's actual storage. Unlike a borrow of a descriptor slot, this
+dependency survives copying the child. A reference obtained by dereferencing
+while the parent is alive needs only the element. A temporary span's iterator
+doesn't acquire a parent dependency at all.
+
+The trusted `observes(region, pred)` boundary is limited in libc++ to direct
+calls on default-allocator scalar vector lvalues. Check the captureless unary
+predicate's single return expression for lifetime effects. `bound(this)`
+requires evidence of that check before using the adapter. Conservatively
+require the parent for every iterator use, pin the base allocation even
+before the first cached `begin`, and reject exporting compound loans through
+single-origin summaries. This doesn't model every valid use of a filter.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)
