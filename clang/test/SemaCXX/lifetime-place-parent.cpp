@@ -10,7 +10,21 @@ struct [[clang::lifetime_handle]] Reader {
   [[clang::lifetime_checked(trusted, anchored(this))]] Cursor start();
 };
 
+struct [[clang::owns(codes, int, disjoint)]] Packet {};
+struct [[clang::lifetime_handle]] Query {
+  [[clang::lifetime_checked(trusted, yields(this))]] int& get();
+};
+template<class F>
+[[clang::lifetime_checked(trusted, maps(p.codes, f))]] Query lookup(Packet& p, F&& f);
+
 namespace [[clang::lifetime_checked]] test {
+void projection(Packet& p, int& external) {
+  auto q = lookup(p, [&](int) -> int& { return external; });
+  ++q.get();
+}
+void unknown(Query q) {
+  ++q.get(); // expected-error {{operation requires a checked callable binding}}
+}
 void copy(int& x) {
   Reader a(x);
   auto i = a.start();

@@ -1497,6 +1497,28 @@ require the parent for every iterator use, pin the base allocation even
 before the first cached `begin`, and reject exporting compound loans through
 single-origin summaries. This doesn't model every valid use of a filter.
 
+### Step 31: the lifetime of a lazy result
+
+```cpp
+std::vector<int> indices{0, 1}, values{10, 20};
+auto view = std::views::transform(indices, [&](int n) -> int& { return values[n]; });
+auto i = view.begin();
+int& x = *i;
+```
+
+`maps(region, fn)` keeps the source and the actual closure bindings. The
+child borrows the parent too. `yields(this)` checks the projection at the
+**read**, not at adapter construction: refilling `values` gives the next
+read a fresh loan and does not revive `x`. Clearing `indices` instead
+invalidates `i`, not `x`. A reference obtained by immediately dereferencing
+a temporary pipeline survives that pipeline; saving the iterator does not.
+
+Direct two-argument transform on a default-allocator scalar vector admits
+single-expression unary lambdas with matching arithmetic inputs, arithmetic
+values or references as results and the existing reference captures. No
+invalidation during the projection, implicit element conversion, unknown
+callable environment or general parent-dependent return is assumed safe.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

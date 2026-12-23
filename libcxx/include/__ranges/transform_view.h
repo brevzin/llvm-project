@@ -72,7 +72,7 @@ template <input_range _View, move_constructible _Fn>
 template <input_range _View, copy_constructible _Fn>
 #  endif
   requires __transform_view_constraints<_View, _Fn>
-class _LIBCPP_ABI_LLVM18_NO_UNIQUE_ADDRESS transform_view : public view_interface<transform_view<_View, _Fn>> {
+class _LIBCPP_ABI_LLVM18_NO_UNIQUE_ADDRESS _LIBCPP_LIFETIME_HANDLE(true) transform_view : public view_interface<transform_view<_View, _Fn>> {
   template <bool>
   class __iterator;
   template <bool>
@@ -109,6 +109,7 @@ public:
   }
 #  endif
 
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __anchored__(this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator<false> begin() { return __iterator<false>{*this, ranges::begin(__base_)}; }
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator<true> begin() const
     requires range<const _View> && __regular_invocable_with_range_ref<const _Fn&, const _View>
@@ -188,7 +189,7 @@ template <input_range _View, copy_constructible _Fn>
 #  endif
   requires __transform_view_constraints<_View, _Fn>
 template <bool _Const>
-class transform_view<_View, _Fn>::__iterator
+class _LIBCPP_LIFETIME_HANDLE(true) transform_view<_View, _Fn>::__iterator
     : public __transform_view_iterator_category_base<_View, __maybe_const<_Const, _Fn>> {
 
   using _Parent _LIBCPP_NODEBUG = __maybe_const<_Const, transform_view>;
@@ -227,11 +228,13 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_Base> base() && { return std::move(__current_); }
 
+  _LIBCPP_LIFETIME_TRUSTED(__yields__(this))
   _LIBCPP_HIDE_FROM_ABI constexpr decltype(auto) operator*() const
       noexcept(noexcept(std::invoke(*__parent_->__func_, *__current_))) {
     return std::invoke(*__parent_->__func_, *__current_);
   }
 
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __from__(this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator& operator++() {
     ++__current_;
     return *this;
@@ -402,6 +405,8 @@ namespace views {
 namespace __transform {
 struct __fn {
   template <class _Range, class _Fn>
+  _LIBCPP_LIFETIME_WHEN(__lifetime_scalar_source<_Range>::value)
+  _LIBCPP_LIFETIME_TRUSTED(__maps__(__range.__elements__, __f))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr auto operator()(_Range&& __range, _Fn&& __f) const
       noexcept(noexcept(transform_view(std::forward<_Range>(__range), std::forward<_Fn>(__f))))
           -> decltype(transform_view(std::forward<_Range>(__range), std::forward<_Fn>(__f))) {

@@ -372,7 +372,8 @@ struct Contract : Effects {
   bool Appends = false;
   bool Anchored = false;
   bool RequiresBinding = false;
-  std::optional<unsigned> Predicate;
+  enum Adapter { None, Observe, Map, Yield } Adapt = None;
+  unsigned Callable = 0;
   SmallVector<Path, 1> Clears;
   const LifetimeOwnsAttr *Relocated = nullptr;
   TypeAliasTemplateDecl *RelocationSource = nullptr;
@@ -649,14 +650,23 @@ struct Contract : Effects {
              !F->getReturnType()->isReferenceType() && take("(") &&
              take("this") && take(")") && Text.empty();
     }
-    if (Trusted && take("observes")) {
+    if (Trusted && take("yields")) {
+      Adapt = Yield;
+      RequiresBinding = true;
+      return Offset && !F->getNumParams() && take("(") && take("this") &&
+             take(")") && Text.empty();
+    }
+    if (Trusted && (word() == "observes" || word() == "maps")) {
+      Adapt = take("observes") ? Observe : Map;
+      if (Adapt == Map && !take("maps"))
+        return false;
       Path Base, Fn;
       if (!take("(") || !path(Base) || !take(",") || !path(Fn) || !take(")") ||
           !Text.empty() || !typedRegion(Base.Projections) ||
           Fn.Param < Offset || Base.Param == Fn.Param ||
           !handle(F->getReturnType()))
         return false;
-      Predicate = Fn.Param;
+      Callable = Fn.Param;
       From.push_back(Base);
       return true;
     }
@@ -1724,6 +1734,7 @@ class Checker {
   }
   void transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
                 const Value *Object, bool Initializing, SourceLocation Loc);
+  Value adapt(const Contract &C, ArrayRef<Value> Args, SourceLocation Loc);
   Value eval(const Expr *E, const Value *Init = nullptr);
   Value call(const CallExpr *E, const Value *Replacement = nullptr,
              const Value *Init = nullptr);
@@ -2850,7 +2861,9 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   QualType T = F->getReturnType();
   if (hasReceiver(F)) {
     QualType Self = cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
-    if (!handle(Self) && !region(Self) && !(C.Predicate && stateless(Self)))
+    if (C.Adapt == Contract::Yield)
+      return handle(Self) && T.getNonReferenceType()->isArithmeticType();
+    if (!handle(Self) && !region(Self) && !(C.Adapt && stateless(Self)))
       return false;
     if (C.namesHandleSlot(F))
       return C.returnsSelf(F);
@@ -3221,6 +3234,81 @@ void Checker::transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
   });
 }
 
+// A predicate may run repeatedly, so verify that it has no lifetime effects.
+// A projection runs only when the child is read. Bind its environment now,
+// but obtain any reference into a captured owner from the state at that read.
+Value Checker::adapt(const Contract &C, ArrayRef<Value> Args,
+                     SourceLocation Loc) {
+  const Value &Fn = Args[C.Callable];
+  auto *L = Fn.Callback;
+  auto *Op = L ? L->getCallOperator() : nullptr;
+  auto *Body = Op ? dyn_cast_or_null<CompoundStmt>(Op->getBody()) : nullptr;
+  auto *Ret = Body && Body->size() == 1
+                  ? dyn_cast<ReturnStmt>(Body->body_back())
+                  : nullptr;
+  auto *P = Op && Op->getNumParams() == 1 ? Op->getParamDecl(0) : nullptr;
+  bool Predicate = C.Adapt == Contract::Observe;
+  if (!Ret || !P || L->capture_size() != Fn.Captures.size() ||
+      Op->isVariadic() || Op->isDependentContext() ||
+      Slots.count({P, nullptr}) ||
+      !Op->getReturnType().getNonReferenceType()->isArithmeticType() ||
+      (Predicate &&
+       (L->capture_size() || !Op->getReturnType()->isBooleanType()))) {
+    error(Loc, Predicate ? "expected a captureless scalar predicate"
+                         : "expected a unary scalar projection");
+    return {};
+  }
+  Value Input;
+  if (C.Adapt != Contract::Yield) {
+    auto *A = typedRegion(C.From.front().Projections);
+    if (!A->getElement()->isArithmeticType() ||
+        !S.Context.hasSameUnqualifiedType(P->getType().getNonReferenceType(),
+                                          A->getElement())) {
+      error(Loc, "unsupported conversion in deferred call");
+      return {};
+    }
+    Input = bind(C.From.front(), Args);
+    Input.Pinned = true;
+    if (!Predicate) {
+      Input.Callback = L;
+      Input.Captures = Fn.Captures;
+      for (const auto &Capture : Fn.Captures)
+        Input.Parents.append(Capture.Sources.begin(), Capture.Sources.end());
+      return Input;
+    }
+  } else {
+    Input.Sources = Fn.Sources;
+  }
+  SmallVector<Slot, 2> Bound;
+  unsigned I = 0;
+  for (const auto &Capture : L->captures()) {
+    Slot Key{captureRoot(Capture), nullptr};
+    if (Slots.try_emplace(Key, Fn.Captures[I++]).second)
+      Bound.push_back(Key);
+  }
+  if (P->getType()->isReferenceType())
+    Slots[{P, nullptr}] = Input;
+  unsigned Before = Mutations;
+  Calls.push_back(Loc);
+  Value Result = eval(Ret->getRetValue());
+  Calls.pop_back();
+  Slots.erase({P, nullptr});
+  for (auto Key : Bound)
+    Slots.erase(Key);
+  if (Before != Mutations)
+    error(Loc, "deferred call must be lifetime-neutral");
+  if (Predicate)
+    return Input;
+  if (!Op->getReturnType()->isReferenceType())
+    return {};
+  if (Result.Sources.empty() ||
+      llvm::any_of(Result.Sources, [&](const Place &Source) {
+        return Source.Root == P || Source.Temporary;
+      }))
+    error(Loc, "projection returns a borrow of transient storage");
+  return Result;
+}
+
 Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
                      SourceLocation Loc, const CallExpr *Call,
                      const Value *Init) {
@@ -3259,36 +3347,8 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     error(Loc, "operation requires a checked callable binding");
     return {};
   }
-  if (C.Predicate) {
-    // Traversal delegates only to this predicate. Verify that it has no
-    // lifetime effects before treating repeated calls as harmless.
-    auto *L = Args[*C.Predicate].Callback;
-    auto *Op = L ? L->getCallOperator() : nullptr;
-    auto *Body = Op ? dyn_cast_or_null<CompoundStmt>(Op->getBody()) : nullptr;
-    auto *Ret = Body && Body->size() == 1
-                    ? dyn_cast<ReturnStmt>(Body->body_back())
-                    : nullptr;
-    auto *P = Op && Op->getNumParams() == 1 ? Op->getParamDecl(0) : nullptr;
-    auto *A = typedRegion(C.From.front().Projections);
-    if (!Ret || !P || L->capture_size() || Op->isVariadic() ||
-        Op->isDependentContext() || !Op->getReturnType()->isBooleanType() ||
-        !A->getElement()->isArithmeticType() ||
-        !S.Context.hasSameUnqualifiedType(P->getType().getNonReferenceType(),
-                                          A->getElement()) ||
-        Slots.count({P, nullptr})) {
-      error(Loc, "expected a captureless scalar predicate");
-      return {};
-    }
-    Value V = bind(C.From.front(), Args);
-    unsigned Before = Mutations;
-    Slots[{P, nullptr}] = V;
-    eval(Ret->getRetValue());
-    Slots.erase({P, nullptr});
-    if (Before != Mutations)
-      error(Loc, "predicate must be lifetime-neutral");
-    V.Pinned = true;
-    return V;
-  }
+  if (C.Adapt)
+    return adapt(C, Args, Loc);
   if (C.Anchored) {
     auto *M = dyn_cast_or_null<CXXMemberCallExpr>(Call);
     if (M) {
