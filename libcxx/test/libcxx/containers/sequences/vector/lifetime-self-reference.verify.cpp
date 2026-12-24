@@ -91,9 +91,72 @@ char repair() {
   return b.fields[0][0];
 }
 
-void unknown(const Views& src) {
-  auto dst = src; // expected-error {{cannot copy unknown element dependencies}}
-  dst.clear();
+Views clone(const Views& src) { return src; }
+Views relay(const Views& src) { return clone(src); }
+void assign(Views& dst, const Views& src) { dst = src; }
+
+char ordered_copy() {
+  std::string a = "a", b = "b";
+  Views src{a, b};
+  auto dst = relay(src);
+  src.clear();
+  b.clear(); // expected-note {{dependency invalidated here}}
+  char good = dst[0][0];
+  return good + dst[1][0]; // expected-error {{use of invalidated dependency}}
+}
+char ordered_assignment() {
+  std::string a = "a", b = "b", c = "c";
+  Views dst{c}, src{a, b};
+  assign(dst, src);
+  c.clear();
+  a.clear(); // expected-note {{dependency invalidated here}}
+  char good = dst[1][0];
+  return good + dst[0][0]; // expected-error {{use of invalidated dependency}}
+}
+void empty_copy() {
+  Views src;
+  auto dst = relay(src);
+  std::string text = "one";
+  dst.push_back(text);
+  assign(dst, src);
+  text.clear();
+  dst.push_back("x");
+  (void)dst.front()[0];
+}
+Views unsafe_append(const Views& src) {
+  auto dst = clone(src);
+  std::string local = "local";
+  dst.push_back(local);
+  return dst; // expected-error {{stored dependency escapes its source}}
+}
+Views copy_and_clear(Views& src) {
+  auto result = src;
+  src.clear();
+  return result;
+}
+char snapshot() {
+  Views src{"abc"};
+  auto dst = copy_and_clear(src);
+  return dst[0][0];
+}
+Views save(const Views& src, std::string& s) {
+  auto dst = src;
+  s.clear();
+  return dst; // expected-note {{dependency must still be valid for this use}}
+}
+void survival() {
+  std::string a = "abc", b = "def";
+  Views src{a};
+  auto good = save(src, b);
+  good.clear();
+  (void)save(src, a); // expected-error {{argument may be invalidated before use}}
+}
+char stale_source() {
+  std::string a = "a";
+  Views src{a};
+  a.clear(); // expected-note {{dependency invalidated here}}
+  auto dst = clone(src); // expected-error {{use of invalidated dependency}}
+  return dst[0][0];
 }
 
 char transfer() {

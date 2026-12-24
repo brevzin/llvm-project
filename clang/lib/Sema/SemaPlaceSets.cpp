@@ -415,6 +415,7 @@ struct StoredRead {
   Path Collection;
   std::optional<unsigned> Index;
   static constexpr unsigned Last = ~0u;
+  static constexpr unsigned All = Last - 1;
 };
 
 struct Inference {
@@ -470,6 +471,7 @@ struct Effects {
     Path Target;
     SmallVector<Path, 2> Sources;
     bool Append;
+    bool Whole = false;
   };
   SmallVector<Store, 0> Stores;
   SmallVector<Path, 2> Kills;
@@ -1512,6 +1514,9 @@ struct Contents {
   static constexpr unsigned Limit = 16;
   bool UnknownPrefix = true;
   bool Indexed = true;
+  // A single symbolic input represents the entire ordered collection.
+  // Only an unchanged copy can restore the caller's positional precision.
+  bool Whole = false;
   // An invariant gives a known *source* for the entire incoming prefix,
   // not an empty prefix. Reading it must not infer a clear or a writeback.
   enum { None, Unchanged, MayRemain } Entry = None;
@@ -1522,7 +1527,8 @@ struct Contents {
 
   bool operator==(const Contents &C) const {
     return UnknownPrefix == C.UnknownPrefix && Indexed == C.Indexed &&
-           Entry == C.Entry && Items == C.Items && PriorKills == C.PriorKills;
+           Whole == C.Whole && Entry == C.Entry && Items == C.Items &&
+           PriorKills == C.PriorKills;
   }
   Value all() const {
     Value Result;
@@ -1531,6 +1537,7 @@ struct Contents {
     return Result;
   }
   void forgetOrder() {
+    Whole = false;
     if (Indexed) {
       Items = {all()};
       Indexed = false;
@@ -1547,6 +1554,8 @@ struct Contents {
     Items.front().merge(V);
   }
   void merge(const Contents &Other) {
+    bool SameCopy = Whole && Other.Whole &&
+                    Items.front().Sources == Other.Items.front().Sources;
     for (const auto &P : Other.PriorKills)
       if (!llvm::is_contained(PriorKills, P))
         PriorKills.push_back(P);
@@ -1559,6 +1568,7 @@ struct Contents {
       forgetOrder();
       Items.front().merge(Other.all());
     }
+    Whole = SameCopy;
     if (Entry != Other.Entry)
       Entry = MayRemain;
   }
@@ -1968,6 +1978,8 @@ class Checker {
                    SourceLocation Loc);
   Value makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
                    ArrayRef<Value> Args, SourceLocation Loc);
+  Contents snapshot(const Value &Storage, const Contents &Data,
+                    SourceLocation Loc);
   void copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
                     ArrayRef<Value> Args, const Value *Init,
                     SourceLocation Loc);
@@ -2455,6 +2467,8 @@ void Checker::reportContract() const {
       OS << '*';
     else if (*R.Index == StoredRead::Last)
       OS << "last";
+    else if (*R.Index == StoredRead::All)
+      OS << "all";
     else
       OS << *R.Index;
     OS << ']';
@@ -2780,7 +2794,12 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     SmallVector<Value, 4> Args;
     for (auto *A : C->arguments())
       Args.push_back(eval(A));
-    if (Mutations != Before)
+    if (Failed)
+      return {};
+    // Building a single backing array is sequenced left to right and
+    // finishes before the list constructor reads its const elements.
+    if (Mutations != Before &&
+        !(C->getNumArgs() == 1 && isa<CXXStdInitializerListExpr>(C->getArg(0))))
       return unsupported(E);
     return apply(Ctor, Args, E->getExprLoc(), nullptr, Init);
   }
@@ -2909,6 +2928,17 @@ Value Checker::call(const CallExpr *E, const Value *Replacement,
   if (!Member && !Op &&
       !isa<DeclRefExpr>(E->getCallee()->IgnoreParenImpCasts()))
     return unsupported(E);
+  // In assignment notation the entire braced RHS is sequenced before
+  // the receiver, even if constructing the array invalidates storage.
+  if (Op && Op->getOperator() == OO_Equal && Op->getNumArgs() == 2 &&
+      S.getLangOpts().CPlusPlus17 && region(Op->getArg(0)->getType()) &&
+      isa<CXXStdInitializerListExpr>(Op->getArg(1))) {
+    Value RHS = eval(Op->getArg(1));
+    Value LHS = eval(Op->getArg(0));
+    if (Failed)
+      return {};
+    return apply(F, {LHS, RHS}, Loc, E, Init);
+  }
   // Only trivial special members are transparent copies. In particular a
   // converting constructor or arbitrary operator= needs its own contract.
   if (!Replacement && Op && Op->getOperator() == OO_Equal &&
@@ -3336,7 +3366,7 @@ void Checker::finishStores(SourceLocation Loc) {
       // Two sink parameters could alias; the per-sink order would not
       // reconstruct the order in which writes reached their common owner.
       Contract::Store Effect{
-          Sink.Target, {}, Data.Indexed && Sinks.size() == 1};
+          Sink.Target, {}, Data.Indexed && Sinks.size() == 1, Data.Whole};
       for (const auto &P : Item.Sources) {
         if (P.sameRoot(Place{}))
           Effect.Sources.push_back({Path::Result, false, P.Path});
@@ -3397,7 +3427,7 @@ Value Checker::readStored(const Value &Storage, std::optional<unsigned> Index,
     Place Payload;
     Payload.Incoming = true;
     Payload.StoredInput = I + 1;
-    Payload.Any = !Index.has_value();
+    Payload.Any = !Index.has_value() || Index == StoredRead::All;
     if (I == Reads.size()) {
       Reads.push_back({Collection, Index});
       Inputs.emplace_back(Payload);
@@ -3462,6 +3492,24 @@ void Checker::checkOwnerResult(const Expr *E, SourceLocation Loc) {
     return;
   }
   eval(E, &Result);
+}
+
+// A copy reads the entry payloads, not the source's slots on return.
+// Keep the symbolic loan in the usual dataflow so subsequent invalidations
+// and escape checks still apply before the caller supplies the actual entries.
+Contents Checker::snapshot(const Value &Storage, const Contents &Data,
+                           SourceLocation Loc) {
+  if (Data.UnknownPrefix) {
+    Contents Result{false};
+    Result.add(readStored(Storage, StoredRead::All, Loc), false);
+    Result.Whole = true;
+    return Result;
+  }
+  for (const auto &Item : Data.Items)
+    use(Item, Loc);
+  Contents Result = Data;
+  Result.Entry = Contents::None;
+  return Result;
 }
 
 void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
@@ -3545,14 +3593,11 @@ void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
     From = contents(Source, Loc);
   }
   auto *To = Base ? contents(Target, Loc) : nullptr;
-  if (!From || !To || From->UnknownPrefix) {
-    error(Loc, "cannot copy unknown element dependencies");
+  if (!From || !To) {
+    error(Loc, "cannot establish element copy endpoints");
     return;
   }
-  for (const auto &Item : From->Items)
-    use(Item, Loc);
-  *To = *From;
-  To->Entry = Contents::None;
+  *To = snapshot(Source, *From, Loc);
 }
 
 // The library selects the reference used for each old element (for example,
@@ -3677,6 +3722,7 @@ Value Checker::replaceElement(const CallExpr *E, ArrayRef<Value> Args,
   if (Location.external() || Data->UnknownPrefix || Data->Items.empty())
     return unsupported(E);
   Replacement.Anchors.clear();
+  Data->Whole = false;
   if (auto I = Data->position(Contents::selector(C.Index, E, S.Context)))
     Data->Items[*I] = Replacement;
   else
@@ -4233,6 +4279,11 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     return Closure;
   }
   SmallVector<Value, 4> Actuals;
+  std::map<unsigned, Contents> Snapshots;
+  auto emptySnapshot = [&](unsigned I) {
+    auto It = Snapshots.find(I);
+    return It != Snapshots.end() && It->second.Items.empty();
+  };
   if (C.Infer) {
     for (const auto &[Target, Source] : C.Infer->Invariants) {
       checkInvariant(bind(Target, Args), bind(Source, Args), Loc);
@@ -4251,14 +4302,24 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       Actuals.append(Args.begin(), Args.end());
       Actuals.append(Env.begin(), Env.end());
       for (const auto &R : C.Infer->Reads) {
-        Value Loan = readStored(bind(R.Collection, Args), R.Index, Loc);
+        Value Storage = bind(R.Collection, Args);
+        if (R.Index == StoredRead::All) {
+          auto *Data = contents(Storage, Loc);
+          if (!Data)
+            return {};
+          auto &Copy = Snapshots[Actuals.size()];
+          Copy = snapshot(Storage, *Data, Loc);
+          Actuals.push_back(Copy.all());
+        } else
+          Actuals.push_back(readStored(Storage, R.Index, Loc));
         if (Failed)
           return {};
-        Actuals.push_back(std::move(Loan));
       }
       Args = Actuals;
     }
     for (const auto &R : C.Infer->Requires) {
+      if (emptySnapshot(R.Use.Param))
+        continue;
       Value Kills = bind(R.Kill, Args), Uses = bind(R.Use, Args);
       if (Kills.Sources.empty() || Uses.Sources.empty()) {
         error(Loc, "cannot establish callback argument origin");
@@ -4350,19 +4411,38 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     bool ToResult = Store.Target.Param == Path::Result;
     if (ToResult && !Init)
       continue;
-    Value Loan;
-    for (const auto &From : Store.Sources)
-      Loan.merge(From.Param == Path::Result ? Init->project(From.Projections)
-                                            : bind(From, Args));
-    if (Loan.Sources.empty()) {
-      error(Loc, "cannot establish stored dependency");
-      return {};
-    }
-    Loan.Anchors.clear();
     auto Storage = ToResult ? Init->project(Store.Target.Projections)
                             : bind(Store.Target, Args);
-    if (auto *Data = contents(Storage, Loc))
-      Data->add(Loan, Store.Append);
+    auto *Data = contents(Storage, Loc);
+    if (!Data)
+      return {};
+    if (Store.Whole && !Data->UnknownPrefix && Data->Items.empty()) {
+      // If a different output has already written this same destination,
+      // merge instead of overwriting its possible dependencies.
+      auto I = Snapshots.find(Store.Sources.front().Param);
+      if (I == Snapshots.end()) {
+        error(Loc, "cannot establish copied element dependencies");
+        return {};
+      }
+      *Data = I->second;
+    } else {
+      Value Loan;
+      for (const auto &From : Store.Sources) {
+        if (emptySnapshot(From.Param))
+          continue;
+        Value V = From.Param == Path::Result ? Init->project(From.Projections)
+                                             : bind(From, Args);
+        if (V.Sources.empty()) {
+          error(Loc, "cannot establish stored dependency");
+          return {};
+        }
+        Loan.merge(V);
+      }
+      if (!Loan.empty()) {
+        Loan.Anchors.clear();
+        Data->add(Loan, Store.Append);
+      }
+    }
     if (!ToResult)
       ++Mutations;
   }

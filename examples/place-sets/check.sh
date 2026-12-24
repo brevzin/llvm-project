@@ -19,6 +19,8 @@ done
 "$d/checked-table"
 "$d/owners"
 "$d/dependencies"
+# The vector interface sketch has declarations for the trusted primitives.
+"${cxx[@]}" -fsyntax-only -Xclang -verify -DBAD_VECTOR examples/place-sets/vector.cpp
 "${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_DEPENDENCY examples/place-sets/dependencies.cpp
 "${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_OWNER examples/place-sets/owners.cpp
 "${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_INVARIANT examples/place-sets/checked-table.cpp

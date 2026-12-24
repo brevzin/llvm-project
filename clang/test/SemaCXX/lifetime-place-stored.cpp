@@ -45,6 +45,20 @@ void returned() {
   ++y.links.read().get();
   ++x.links.read().get(); // expected-error {{use of invalidated dependency}}
 }
+List clone(const List &src) { // inspect-remark {{stores(result.entries, origin(src.entries[all])), reads(src.entries[all])}}
+  return src;
+}
+void snapshot() {
+  Source a, b;
+  List x;
+  x.append(a);
+  x.append(b);
+  List y = clone(x);
+  x.clear();
+  a.reset(); // expected-note {{dependency invalidated here}}
+  ++y.at(1).get();
+  ++y.at(0).get(); // expected-error {{use of invalidated dependency}}
+}
 void copy_bundle() {
   Source a, b;
   Bundle p{{}, {}};

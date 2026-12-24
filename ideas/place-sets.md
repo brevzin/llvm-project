@@ -1710,13 +1710,11 @@ usable; clearing `a.contents` does not. Reassigning the copied view to
 `b.contents` before the clear repairs it. Moving `a` into a third table can
 also transfer the storage on which the copy depends.
 
-`copies(src.region)` is a trusted copy-constructor contract for a single
-region of scalars or trivial handles. The destination gets independent
-slots with the same payloads, including per-position information; no
-allocation loans are renamed. Unknown incoming collection contents are
-not assumed empty. The libc++ boundary covers `string`, and default-allocator
-vectors of arithmetic elements or `string_view`. This is not deep copying
-or a proof about arbitrary element copy constructors.
+The initial `copies(src.region)` contract covered a single region of
+scalars or trivial handles. The destination gets independent slots with
+the same payloads, including per-position information; no allocation
+loans are renamed. Steps 43–45 extend this to delegated element operations,
+assignment, and copies of incoming collections.
 
 ### Step 35: the returned object is also a borrow source
 
@@ -1948,6 +1946,28 @@ sources and order of the copied descriptors. In `v = {v[1], v[0]}` the array
 already holds both descriptors when the old slots are invalidated. The
 [compile-only vector interface](../examples/place-sets/vector.cpp) shows the
 contracts without libc++ macros.
+
+### Step 45: copy a caller's descriptors
+
+```cpp
+using Views = std::vector<std::string_view>;
+Views clone(const Views& src) { return src; }
+void overwrite(Views& dst, const Views& src) { dst = src; }
+```
+
+`clone` infers `stores(result.elements, origin(src.elements[all]))` and
+`reads(src.elements[all])`. Unlike an unknown index (one element), `[all]`
+represents a snapshot of the entire input, possibly empty. Bind it before
+applying any invalidation or clear. `auto r = src; src.clear(); return r;`
+therefore works. A dead dependency in the input fails at the copy.
+
+An unmodified snapshot preserves the caller's known positions through
+relays. Appending to a symbolic copy, replacing an entry or joining different
+snapshots drops that precision; the possible sources still participate in
+escape and invalidation checking. This doesn't infer permutations, handle
+an arbitrary partly modified unknown prefix, or correlate alias tests
+across calls. Direct self-assignment is recognized; an inferred assignment
+wrapper may require the input storage to survive replacing the output.
 
 ### Open question: virtual dispatch
 

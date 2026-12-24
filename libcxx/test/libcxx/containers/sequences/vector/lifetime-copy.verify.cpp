@@ -80,6 +80,19 @@ void overloaded() {
   b.clear();
   ++x; // expected-error {{use of invalidated dependency}}
 }
+void backing_array() {
+  Element e;
+  int& x = e.read();
+  std::vector<Element> a{e}; // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
+}
+void backing_array_assignment() {
+  Element e;
+  std::vector<Element> a;
+  int& x = e.read();
+  a = {e}; // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
+}
 void assignment() {
   V a{1}, b{2};
   int& old = a[0];

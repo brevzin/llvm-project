@@ -18,6 +18,24 @@ For the runtime checks and expected diagnostics, run `bash examples/place-sets/c
 It also tests `count`, `uniq -c` and the examples below.
 **The negative cases are compile-only.**
 
+## A minimal annotated vector
+
+[vector.cpp](vector.cpp) is a **compile-only** interface sketch with checked
+iterator operations and trusted storage primitives. It uses `copies(init)`
+for the initializer list and `copies(src.elements, reference)` for the vector.
+The same clauses on assignment additionally check possible assignment into
+existing elements. Neither constructor needs an element-type whitelist.
+
+```sh
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
+    -Rlifetime-contract -fsyntax-only examples/place-sets/vector.cpp
+```
+
+`reference` is `T&` here: the real implementation dereferences a `T*` even
+in the copy constructor. The initializer-list array instead supplies `const T&`.
+The [overload test](../../libcxx/test/libcxx/containers/sequences/vector/copy-source.pass.cpp)
+checks that difference at runtime.
+
 ## Which dependency does this operation need?
 
 [dependencies.cpp](dependencies.cpp) is a header-free example. A `Counter`
