@@ -269,10 +269,16 @@ Visible definitions infer both automatically.
   `compose()`.
 
 **`constructs`** and **`assigns`** name an element of the receiver, or a field
-of one: `constructs(this.nodes.second, args...)`. The checker resolves the
-actual constructor or assignment and applies its contract. That code runs in
-the middle of the container's operation, so it can't invalidate the container
-or any of its regions. A parameter that isn't listed has to be a scalar.
+of one: `constructs(this.nodes.second, args...)`. A trailing pack is bound as a
+unit, and a parameter that isn't listed has to be a scalar. The checker resolves
+the actual constructor or assignment and applies its contract. That code runs in
+the middle of the container's operation, so it can't invalidate the container or
+any of its regions.
+
+**`one_of((arm1), (arm2))`** says that exactly one outcome happens. An operation
+that might do nothing needs an empty one: `one_of((), (constructs(...)))`. The
+effects of every outcome are possible, but a guarantee such as `clears` only
+holds if all of them make it.
 
 ---
 
@@ -493,8 +499,10 @@ class [[clang::depends_on(nodes, order), clang::sequence(order)]] iterator;
 |---|---|---|---|
 | `find`, `begin`, `end` | `returns_from(nodes = this.nodes, order = this.order)` | valid | valid |
 | `at` | `returns_from(this.nodes.second)` | valid | valid |
-| `m[k]` | `invalidates(this.order), constructs(this.nodes.second), returns_from(this.nodes.second)` | **invalid** | valid |
+| `m[k]` | `one_of((), (invalidates(this.order), constructs(this.nodes.second))), returns_from(this.nodes.second)` | **invalid** | valid |
 | `rehash`, `reserve` | `invalidates(this.order)` | **invalid** | valid |
+| `try_emplace` | `one_of((), (invalidates(this.order), constructs(this.nodes.second, args...)))`, and returns a position | **invalid** | valid |
+| `insert_or_assign` | `one_of((assigns(this.nodes.second, v)), (invalidates(this.order), constructs(this.nodes.second, v)))`, and returns a position | **invalid** | valid, but see below |
 | `clear` | `destroys(this.nodes, this.order)` | **invalid** | **invalid** |
 
 * Dereferencing an iterator needs both dependencies, but the reference keeps
@@ -505,9 +513,25 @@ class [[clang::depends_on(nodes, order), clang::sequence(order)]] iterator;
   affects both. Helpers infer this too:
   `add(m, k, n) { m[k].push_back(n); }` has the contract
   `invalidates(m.order), invalidates(m.nodes.second.elements)`.
-* `m[k]` might insert, and might rehash. The checker accounts for both but
-  proves neither: it doesn't compare keys or know whether `find` succeeded.
-  The mapped type's default constructor is checked.
+* `m[k]`, `try_emplace` and `insert_or_assign` might insert, and might rehash.
+  The checker accounts for both but proves neither: it doesn't compare keys or
+  know whether `find` succeeded. The mapped type's selected constructor and
+  assignment are checked.
+* **Construction is conditional.** If the key exists, `try_emplace` doesn't run
+  the constructor. A constructor taking `Views& v` could call `v.clear()`, but
+  after `m.try_emplace(1, v)` the old views might still be there. That's what
+  the empty outcome is for. `insert_or_assign` always runs one of two
+  operations, so it doesn't have one.
+* **Assignment keeps the object, not its contents.** After
+  `m.insert_or_assign(1, vector<int>{})`, `v` is still valid and `v[0]` isn't.
+  That follows from `vector`'s own move assignment; the map just says
+  `assigns`. The new value can be for any key, so this applies to every vector
+  in the map.
+* **`pair<iterator, bool>`** has no annotation. A returned record with a single
+  handle and otherwise just scalars carries that handle's dependencies, so
+  `returns_from(nodes = this.nodes, order = this.order)` describes `r.first`,
+  and `r.second` depends on nothing. Structured bindings aren't supported, nor
+  is returning such a record from a checked function.
 * A lookup never depends on its key: `m.find(int(1))` is fine.
 * There is nothing about maps in Clang. `p->x` through a checked `operator->`
   means `(*p).x`; the pointer itself can't be stored.
@@ -542,10 +566,10 @@ class [[clang::depends_on(nodes, order), clang::sequence(order)]] iterator;
 | [`examples/place-sets/borrowed.cpp`](../examples/place-sets/borrowed.cpp), [`ranges.cpp`](../examples/place-sets/ranges.cpp) | `ranges::find` over temporary-backed `span`/`string_view`, and `vector(from_range, r)` over lazy transforms. |
 | [`examples/place-sets/table.cpp`](../examples/place-sets/table.cpp), [`checked-table.cpp`](../examples/place-sets/checked-table.cpp) | Self-referential tables across moves/copies and class-level `stores` invariants. |
 | [`examples/place-sets/owners.cpp`](../examples/place-sets/owners.cpp), [`dependencies.cpp`](../examples/place-sets/dependencies.cpp) | By-value owner storage flows (`owners.cpp`) and multi-dependency handles (`dependencies.cpp`). |
-| [`examples/place-sets/map.cpp`](../examples/place-sets/map.cpp) | What survives in a real `unordered_map`: iterators vs. references. |
+| [`examples/place-sets/map.cpp`](../examples/place-sets/map.cpp) | What survives rehashing, insertion, assignment and clearing in a real `unordered_map`: iterators, mapped vectors and their elements. |
 | [`examples/place-sets/vector.cpp`](../examples/place-sets/vector.cpp) | Standalone compile-only sketch of `vector` contracts without libc++ macros. |
 | `clang/test/SemaCXX/lifetime-place-*.cpp` | 29 header-free language tests covering every contract clause and inference rule. |
-| `libcxx/test/libcxx/**/lifetime-*.verify.cpp` | 22 libc++ verification tests across `vector`, `unordered_map`, `variant`, `algorithms`, and `ranges`. |
+| `libcxx/test/libcxx/**/lifetime-*.verify.cpp` | 24 libc++ verification tests across `vector`, `unordered_map`, `variant`, `algorithms`, and `ranges`. |
 
 ---
 
@@ -603,6 +627,10 @@ class [[clang::depends_on(nodes, order), clang::sequence(order)]] iterator;
   captures, at most one `transform` projection per pipeline, no passing a
   constructed pipeline across an inferred function boundary, and no hand-written
   `for` loops over lazy pipelines.
+* **`unordered_map` limits:** `erase`, `extract`, `merge`, `swap`, copies,
+  moves, `insert`, `emplace` and overloads with a hint have no contracts.
+  Keys are never compared, so an effect on one mapped value applies to all of
+  them. An initializer list needs scalar mapped values.
 * **Rejected constructs:** raw `new`/`delete`, casts, unions, placement new,
   coroutines, recursive inference without an explicit contract, indirect calls,
   and open virtual dispatch.

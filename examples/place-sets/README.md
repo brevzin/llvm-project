@@ -102,6 +102,21 @@ auto& x = v[0];
 row. That also applies to a helper like `add` in the example, whose inferred
 contract is `invalidates(m.order), invalidates(m.nodes.second.elements)`.
 
+`try_emplace` and `insert_or_assign` are different when the key exists:
+
+```cpp
+auto& v = m.at(1);
+auto& x = v[0];
+m.try_emplace(2);
+++x;            // OK, though an old iterator is no longer valid
+m.insert_or_assign(1, std::vector<int>{});
+v.push_back(1); // OK: v is still the same object
+++x;            // error
+```
+
+The checker doesn't compare keys: `m.insert_or_assign(2, ...)` would also
+invalidate `x`. `erase` isn't supported.
+
 ## A new vector object needn't have new storage
 
 [owners.cpp](owners.cpp) compares Peter Dimov's `const&` and by-value

@@ -899,6 +899,21 @@ class unordered_multimap;
     _LIBCPP_UNORDERED_MAP_AUDITED                                                                                      \
     _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__nodes__ = this.__nodes__, __order__ = this.__order__))
 
+// If the key is new, a node is constructed and the table might be rehashed. Otherwise, operator[] and try_emplace do
+// nothing, and in particular don't run a constructor, whereas insert_or_assign assigns to the mapped value. None of
+// them moves another element.
+#  define _LIBCPP_UNORDERED_MAP_TRY_EMPLACE                                                                            \
+    _LIBCPP_UNORDERED_MAP_AUDITED                                                                                      \
+    _LIBCPP_LIFETIME_TRUSTED(                                                                                          \
+        __one_of__((), (__invalidates__(this.__order__), __constructs__(this.__nodes__.second, __args...))),           \
+        __returns_from__(__nodes__ = this.__nodes__, __order__ = this.__order__))
+#  define _LIBCPP_UNORDERED_MAP_INSERT_OR_ASSIGN                                                                       \
+    _LIBCPP_UNORDERED_MAP_AUDITED                                                                                      \
+    _LIBCPP_LIFETIME_TRUSTED(                                                                                          \
+        __one_of__((__assigns__(this.__nodes__.second, __v)),                                                          \
+                   (__invalidates__(this.__order__), __constructs__(this.__nodes__.second, __v))),                     \
+        __returns_from__(__nodes__ = this.__nodes__, __order__ = this.__order__))
+
 template <class _Key,
           class _Tp,
           class _Hash  = hash<_Key>,
@@ -1135,12 +1150,14 @@ public:
 
 #  if _LIBCPP_STD_VER >= 17
   template <class... _Args>
+  _LIBCPP_UNORDERED_MAP_TRY_EMPLACE
   _LIBCPP_HIDE_FROM_ABI pair<iterator, bool> try_emplace(const key_type& __k, _Args&&... __args) {
     return __table_.__emplace_unique(
         piecewise_construct, std::forward_as_tuple(__k), std::forward_as_tuple(std::forward<_Args>(__args)...));
   }
 
   template <class... _Args>
+  _LIBCPP_UNORDERED_MAP_TRY_EMPLACE
   _LIBCPP_HIDE_FROM_ABI pair<iterator, bool> try_emplace(key_type&& __k, _Args&&... __args) {
     return __table_.__emplace_unique(
         piecewise_construct,
@@ -1159,6 +1176,7 @@ public:
   }
 
   template <class _Vp>
+  _LIBCPP_UNORDERED_MAP_INSERT_OR_ASSIGN
   _LIBCPP_HIDE_FROM_ABI pair<iterator, bool> insert_or_assign(const key_type& __k, _Vp&& __v) {
     pair<iterator, bool> __res = __table_.__emplace_unique(__k, std::forward<_Vp>(__v));
     if (!__res.second) {
@@ -1168,6 +1186,7 @@ public:
   }
 
   template <class _Vp>
+  _LIBCPP_UNORDERED_MAP_INSERT_OR_ASSIGN
   _LIBCPP_HIDE_FROM_ABI pair<iterator, bool> insert_or_assign(key_type&& __k, _Vp&& __v) {
     pair<iterator, bool> __res = __table_.__emplace_unique(std::move(__k), std::forward<_Vp>(__v));
     if (!__res.second) {
@@ -1321,14 +1340,12 @@ public:
 #  endif // _LIBCPP_STD_VER >= 20
 
   _LIBCPP_UNORDERED_MAP_AUDITED
-  _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__order__),
-                           __constructs__(this.__nodes__.second),
+  _LIBCPP_LIFETIME_TRUSTED(__one_of__((), (__invalidates__(this.__order__), __constructs__(this.__nodes__.second))),
                            __returns_from__(this.__nodes__.second))
   _LIBCPP_HIDE_FROM_ABI mapped_type& operator[](const key_type& __k);
 #  ifndef _LIBCPP_CXX03_LANG
   _LIBCPP_UNORDERED_MAP_AUDITED
-  _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__order__),
-                           __constructs__(this.__nodes__.second),
+  _LIBCPP_LIFETIME_TRUSTED(__one_of__((), (__invalidates__(this.__order__), __constructs__(this.__nodes__.second))),
                            __returns_from__(this.__nodes__.second))
   _LIBCPP_HIDE_FROM_ABI mapped_type& operator[](key_type&& __k);
 #  endif
@@ -1679,6 +1696,8 @@ const _Tp& unordered_map<_Key, _Tp, _Hash, _Pred, _Alloc>::at(const key_type& __
   return __i->second;
 }
 
+#  undef _LIBCPP_UNORDERED_MAP_INSERT_OR_ASSIGN
+#  undef _LIBCPP_UNORDERED_MAP_TRY_EMPLACE
 #  undef _LIBCPP_UNORDERED_MAP_POSITION
 #  undef _LIBCPP_UNORDERED_MAP_AUDITED
 

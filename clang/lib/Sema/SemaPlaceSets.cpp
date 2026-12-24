@@ -399,9 +399,30 @@ QualType inputType(const FunctionDecl *F, unsigned Param) {
   return F->getParamDecl(Param - hasReceiver(F))->getType();
 }
 
+// A product such as pair<iterator, bool> carries the dependencies of its only
+// handle. The other fields are scalars, so there is nothing else to name.
+const FieldDecl *carriedHandle(QualType T) {
+  auto *D = T->isReferenceType() ? nullptr : record(T);
+  if (!D || D->isUnion() || D->getNumBases() || D->isLambda() || handle(T) ||
+      region(T) || !D->hasTrivialDestructor())
+    return nullptr;
+  const FieldDecl *Result = nullptr;
+  for (auto *F : D->fields()) {
+    if (F->getType()->isArithmeticType())
+      continue;
+    if (Result || F->getType()->isReferenceType() ||
+        !supportedHandle(F->getType()))
+      return nullptr;
+    Result = F;
+  }
+  return Result;
+}
+
 QualType outputType(const FunctionDecl *F) {
   if (auto *Ctor = dyn_cast<CXXConstructorDecl>(F))
     return Ctor->getFunctionObjectParameterType();
+  if (auto *Field = carriedHandle(F->getReturnType()))
+    return Field->getType();
   return F->getReturnType();
 }
 
@@ -721,12 +742,13 @@ struct Contract : Effects {
 
   bool parse(const FunctionDecl *F, const FunctionDecl *Source) {
     // A forwarding pack binds as a unit, never as a single parameter at
-    // the spelling's index. Other contracts require a one-to-one mapping.
-    const ParmVarDecl *ForwardPack = nullptr;
-    if (Source->getNumParams() == 1 &&
-        Source->getParamDecl(0)->isParameterPack())
-      ForwardPack = Source->getParamDecl(0);
-    if (!ForwardPack && F->getNumParams() != Source->getNumParams())
+    // the spelling's index. The parameters before it, or all parameters of
+    // any other contract, require a one-to-one mapping.
+    unsigned Fixed = Source->getNumParams();
+    bool ForwardPack =
+        Fixed && Source->getParamDecl(Fixed - 1)->isParameterPack();
+    Fixed -= ForwardPack;
+    if (ForwardPack ? F->getNumParams() < Fixed : F->getNumParams() != Fixed)
       return false;
     StringRef Text = Source->getAttr<LifetimeCheckedAttr>()->getContract();
     auto word = [&]() { return Text.split(' ').first; };
@@ -747,7 +769,7 @@ struct Contract : Effects {
         P.Param = 0;
         T = cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
       } else {
-        for (unsigned I = 0; !ForwardPack && I != F->getNumParams(); ++I) {
+        for (unsigned I = 0; I != Fixed; ++I) {
           const auto *V = Source->getParamDecl(I);
           if (V->getIdentifier() && take(V->getName())) {
             P.Param = I + Offset;
@@ -1093,10 +1115,17 @@ struct Contract : Effects {
       if (Op == "one_of") {
         if (!Trusted || !Offset || !Outcomes.empty())
           return false;
+        bool Unchanged = false;
         do {
           if (!take("("))
             return false;
           auto &Arm = Outcomes.emplace_back();
+          // An operation that might do nothing has one empty outcome. Without
+          // it, a guarantee made by a constructor would look unconditional.
+          if (!Unchanged && take(")")) {
+            Unchanged = true;
+            continue;
+          }
           do {
             StringRef Kind = word();
             if (!take(Kind) || !take("(") || !operation(Arm, Kind) ||
@@ -1288,7 +1317,11 @@ struct Contract : Effects {
         if (!llvm::any_of(From,
                           [I](const Path &P) { return P.ResultPart == I; }))
           return false;
-    return Text.empty() && (!ForwardPack || Construct) &&
+    // Some outcome has to account for the forwarded arguments.
+    bool Forwards = Construct || llvm::any_of(Outcomes, [](const Effects &Arm) {
+                      return Arm.Construct.has_value();
+                    });
+    return Text.empty() && (!ForwardPack || Forwards) &&
            (!Construct || !storedHandle(Construct->Type) || Relocated) &&
            (Outcomes.empty() ||
             (!Storage && !Construct && !Assign && Kills.empty())) &&
@@ -2202,7 +2235,7 @@ class Checker {
     }
     auto Key = slot(Base);
     Value V;
-    if (isa<DeclRefExpr>(Base) && Slots.count(Key) &&
+    if (isa<DeclRefExpr, MemberExpr>(Base) && Slots.count(Key) &&
         !Slots.at(Key).Parts.empty())
       V = Slots.at(Key);
     else
@@ -2275,6 +2308,7 @@ class Checker {
   void initProduct(const Value &Local, const Expr *Init);
   bool declareOwners(const VarDecl *V);
   bool declareAggregate(const VarDecl *V);
+  bool declareCarrier(const VarDecl *V);
   void declare(const VarDecl *V);
   void leave(const Stmt *St, SourceLocation End);
   bool statement(const Stmt *St);
@@ -2679,6 +2713,13 @@ Value Checker::eval(const Expr *E, const Value *Init) {
       }
       return unsupported(E);
     }
+    // Select the handle of a returned product. As an object, the product is
+    // still a temporary. A variable has a slot for its handle, checked above.
+    if (Field == carriedHandle(M->getBase()->getType()))
+      if (auto *Temp =
+              dyn_cast<MaterializeTemporaryExpr>(M->getBase()->IgnoreParens()))
+        if (isa<CallExpr>(Temp->getSubExpr()))
+          return eval(Temp->getSubExpr());
     Value V = eval(M->getBase());
     if (Parent->hasAttr<LifetimeHandleAttr>()) {
       if (Field != handleField(Parent))
@@ -3848,7 +3889,9 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   if (!Source || !C.parse(F, Source) || !C.Trusted)
     return false;
   if (C.Construct) {
-    if (!C.From.empty() &&
+    // A reference result names the new object. A handle can name its position.
+    QualType Out = outputType(F);
+    if (!C.From.empty() && (Out->isReferenceType() || !handle(Out)) &&
         (C.From.size() != 1 ||
          C.From.front().Projections != C.Construct->Where ||
          !F->getReturnType()->isLValueReferenceType() ||
@@ -3858,7 +3901,7 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   }
   if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(F))
     return handle(Ctor->getFunctionObjectParameterType()) == !C.From.empty();
-  QualType T = F->getReturnType();
+  QualType T = outputType(F);
   if (hasReceiver(F)) {
     QualType Self = cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
     if (C.Adapt == Contract::Partial)
@@ -5200,12 +5243,29 @@ bool Checker::declareAggregate(const VarDecl *V) {
         use(Loan, Init->getExprLoc());
       }
     }
-    if (!IsDependency(Field) || Loan.Sources.empty()) {
+    if (!IsDependency(Field) || Loan.empty()) {
       error(V->getLocation(), "cannot establish stored dependency");
       return true;
     }
     Slots[{V, Field}] = Loan;
   }
+  expire(nullptr, V->getEndLoc());
+  return true;
+}
+
+// Keep the handle in a returned product in the slot of its own field. The
+// product isn't a handle, and its scalars don't depend on anything.
+bool Checker::declareCarrier(const VarDecl *V) {
+  auto *Field = carriedHandle(V->getType());
+  auto *Init = V->getInit();
+  if (auto *Clean = dyn_cast_or_null<ExprWithCleanups>(Init))
+    Init = Clean->getSubExpr();
+  if (!Field || !isa_and_nonnull<CallExpr>(Init))
+    return false;
+  Value Loan = eval(Init);
+  if (Loan.empty())
+    error(V->getLocation(), "cannot establish stored dependency");
+  Slots[{V, Field}] = Loan;
   expire(nullptr, V->getEndLoc());
   return true;
 }
@@ -5223,7 +5283,7 @@ void Checker::declare(const VarDecl *D) {
     expire(nullptr, D->getEndLoc());
     return;
   }
-  if (!T->isReferenceType() && declareAggregate(D))
+  if (declareCarrier(D) || (!T->isReferenceType() && declareAggregate(D)))
     return;
   if (T->isReferenceType() && handle(T)) {
     Slot Target = D->hasInit() ? slot(D->getInit()) : Slot{};

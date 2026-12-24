@@ -37,6 +37,25 @@ bool nested() {
     return v[0] == 43 && m.at(1).size() == 2 && m.size() == 2;
 }
 
+// Inserting can rehash, so it affects old iterators. Assigning can destroy the
+// old value's contents, so it also affects references to those.
+bool insert() {
+    Rows m;
+    m[1].push_back(42);
+    auto& v = m.at(1);
+    auto& x = v[0];
+    m.try_emplace(2);
+    ++x; // OK: insertion doesn't move an existing element.
+    if (x != 43)
+        return false;
+    m.insert_or_assign(1, std::vector<int>{});
+    v.push_back(1); // OK: v is still the same vector.
+
+    auto r = m.try_emplace(3, 2, 7); // The new vector is {7, 7}.
+    r.first->second.push_back(8);
+    return v.size() == 1 && r.second && m.at(3).size() == 3;
+}
+
 #ifdef BAD_MAP
 void stale_iterator() {
     Map m{{1, 42}};
@@ -94,8 +113,28 @@ void clear_map() {
     m.clear(); // expected-note {{dependency invalidated here}}
     v.clear(); // expected-error {{use of invalidated dependency}}
 }
+
+void old_iterator() {
+    Rows m;
+    m[1].push_back(42);
+    auto it = m.find(1);
+    m.try_emplace(2); // expected-note {{dependency invalidated here}}
+    it->second.clear(); // expected-error {{use of invalidated dependency 'order'}}
+}
+
+void assigned_value() {
+    Rows m;
+    m[1].push_back(42);
+    auto& v = m.at(1);
+    auto& x = v[0];
+    m.try_emplace(2);
+    ++x;
+    m.insert_or_assign(1, std::vector<int>{}); // expected-note {{dependency invalidated here}}
+    v.push_back(1);
+    ++x; // expected-error {{use of invalidated dependency}}
+}
 #endif
 
 int main() {
-    return !rehash() || !nested();
+    return !rehash() || !nested() || !insert();
 }
