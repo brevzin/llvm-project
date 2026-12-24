@@ -364,6 +364,7 @@ struct StoredRead {
 
 struct Inference {
   const ParmVarDecl *Callable = nullptr;
+  const ParmVarDecl *OwnerParameter = nullptr;
   SmallVector<const VarDecl *, 2> Captures;
   enum { Pending, Computing, Complete, Invalid } Status = Pending;
   bool OnDemand = false;
@@ -499,6 +500,21 @@ struct Contract : Effects {
     for (auto *P : F->parameters()) {
       QualType T = P->getType();
       auto *D = record(T);
+      // A value parameter owns a distinct object but can receive storage
+      // with live caller loans. Exclude other potential aliases for now.
+      if (!T->isReferenceType() && region(T)) {
+        auto *A = singleRegion(D);
+        if (isa<CXXMethodDecl>(F) || F->isOverloadedOperator() || !A ||
+            !A->getLayout() || A->getPackIndex() >= 0 ||
+            !A->getElement()->isArithmeticType() ||
+            llvm::any_of(F->parameters(), [P](const ParmVarDecl *Other) {
+              return Other != P && !Other->getType()->isArithmeticType();
+            }))
+          return false;
+        Infer.emplace();
+        Infer->OwnerParameter = P;
+        continue;
+      }
       if (!D || !D->isLambda())
         continue;
       if ((hasReceiver(F) &&
@@ -1975,6 +1991,12 @@ public:
       if (Spec.Infer)
         Spec.Infer->Status = Failed ? Inference::Invalid : Inference::Complete;
     });
+    if (Spec.Infer && Spec.Infer->OwnerParameter &&
+        !canDestroy(Spec.Infer->OwnerParameter->getType())) {
+      error(Spec.Infer->OwnerParameter->getLocation(),
+            "owner parameter requires verified destruction");
+      return;
+    }
     if (hasReceiver(Function)) {
       Place Self;
       Self.Receiver = true;
@@ -2499,11 +2521,35 @@ Value Checker::call(const CallExpr *E, const Value *Replacement,
   bool Callback = Spec.Infer && Spec.Infer->Callable && Op &&
                   Op->getOperator() == OO_Call && Op->getNumArgs() &&
                   forwardedParameter(Op->getArg(0)) == Spec.Infer->Callable;
-  for (unsigned I = Callback; I < E->getNumArgs(); ++I)
-    Args.push_back(eval(E->getArg(I)));
+  const ParmVarDecl *Owner = nullptr;
+  if (auto It = Specs.find(F->getCanonicalDecl());
+      It != Specs.end() && It->second.Infer)
+    Owner = It->second.Infer->OwnerParameter;
+  bool Independent = Owner != nullptr;
+  for (unsigned I = Callback; I < E->getNumArgs(); ++I) {
+    const Expr *Arg = E->getArg(I);
+    if (Owner && I == Owner->getFunctionScopeIndex()) {
+      // Construct into a distinct call-site slot. A copy leaves the source
+      // alone; a move redirects existing loans into this parameter.
+      Value Site(Place{nullptr, Arg});
+      eval(Arg, &Site);
+      Args.push_back(Site);
+    } else {
+      Args.push_back(eval(Arg));
+      if (Independent) {
+        // A transfer may only be sequenced against independent scalar reads.
+        const Expr *A = Arg->IgnoreParenImpCasts();
+        if (auto *D = dyn_cast<DeclRefExpr>(A))
+          Independent = D->getDecl()->getType()->isArithmeticType();
+        else
+          Independent = isa<IntegerLiteral, CXXBoolLiteralExpr,
+                            CharacterLiteral, FloatingLiteral>(A);
+      }
+    }
+  }
   if (Failed)
     return {};
-  if (Before != Mutations)
+  if (Before != Mutations && !Independent)
     return unsupported(E);
   if (Replacement)
     return replaceElement(E, Args, *Replacement);
@@ -3313,6 +3359,15 @@ void Checker::applyEffects(const Effects &E, const FunctionDecl *F,
 // ordinary slot dataflow. Restrict exported transfers to independent owners
 // of scalars: no hidden input loan can refer to a different generation.
 void Checker::trackStorage() {
+  if (auto *P = Spec.Infer->OwnerParameter) {
+    auto *A = singleRegion(record(P->getType()));
+    Path In{P->getFunctionScopeIndex(), false, {A}};
+    Witnesses.push_back({{P, A}, {In, {}}});
+    Slots[{P, A}] = bind(In, Inputs);
+    // Even an untouched allocation dies with the parameter at normal exit.
+    MovedInput = true;
+    return;
+  }
   if (hasReceiver(Function) || Spec.Infer->Callable ||
       !Function->getReturnType()->isVoidType() ||
       isa<CXXConstructorDecl>(Function))
@@ -3608,7 +3663,8 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     error(Loc, "unsupported call argument list");
     return {};
   }
-  if (C.Contextual || (!Call && (C.Rebind || C.Invoke))) {
+  if (C.Contextual || (!Call && (C.Rebind || C.Invoke ||
+                                 (C.Infer && C.Infer->OwnerParameter)))) {
     error(Loc, "cannot project a call requiring caller slots");
     return {};
   }
@@ -4631,7 +4687,8 @@ void Sema::CheckPlaceSetFunctions() {
       bool SelfRef = C.returnsSelf(F);
       if (llvm::any_of(F->parameters(), [&](const ParmVarDecl *P) {
             if ((C.Invoke && F->getParamDecl(C.Invoke->first.Param) == P) ||
-                (C.Infer && C.Infer->Callable == P))
+                (C.Infer &&
+                 (C.Infer->Callable == P || C.Infer->OwnerParameter == P)))
               return false;
             QualType T = P->getType();
             return handle(T) ? !supportedHandle(T)

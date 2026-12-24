@@ -12,11 +12,39 @@ struct [[clang::owns(items, int, disjoint)]] Box {
   [[clang::lifetime_checked(trusted, destroys(this.items))]] void reset();
 };
 
+template<class T>
+[[clang::lifetime_checked(trusted, from(t))]] T&& move(T& t);
+
 namespace [[clang::lifetime_checked]] app {
 Box copy(const Box &v, bool b) { // inspect-remark {{inferred lifetime contract for 'copy': none}}
   if (b)
     return v;
   return {};
+}
+Box value(Box v, bool b) {
+  if (b)
+    return v;
+  return {};
+}
+void consume(Box v) {} // inspect-remark {{destroys(v.items)}}
+int& dangling(Box v) {
+  return v.item(); // expected-error {{returned borrow is not covered}}
+}
+void pass_by_value(bool b) {
+  Box a(1);
+  int &x = a.item();
+  auto other = value(a, b);
+  other.reset();
+  consume(a);
+  ++x;
+  consume(move(a)); // expected-note {{borrow invalidated here}}
+  ++x; // expected-error {{use of invalidated borrow}}
+}
+void conditional(bool b) {
+  Box a(1);
+  int &x = a.item();
+  auto r = value(move(a), b); // expected-note {{borrow invalidated here}}
+  ++x; // expected-error {{use of invalidated borrow}}
 }
 Box construct() { return {42}; }
 Box unverified() {

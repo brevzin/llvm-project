@@ -18,6 +18,38 @@ V copy_or_empty(const V& v, bool b) {
   else
     return {};
 }
+V value_or_empty(V v, bool b) {
+  if (b)
+    return v;
+  else
+    return {};
+}
+void consume(V) {}
+int passed_by_copy(bool b) {
+  V a{42};
+  int& x = a[0];
+  auto r = value_or_empty(a, b);
+  r.clear();
+  consume(a);
+  return x;
+}
+int passed_by_move(bool b) {
+  V a{42};
+  int& x = a[0];
+  auto r = value_or_empty(std::move(a), b); // expected-note {{borrow invalidated here}}
+  (void)r;
+  return x; // expected-error {{use of invalidated borrow}}
+}
+int cleanup() {
+  V a{42};
+  int& x = a[0];
+  consume(std::move(a)); // expected-note {{borrow invalidated here}}
+  return x; // expected-error {{use of invalidated borrow}}
+}
+int temporary() {
+  auto r = value_or_empty(V{1, 2}, true);
+  return r[0];
+}
 V explicit_copy(const V& v) { return V(v); }
 V nonempty() { return {1, 2, 3}; }
 V repeated() { return V(3, 42); }

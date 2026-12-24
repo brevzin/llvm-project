@@ -1699,6 +1699,21 @@ just like `vector<int> tmp = v;`. `return {};` and `return {1, 2, 3};` use
 their selected constructors too. Unsupported constructors still fail closed,
 and the metadata for borrowed elements is still required at normal exits.
 
+### Step 38: the parameter is an owner too
+
+For an inferred free function with one by-value owner of a single disjoint
+arithmetic region and otherwise arithmetic value parameters, construct the
+parameter in its own call-site storage. This uses the actual argument AST:
+copying an lvalue leaves caller loans alone, while moving can transfer them
+into the parameter. An entry-allocation witness accounts for destruction on
+normal exit, even when the body never mentions the parameter. A reference to
+an element of an expiring parameter cannot be returned.
+
+This slice requires a verified destruction model. It doesn't assume an
+order for a mutating argument against other potentially dependent arguments;
+only simple independent scalar reads are admitted alongside it. In particular
+this does not yet model arbitrary by-value records or owners of descriptors.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)
