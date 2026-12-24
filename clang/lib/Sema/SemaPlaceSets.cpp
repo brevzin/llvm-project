@@ -12,6 +12,7 @@
 #include "clang/AST/StmtCXX.h"
 #include "clang/Sema/EnterExpressionEvaluationContext.h"
 #include "clang/Sema/Initialization.h"
+#include "clang/Sema/Lookup.h"
 #include "clang/Sema/Overload.h"
 #include "clang/Sema/Sema.h"
 #include "clang/Sema/SemaDiagnostic.h"
@@ -519,7 +520,8 @@ struct Contract : Effects {
   const LifetimeOwnsAttr *InitiallyEmpty = nullptr;
   struct Copy {
     const LifetimeOwnsAttr *Region;
-    bool List;
+    unsigned Param;
+    enum { Elements, List, Range } From;
   };
   std::optional<Copy> Copies;
   bool Appends = false;
@@ -818,7 +820,7 @@ struct Contract : Effects {
     if (Trusted && take("copies")) {
       auto *M = dyn_cast<CXXMethodDecl>(F);
       auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
-      if (!M || F->getNumParams() != 1 || !take("("))
+      if (!M || ForwardPack || !take("("))
         return false;
       if (!Ctor && (!Offset || M->getOverloadedOperator() != OO_Equal ||
                     !M->getReturnType()->isLValueReferenceType() ||
@@ -829,19 +831,28 @@ struct Contract : Effects {
       auto *A = singleRegion(M->getParent());
       if (!A)
         return false;
-      bool List = !F->getParamDecl(0)->getType()->isReferenceType();
-      if (List) {
-        if (!take(Source->getParamDecl(0)->getName()))
-          return false;
-      } else {
+      if (Text.split(' ').second.starts_with(". ")) {
         Path Src;
-        if (!(Ctor ? Ctor->isCopyConstructor()
+        if (F->getNumParams() != 1 ||
+            !(Ctor ? Ctor->isCopyConstructor()
                    : M->isCopyAssignmentOperator()) ||
             !path(Src) || Src.Param != Offset || Src.Projections.size() != 1 ||
             typedRegion(Src.Projections) != A || !Src.Any.isNull())
           return false;
+        Copies = Copy{A, Offset, Copy::Elements};
+      } else {
+        unsigned I = 0;
+        while (I != F->getNumParams() &&
+               !take(Source->getParamDecl(I)->getName()))
+          ++I;
+        if (I == F->getNumParams())
+          return false;
+        QualType T = F->getParamDecl(I)->getType();
+        bool Range = T->isReferenceType() || handle(T);
+        if (Range ? !Ctor : F->getNumParams() != 1)
+          return false;
+        Copies = Copy{A, I + Offset, Range ? Copy::Range : Copy::List};
       }
-      Copies = Copy{A, List};
       if (!take(")"))
         return false;
       if (!Ctor) {
@@ -1606,7 +1617,11 @@ struct State {
   }
 };
 static void join(State &Into, const State &Other);
-using Contracts = llvm::DenseMap<const FunctionDecl *, Contract>;
+// Node-based: checking one body can add the contracts of others.
+struct Contracts : std::map<const FunctionDecl *, Contract> {
+  llvm::SmallPtrSet<const FunctionDecl *, 16> Seen;
+};
+void addContracts(Sema &S, Contracts &Specs);
 
 // The initial destruction contract permits retiring owned descendants, but
 // no effects through external borrows. Prove that recursively for the live
@@ -1697,7 +1712,8 @@ class Checker {
   LoopFrame *Loop = nullptr;
   SmallVector<SourceLocation, 2> Calls;
   const ReturnStmt *CallbackResult = nullptr;
-  llvm::DenseMap<const Expr *, Slot> WriteOperands;
+  // Operands of an operation resolved by Sema on behalf of a contract.
+  llvm::DenseMap<const Expr *, Slot> Operands;
 
   void error(SourceLocation Loc, const Twine &Message) {
     if (Failed)
@@ -1959,13 +1975,15 @@ class Checker {
   Contents *contents(const Value &Storage, SourceLocation Loc);
   Value readStored(const Value &Storage, std::optional<unsigned> Index,
                    SourceLocation Loc);
-  Value makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
+  Value makeHandle(QualType T, const Value &Site, ArrayRef<QualType> Refs,
                    ArrayRef<Value> Args, SourceLocation Loc);
   Contents snapshot(const Value &Storage, const Contents &Data,
                     SourceLocation Loc);
   void copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
                     ArrayRef<Value> Args, const Value *Init,
                     SourceLocation Loc);
+  void copyRange(const Contract::Copy &Copy, const FunctionDecl *F,
+                 const Value &Range, const Value *Base, SourceLocation Loc);
   void relocate(const Contract &C, const Value &Base, SourceLocation Loc);
   void invokeOne(const Contract::Choice &C, const FunctionDecl *F,
                  ArrayRef<Value> Args, SourceLocation Loc);
@@ -2168,6 +2186,13 @@ class Checker {
       if (C->getCastKind() != CK_NoOp)
         break;
       Base = C->getSubExpr()->IgnoreParens();
+    }
+    // The place denoted by an operand is not that of any expression here.
+    if (auto It = Operands.find(Base); It != Operands.end()) {
+      const Value &V = Slots.at(It->second);
+      if (V.Parts.empty())
+        use(V, E->getExprLoc());
+      return V;
     }
     auto Key = slot(Base);
     Value V;
@@ -2573,7 +2598,7 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     error(E->getExprLoc(), "analysis step limit exceeded");
     return {};
   }
-  if (auto It = WriteOperands.find(E); It != WriteOperands.end()) {
+  if (auto It = Operands.find(E); It != Operands.end()) {
     const Value &V = Slots.at(It->second);
     use(V, E->getExprLoc());
     return V;
@@ -2776,7 +2801,7 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     unsigned Before = Mutations;
     SmallVector<Value, 4> Args;
     for (auto *A : C->arguments())
-      Args.push_back(eval(A));
+      Args.push_back(argument(A));
     if (Failed)
       return {};
     // Building a single backing array is sequenced left to right and
@@ -3430,11 +3455,9 @@ Value Checker::readStored(const Value &Storage, std::optional<unsigned> Index,
   return Loan;
 }
 
-Value Checker::makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
-                          ArrayRef<Value> Args, SourceLocation Loc) {
-  SmallVector<QualType, 4> Refs;
-  for (auto *P : F->parameters())
-    Refs.push_back(P->getType());
+Value Checker::makeHandle(QualType T, const Value &Site,
+                          ArrayRef<QualType> Refs, ArrayRef<Value> Args,
+                          SourceLocation Loc) {
   const CXXConversionDecl *Conversion = nullptr;
   auto *Ctor = selectConstructor(S, T, Refs, Loc, &Conversion);
   if (Ctor && Ctor->isCopyOrMoveConstructor() && Ctor->isTrivial()) {
@@ -3500,9 +3523,11 @@ void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
                            SourceLocation Loc) {
   QualType T = Copy.Region->getElement();
   Projection Region(Copy.Region);
-  Value Source = Args.back();
+  Value Source = Args[Copy.Param];
+  if (Copy.From == Copy.Range)
+    return copyRange(Copy, F, Source, Init, Loc);
   bool Empty = false;
-  if (Copy.List) {
+  if (Copy.From == Copy.List) {
     QualType Element;
     const Expr *Array =
         Source.Sources.size() == 1 ? Source.Sources.front().Temporary : nullptr;
@@ -3522,7 +3547,7 @@ void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
   if (Assign) {
     // The audited operator skips self-assignment. Matching may-sets alone
     // cannot prove this, e.g. for two elements of a nested collection.
-    if (!Copy.List && Target.hasUniquePath() &&
+    if (Copy.From != Copy.List && Target.hasUniquePath() &&
         Target.Sources == Source.Sources)
       return;
     if (Target.Sources.empty()) {
@@ -3548,7 +3573,8 @@ void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
   QualType Ref = S.Context.getLValueReferenceType(T.withConst());
   auto select = [&](auto Select) {
     auto *Op = Select(Ref);
-    if (Op && !Copy.List && Select(S.Context.getLValueReferenceType(T)) != Op)
+    if (Op && Copy.From != Copy.List &&
+        Select(S.Context.getLValueReferenceType(T)) != Op)
       error(Loc, "element copy depends on whether its source is const");
     return Op;
   };
@@ -3583,7 +3609,7 @@ void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
     return;
   }
   Contents *From = nullptr;
-  if (Copy.List) {
+  if (Copy.From == Copy.List) {
     auto I = Memory.Collections.find(
         {Source.Sources.front().Temporary, Projection{}});
     if (I != Memory.Collections.end())
@@ -3597,6 +3623,139 @@ void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
     return;
   }
   *To = snapshot(Source, *From, Loc);
+}
+
+// Resolve *range.begin() by the rules of a range-based for statement. Its
+// type and value category belong to the iterator, not to the contract.
+static Expr *rangeElement(Sema &S, Expr *Range, SourceLocation Loc) {
+  EnterExpressionEvaluationContext Unevaluated(
+      S, Sema::ExpressionEvaluationContext::Unevaluated);
+  DeclarationNameInfo Name(&S.Context.Idents.get("begin"), Loc);
+  LookupResult Members(S, Name, Sema::LookupMemberName);
+  Members.suppressDiagnostics();
+  if (auto *D = record(Range->getType()))
+    S.LookupQualifiedName(Members, const_cast<CXXRecordDecl *>(D));
+  OverloadCandidateSet Candidates(Loc, OverloadCandidateSet::CSK_Normal);
+  ExprResult Begin;
+  if (S.BuildForRangeBeginEndCall(Loc, Loc, Name, Members, &Candidates, Range,
+                                  &Begin) != Sema::FRS_Success)
+    return nullptr;
+  auto Element = S.BuildUnaryOp(nullptr, Loc, UO_Deref, Begin.get());
+  return Element.isUsable() ? Element.get() : nullptr;
+}
+
+// copies(range) promises T(*it) for each element, in order, with otherwise
+// lifetime-neutral iteration. As with writes(out, in), it does *not* promise
+// that either half is harmless. Check the read and the construction it feeds
+// zero or more times. A temporary element dies before the next one is read.
+void Checker::copyRange(const Contract::Copy &Copy, const FunctionDecl *F,
+                        const Value &Range, const Value *Base,
+                        SourceLocation Loc) {
+  QualType T = Copy.Region->getElement();
+  Value Target = Base ? Base->project(Projection(Copy.Region)) : Value();
+  auto *Param = F->getParamDecl(Copy.Param - hasReceiver(F));
+  QualType Type = Param->getType().getNonReferenceType();
+  Slot Position{Param, nullptr};
+  if (Range.empty() || Slots.count(Position)) {
+    error(Loc, "unknown or recursive range construction");
+    return;
+  }
+  auto *Operand = new (S.Context) OpaqueValueExpr(Loc, Type, VK_LValue);
+  const Expr *Read = rangeElement(S, Operand, Loc);
+  if (!Read) {
+    error(Loc, "cannot resolve the range's elements");
+    return;
+  }
+  QualType From = Read->getType();
+  bool Fresh = Read->isPRValue();
+  QualType Ref = Read->isLValue() ? S.Context.getLValueReferenceType(From)
+                                  : S.Context.getRValueReferenceType(From);
+  // An owner lends the elements in its region. A handle says what it reads
+  // through the contracts of begin() and the iterator's operator*.
+  const LifetimeOwnsAttr *Owned = nullptr;
+  if (region(Type)) {
+    Owned = singleRegion(record(Type));
+    if (!Owned || Fresh ||
+        !S.Context.hasSameUnqualifiedType(From, Owned->getElement())) {
+      error(Loc, "range does not yield the elements that it owns");
+      return;
+    }
+  }
+  Slots[Position] = Owned ? Range.project(Projection(Owned)) : Range;
+  Operands[Operand] = Position;
+  llvm::scope_exit Finish([&] {
+    Operands.erase(Operand);
+    Slots.erase(Position);
+  });
+  if (storedHandle(T)) {
+    auto *To = Base ? contents(Target, Loc) : nullptr;
+    if (!To) {
+      error(Loc, "cannot establish element copy endpoints");
+      return;
+    }
+    *To = Contents{false};
+    // Copying descriptors in order preserves what we know about each one.
+    if (Owned && S.Context.hasSameUnqualifiedType(From, T)) {
+      auto *Ctor = selectConstructor(S, T, Ref, Loc);
+      auto *Data = contents(Slots.at(Position), Loc);
+      if (!Data)
+        return;
+      if (!Ctor || !Ctor->isCopyConstructor() || !Ctor->isTrivial())
+        error(Loc, "cannot verify handle copy construction");
+      else
+        *To = snapshot(Slots.at(Position), *Data, Loc);
+      return;
+    }
+  }
+  if (Owned && storedHandle(From)) {
+    auto *Data = contents(Slots.at(Position), Loc);
+    if (!Data || (!Data->UnknownPrefix && Data->Items.empty()))
+      return; // An empty source constructs nothing.
+  }
+  Value Site(Place{nullptr, Read});
+  repeat(Loc, [&] {
+    unsigned Before = Mutations;
+    Value Element = Slots.at(Position);
+    if (!Owned)
+      Element = eval(Read, &Site);
+    else if (storedHandle(From))
+      Element = readStored(Element, std::nullopt, Loc);
+    if (Failed)
+      return;
+    if (Before != Mutations) {
+      error(Loc, "reading a range element must be lifetime-neutral");
+      return;
+    }
+    if (Fresh) {
+      if (handle(From))
+        Element.Object = Site.Sources.front();
+      else
+        Element = Site;
+    }
+    if (storedHandle(T)) {
+      Value Item = makeHandle(T, Target, Ref, Element, Loc);
+      if (!Failed && Item.Sources.empty())
+        error(Loc, "cannot establish stored dependency");
+      if (Failed)
+        return;
+      if (llvm::any_of(Item.Sources, [&](const Place &P) {
+            return P.sameRoot(Site.Sources.front());
+          })) {
+        error(Loc, "stored dependency refers to a temporary element of the "
+                   "range");
+        S.Diag(Loc, diag::note_place_set)
+            << ("each '" + From.getAsString(S.Context.getPrintingPolicy()) +
+                "' is destroyed before the next is read");
+        return;
+      }
+      if (auto *To = contents(Target, Loc))
+        To->add(Item, false);
+    } else if (!T->isArithmeticType() || !From->isArithmeticType())
+      construct(Copy.Region, Base, Ref, Element, Loc);
+    // The iterator is still needed to advance.
+    if (!Failed)
+      use(Slots.at(Position), Loc);
+  });
 }
 
 // The library selects the reference used for each old element (for example,
@@ -4188,7 +4347,17 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   }
   Contract Trusted;
   auto I = Specs.find(F->getCanonicalDecl());
-  if (I == Specs.end() && !trustedContract(F, Trusted)) {
+  bool Imported = I == Specs.end() && trustedContract(F, Trusted);
+  if (I == Specs.end() && !Imported) {
+    // An operation resolved for a contract might not be named by the actual
+    // implementation, e.g. if that unwraps its iterators. Check its body too.
+    if (!F->isDefined() && contractSource(F) && F->isImplicitlyInstantiable())
+      S.InstantiateFunctionDefinition(Loc, const_cast<FunctionDecl *>(F),
+                                      /*Recursive=*/true);
+    addContracts(S, Specs);
+    I = Specs.find(F->getCanonicalDecl());
+  }
+  if (I == Specs.end() && !Imported) {
     error(Loc, "call to '" + F->getNameAsString() +
                    "' has no verified lifetime contract");
     return {};
@@ -4356,7 +4525,10 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   Value Inserted;
   if (C.Construct && storedHandle(C.Construct->getElement())) {
     Value Storage = Args.front().project(Projection(C.Construct));
-    Inserted = makeHandle(C.Construct->getElement(), Storage, F,
+    SmallVector<QualType, 4> Refs;
+    for (auto *P : F->parameters())
+      Refs.push_back(P->getType());
+    Inserted = makeHandle(C.Construct->getElement(), Storage, Refs,
                           Args.drop_front(), Loc);
     if (Inserted.Sources.empty()) {
       error(Loc, "cannot establish stored dependency");
@@ -4591,7 +4763,7 @@ void Checker::invokeOne(const Contract::Choice &C, const FunctionDecl *F,
 void Checker::applyWrites(const Contract::Write &W, const FunctionDecl *F,
                           ArrayRef<Value> Args, SourceLocation Loc) {
   if (Args[W.Input].Sources.empty() || Args[W.Output].Sources.empty() ||
-      !WriteOperands.empty()) {
+      !Operands.empty()) {
     error(Loc, "unknown or recursive output operation");
     return;
   }
@@ -4621,10 +4793,12 @@ void Checker::applyWrites(const Contract::Write &W, const FunctionDecl *F,
   Slot Output{F->getParamDecl(W.Output), nullptr};
   Slots[Input] = Args[W.Input];
   Slots[Output] = Args[W.Output];
-  WriteOperands[In] = Input;
-  WriteOperands[Out] = Output;
+  Slots[Input].Object.reset();
+  Slots[Output].Object.reset();
+  Operands[In] = Input;
+  Operands[Out] = Output;
   llvm::scope_exit Finish([&] {
-    WriteOperands.clear();
+    Operands.clear();
     Slots.erase(Input);
     Slots.erase(Output);
   });
@@ -5163,6 +5337,142 @@ bool Checker::statement(const Stmt *St) {
   return false;
 }
 
+void addContract(Sema &S, Contracts &Specs, const FunctionDecl *F) {
+  if (F->isInvalidDecl() || !available(F))
+    return;
+  auto *A = F->getAttr<LifetimeCheckedAttr>();
+  SourceLocation Loc = A ? A->getLocation() : F->getLocation();
+  auto *First = F->getCanonicalDecl();
+  auto *Interface = First->getAttr<LifetimeCheckedAttr>();
+  bool External =
+      Interface && Interface->getContract().starts_with("external ");
+  if (External && First != F && !A)
+    return; // the declaration already schedules the definition
+  Contract C;
+  // A conditional handle model outside its domain must not grant a
+  // contract, nor should its instantiation break ordinary unchecked users.
+  if (F->isTemplateInstantiation()) {
+    auto Inactive = [](QualType T) {
+      const auto *D = record(T);
+      return D && D->hasAttr<LifetimeHandleAttr>() && !handle(T);
+    };
+    if ((isa<CXXMethodDecl>(F) && !cast<CXXMethodDecl>(F)->isStatic() &&
+         Inactive(cast<CXXMethodDecl>(F)->getFunctionObjectParameterType())) ||
+        llvm::any_of(F->parameters(),
+                     [&](auto *P) { return Inactive(P->getType()); }))
+      return;
+  }
+  // An inline method specialization can be instantiated independently in
+  // multiple modules. Treat equivalent declarations as one checked entity.
+  bool Redeclared =
+      F->getPreviousDecl() || (!External && F != F->getMostRecentDecl());
+  if (Redeclared && A && F->isTemplateInstantiation() && !External)
+    Redeclared = llvm::any_of(F->redecls(), [A](const FunctionDecl *D) {
+      auto *Other = D->getAttr<LifetimeCheckedAttr>();
+      return !Other || Other->getContract() != A->getContract();
+    });
+  // A library template can opt into body inference only when called by
+  // checked code. Its other specializations must remain usable as before.
+  bool Lazy =
+      A && A->getContract().trim() == "infer" && F->isTemplateInstantiation();
+  auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
+  if (Ctor && Ctor->isDefaulted() && invariant(Ctor->getParent()))
+    return; // Check the compiler-selected field operations at construction.
+  if (Redeclared ||
+      (External && llvm::any_of(F->redecls(),
+                                [F](const FunctionDecl *D) {
+                                  return D->hasAttr<AsmLabelAttr>() ||
+                                         (D != F &&
+                                          D->hasAttr<LifetimeCheckedAttr>());
+                                })) ||
+      F->isVariadic() ||
+      (Ctor && !handle(Ctor->getFunctionObjectParameterType()) &&
+       !scalarRecord(Ctor->getFunctionObjectParameterType()) &&
+       !invariant(Ctor->getParent())) ||
+      (isa<CXXMethodDecl>(F) && cast<CXXMethodDecl>(F)->isVirtual())) {
+    if (!Lazy)
+      S.Diag(Loc, diag::err_place_set) << "unsupported checked declaration";
+    return;
+  }
+  if (A && A->getContract().trim() == "effects_of") {
+    if (!projectCall(F, C.Project.emplace())) {
+      // Unsupported template specializations remain usable by unchecked
+      // callers, but do not acquire a contract.
+      if (!F->isTemplateInstantiation())
+        S.Diag(Loc, diag::err_place_set) << "expected a single forwarded call";
+      return;
+    }
+    Specs.try_emplace(First, std::move(C));
+    return;
+  }
+  if (A && !Lazy && (!C.parse(F, F) || C.Trusted)) {
+    S.Diag(Loc, diag::err_place_set) << "invalid lifetime contract";
+    return;
+  }
+  if (!C.External && !F->doesThisDeclarationHaveABody()) {
+    S.Diag(Loc, diag::err_place_set)
+        << "checked function requires a definition";
+    return;
+  }
+  if (!A && C.closureFactory(F)) {
+    Specs.try_emplace(First, std::move(C));
+    return;
+  }
+  if ((!A || Lazy) && !C.deduce(F))
+    C.Infer.reset();
+  if (Lazy) {
+    if (!C.Infer)
+      return;
+    C.Infer->OnDemand = true;
+  }
+  if (!C.Contextual) {
+    // A by-value view can lend an iterator of a different handle type.
+    // Require signature candidates only for fixed contracts. Inference
+    // establishes and checks the actual origins at each return instead.
+    if (!C.Infer)
+      C.defaultResult(F);
+    auto T = F->getReturnType();
+    bool HasDependencies =
+        (Ctor && handle(Ctor->getFunctionObjectParameterType())) ||
+        T->isReferenceType() || handle(T);
+    bool SelfRef = C.returnsSelf(F);
+    if (llvm::any_of(F->parameters(), [&](const ParmVarDecl *P) {
+          if ((C.Invoke && F->getParamDecl(C.Invoke->first.Param) == P) ||
+              (C.Infer &&
+               (C.Infer->Callable == P || C.Infer->OwnerParameter == P)))
+            return false;
+          QualType T = P->getType();
+          return handle(T) ? !supportedHandle(T)
+                           : !T->isReferenceType() && !T->isArithmeticType() &&
+                                 !stateless(T);
+        })) {
+      if (!Lazy)
+        S.Diag(Loc, diag::err_place_set) << "unsupported parameter type";
+      return;
+    }
+    if (F->isDependentContext() || (C.namesHandleSlot(F) && !SelfRef) ||
+        (handle(T) && !supportedHandle(T)) ||
+        (!T->isVoidType() && !T->isArithmeticType() && !HasDependencies &&
+         !(C.Infer && (C.Infer->ReturnsCallable ||
+                       !C.Infer->ResultRegions.empty() || stateless(T)))) ||
+        (T->isReferenceType() && !SelfRef && !(C.Infer && storedHandle(T)) &&
+         !supportedElement(T.getNonReferenceType()) && !invariant(record(T))) ||
+        (!C.Infer && HasDependencies != !C.From.empty())) {
+      if (!Lazy)
+        S.Diag(Loc, diag::err_place_set)
+            << "unsupported result type or missing/misplaced 'from'";
+      return;
+    }
+  }
+  Specs.try_emplace(First, std::move(C));
+}
+
+void addContracts(Sema &S, Contracts &Specs) {
+  for (unsigned I = 0; I != S.PlaceSetFunctions.size(); ++I)
+    if (const auto *F = S.PlaceSetFunctions[I]; Specs.Seen.insert(F).second)
+      addContract(S, Specs, F);
+}
+
 } // namespace
 
 void clang::checkPlaceSetInvariant(Sema &S, const CXXRecordDecl *Record) {
@@ -5202,154 +5512,22 @@ void clang::checkPlaceSetInvariant(Sema &S, const CXXRecordDecl *Record) {
 
 void Sema::CheckPlaceSetFunctions() {
   Contracts Specs;
-  for (const auto *F : PlaceSetFunctions) {
-    if (F->isInvalidDecl() || !available(F))
-      continue;
-    auto *A = F->getAttr<LifetimeCheckedAttr>();
-    SourceLocation Loc = A ? A->getLocation() : F->getLocation();
-    auto *First = F->getCanonicalDecl();
-    auto *Interface = First->getAttr<LifetimeCheckedAttr>();
-    bool External =
-        Interface && Interface->getContract().starts_with("external ");
-    if (External && First != F && !A)
-      continue; // the declaration already schedules the definition
-    Contract C;
-    // A conditional handle model outside its domain must not grant a
-    // contract, nor should its instantiation break ordinary unchecked users.
-    if (F->isTemplateInstantiation()) {
-      auto Inactive = [](QualType T) {
-        const auto *D = record(T);
-        return D && D->hasAttr<LifetimeHandleAttr>() && !handle(T);
-      };
-      if ((isa<CXXMethodDecl>(F) && !cast<CXXMethodDecl>(F)->isStatic() &&
-           Inactive(
-               cast<CXXMethodDecl>(F)->getFunctionObjectParameterType())) ||
-          llvm::any_of(F->parameters(),
-                       [&](auto *P) { return Inactive(P->getType()); }))
-        continue;
-    }
-    // An inline method specialization can be instantiated independently in
-    // multiple modules. Treat equivalent declarations as one checked entity.
-    bool Redeclared =
-        F->getPreviousDecl() || (!External && F != F->getMostRecentDecl());
-    if (Redeclared && A && F->isTemplateInstantiation() && !External)
-      Redeclared = llvm::any_of(F->redecls(), [A](const FunctionDecl *D) {
-        auto *Other = D->getAttr<LifetimeCheckedAttr>();
-        return !Other || Other->getContract() != A->getContract();
-      });
-    // A library template can opt into body inference only when called by
-    // checked code. Its other specializations must remain usable as before.
-    bool Lazy =
-        A && A->getContract().trim() == "infer" && F->isTemplateInstantiation();
-    auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
-    if (Ctor && Ctor->isDefaulted() && invariant(Ctor->getParent()))
-      continue; // Check the compiler-selected field operations at construction.
-    if (Redeclared ||
-        (External && llvm::any_of(F->redecls(),
-                                  [F](const FunctionDecl *D) {
-                                    return D->hasAttr<AsmLabelAttr>() ||
-                                           (D != F &&
-                                            D->hasAttr<LifetimeCheckedAttr>());
-                                  })) ||
-        F->isVariadic() ||
-        (Ctor && !handle(Ctor->getFunctionObjectParameterType()) &&
-         !scalarRecord(Ctor->getFunctionObjectParameterType()) &&
-         !invariant(Ctor->getParent())) ||
-        (isa<CXXMethodDecl>(F) && cast<CXXMethodDecl>(F)->isVirtual())) {
-      if (!Lazy)
-        Diag(Loc, diag::err_place_set) << "unsupported checked declaration";
-      continue;
-    }
-    if (A && A->getContract().trim() == "effects_of") {
-      if (!projectCall(F, C.Project.emplace())) {
-        // Unsupported template specializations remain usable by unchecked
-        // callers, but do not acquire a contract.
-        if (!F->isTemplateInstantiation())
-          Diag(Loc, diag::err_place_set) << "expected a single forwarded call";
-        continue;
-      }
-      Specs.try_emplace(First, std::move(C));
-      continue;
-    }
-    if (A && !Lazy && (!C.parse(F, F) || C.Trusted)) {
-      Diag(Loc, diag::err_place_set) << "invalid lifetime contract";
-      continue;
-    }
-    if (!C.External && !F->doesThisDeclarationHaveABody()) {
-      Diag(Loc, diag::err_place_set)
-          << "checked function requires a definition";
-      continue;
-    }
-    if (!A && C.closureFactory(F)) {
-      Specs.try_emplace(First, std::move(C));
-      continue;
-    }
-    if ((!A || Lazy) && !C.deduce(F))
-      C.Infer.reset();
-    if (Lazy) {
-      if (!C.Infer)
-        continue;
-      C.Infer->OnDemand = true;
-    }
-    if (!C.Contextual) {
-      // A by-value view can lend an iterator of a different handle type.
-      // Require signature candidates only for fixed contracts. Inference
-      // establishes and checks the actual origins at each return instead.
-      if (!C.Infer)
-        C.defaultResult(F);
-      auto T = F->getReturnType();
-      bool HasDependencies =
-          (Ctor && handle(Ctor->getFunctionObjectParameterType())) ||
-          T->isReferenceType() || handle(T);
-      bool SelfRef = C.returnsSelf(F);
-      if (llvm::any_of(F->parameters(), [&](const ParmVarDecl *P) {
-            if ((C.Invoke && F->getParamDecl(C.Invoke->first.Param) == P) ||
-                (C.Infer &&
-                 (C.Infer->Callable == P || C.Infer->OwnerParameter == P)))
-              return false;
-            QualType T = P->getType();
-            return handle(T) ? !supportedHandle(T)
-                             : !T->isReferenceType() &&
-                                   !T->isArithmeticType() && !stateless(T);
-          })) {
-        if (!Lazy)
-          Diag(Loc, diag::err_place_set) << "unsupported parameter type";
-        continue;
-      }
-      if (F->isDependentContext() || (C.namesHandleSlot(F) && !SelfRef) ||
-          (handle(T) && !supportedHandle(T)) ||
-          (!T->isVoidType() && !T->isArithmeticType() && !HasDependencies &&
-           !(C.Infer && (C.Infer->ReturnsCallable ||
-                         !C.Infer->ResultRegions.empty() || stateless(T)))) ||
-          (T->isReferenceType() && !SelfRef && !(C.Infer && storedHandle(T)) &&
-           !supportedElement(T.getNonReferenceType()) &&
-           !invariant(record(T))) ||
-          (!C.Infer && HasDependencies != !C.From.empty())) {
-        if (!Lazy)
-          Diag(Loc, diag::err_place_set)
-              << "unsupported result type or missing/misplaced 'from'";
-        continue;
-      }
-    }
-    Specs.try_emplace(First, std::move(C));
-  }
   llvm::SmallPtrSet<const FunctionDecl *, 16> Checked;
-  // Constructor overload resolution can instantiate templates. A late body
-  // must not invalidate this traversal or silently miss contract validation.
-  auto Scheduled = std::move(PlaceSetFunctions);
-  for (auto *F : Scheduled) {
-    auto *First = F->getCanonicalDecl();
-    if (!Checked.insert(First).second)
-      continue;
-    auto I = Specs.find(First);
-    if (I != Specs.end() && !I->second.Contextual && !I->second.Factory &&
-        !I->second.Project && !(I->second.Infer && I->second.Infer->OnDemand))
-      if (auto *Definition = F->getDefinition())
-        Checker(*this, Specs, Definition, I->second).run();
-  }
-  if (!PlaceSetFunctions.empty()) {
-    Diag(PlaceSetFunctions.front()->getLocation(), diag::err_place_set)
-        << "late instantiation during lifetime checking";
+  // Resolving an operation can instantiate templates, whose bodies have to be
+  // checked in turn. Don't let them invalidate the traversal.
+  while (!PlaceSetFunctions.empty()) {
+    addContracts(*this, Specs);
+    auto Scheduled = std::move(PlaceSetFunctions);
     PlaceSetFunctions.clear();
+    for (auto *F : Scheduled) {
+      auto *First = F->getCanonicalDecl();
+      if (!Checked.insert(First).second)
+        continue;
+      auto I = Specs.find(First);
+      if (I != Specs.end() && !I->second.Contextual && !I->second.Factory &&
+          !I->second.Project && !(I->second.Infer && I->second.Infer->OnDemand))
+        if (auto *Definition = F->getDefinition())
+          Checker(*this, Specs, Definition, I->second).run();
+    }
   }
 }

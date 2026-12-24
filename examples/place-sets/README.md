@@ -22,9 +22,10 @@ It also tests `count`, `uniq -c` and the examples below.
 
 [vector.cpp](vector.cpp) is a **compile-only** interface sketch with checked
 iterator operations and trusted storage primitives. It uses `copies(init)`
-for the initializer list and `copies(src.elements)` for the vector.
-The same clauses on assignment additionally check possible assignment into
-existing elements. Neither constructor needs an element-type whitelist.
+for the initializer list, `copies(src.elements)` for the vector and
+`copies(range)` for `from_range`. The first two on assignment additionally
+check possible assignment into existing elements. No constructor needs an
+element-type whitelist.
 
 ```sh
 build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \

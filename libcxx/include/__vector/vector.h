@@ -57,6 +57,7 @@
 #include <__type_traits/is_pointer.h>
 #include <__type_traits/is_same.h>
 #include <__type_traits/is_trivially_relocatable.h>
+#include <__type_traits/remove_cvref.h>
 #include <__type_traits/type_identity.h>
 #include <__utility/declval.h>
 #include <__utility/exception_guard.h>
@@ -234,7 +235,13 @@ public:
   }
 
 #if _LIBCPP_STD_VER >= 23
+  // With a known size, construct each element in place from *first. The other
+  // path also relocates the elements constructed so far, which isn't modeled.
   template <_ContainerCompatibleRange<_Tp> _Range>
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR
+  _LIBCPP_LIFETIME_WHEN((ranges::forward_range<_Range> || ranges::sized_range<_Range>) &&
+                        __lifetime_range<remove_cvref_t<_Range>>::value)
+  _LIBCPP_LIFETIME_TRUSTED(__copies__(__range))
   _LIBCPP_HIDE_FROM_ABI constexpr vector(
       from_range_t, _Range&& __range, const allocator_type& __alloc = allocator_type())
       : __alloc_(__alloc) {

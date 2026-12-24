@@ -429,6 +429,13 @@ struct __lifetime_position<back_insert_iterator<vector<_Tp>>> {
   enum { scalar = false, input = false, append = true };
 };
 
+// Ranges whose begin, end, size and traversal have been audited. Reading an
+// element is checked separately, so say nothing here about the element type.
+template <class>
+struct __lifetime_range : false_type {};
+template <class _Tp>
+struct __lifetime_range<vector<_Tp> > : integral_constant<bool, !__is_same(_Tp, bool)> {};
+
 template <class>
 struct __lifetime_scalar_source : false_type {};
 template <class _Tp>

@@ -6,9 +6,12 @@
 #include <cstddef>
 #include <initializer_list>
 #include <iterator>
+#include <ranges>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace blog {
 
@@ -71,6 +74,11 @@ public:
 
     [[clang::lifetime_checked(trusted, copies(src.elements))]]
     vector(const vector& src);
+
+    // The iterator's operator* determines the source of each element.
+    template<std::ranges::forward_range R>
+    [[clang::lifetime_checked(trusted, copies(range))]]
+    vector(std::from_range_t, R&& range);
 
     [[clang::lifetime_checked(trusted, copies(src.elements), from(this))]]
     vector& operator=(const vector& src);
@@ -168,6 +176,10 @@ void copies() {
     a = b;
     b.clear();
     (void)a.front()[0];
+
+    std::vector<std::string> words{"hello"};
+    vector<std::string_view> c(std::from_range, words);
+    (void)c.front()[0];
 }
 
 void nested() {
@@ -180,6 +192,12 @@ void nested() {
 }
 
 #ifdef BAD_VECTOR
+void range() {
+    std::vector<std::string> words{"hello"};
+    vector<std::string_view> v(std::from_range, words);
+    words.clear(); // expected-note {{dependency invalidated here}}
+    (void)v.front()[0]; // expected-error {{use of invalidated dependency}}
+}
 void overwritten() {
     V a{1}, b{2};
     int& old = a[0];

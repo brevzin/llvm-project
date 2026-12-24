@@ -1,0 +1,163 @@
+// Copyright Jump Trading LLC
+// RUN: %clang_cc1 -std=c++26 -fsyntax-only -verify %s
+// RUN: %clang_cc1 -std=c++26 -fsyntax-only -Rlifetime-contract -verify=expected,inspect -verify-ignore-unexpected=remark %s
+
+struct tag_t {};
+inline constexpr tag_t tag{};
+
+struct [[clang::depends_on(target)]] Ref {
+  [[clang::points_into(target)]] const int *p;
+  [[clang::lifetime_checked(trusted, from(x))]] Ref(const int &x);
+  [[clang::returns_from(this.target)]] const int &get() const { return *p; }
+};
+
+template<class T>
+struct [[clang::owns(items, T, disjoint)]] Bag {
+  [[clang::lifetime_checked(trusted, empty(this.items))]] Bag();
+  template<class R>
+  [[clang::lifetime_checked(trusted, copies(range))]] Bag(tag_t, R &&range);
+
+  [[clang::lifetime_checked(trusted, from_at(this.items, i))]] T &operator[](unsigned i);
+  [[clang::lifetime_checked(trusted, clears(this.items))]] void clear();
+  [[clang::lifetime_checked(trusted, destroys(this.items), from(this.items))]] T &replace();
+  T *begin();
+  const T *begin() const;
+};
+
+// Three views of the same integers: by reference, by value, and as handles.
+struct [[clang::lifetime_handle]] Window {
+  int *p;
+  [[clang::lifetime_checked(trusted, from(b.items))]] Window(Bag<int> &b);
+  [[clang::lifetime_checked]] int *begin() const { return p; }
+};
+struct [[clang::depends_on(items)]] Values {
+  struct [[clang::depends_on(items)]] iterator {
+    [[clang::points_into(items)]] int *p;
+    [[clang::lifetime_checked]] int operator*() const { return *p; }
+  };
+  [[clang::lifetime_checked(trusted, from(b.items))]] Values(Bag<int> &b);
+  [[clang::lifetime_checked(trusted, from(this.items))]] iterator begin();
+};
+struct [[clang::depends_on(items)]] Refs {
+  struct [[clang::depends_on(items)]] iterator {
+    [[clang::lifetime_checked(trusted, from(this.items))]] Ref operator*() const;
+  };
+  [[clang::lifetime_checked(trusted, from(b.items))]] Refs(Bag<int> &b);
+  [[clang::lifetime_checked(trusted, from(this.items))]] iterator begin();
+};
+
+struct [[clang::depends_on(items)]] Unchecked {
+  [[clang::lifetime_checked(trusted, from(b.items))]] Unchecked(Bag<int> &b);
+  int *begin();
+};
+// Reading an element replaces the storage that the next one would be in.
+struct [[clang::lifetime_handle]] Draining {
+  struct [[clang::lifetime_handle]] iterator {
+    Bag<int> *p;
+    [[clang::lifetime_checked(effects_of)]] int &operator*() { return p->replace(); }
+  };
+  [[clang::lifetime_checked(trusted, from(b))]] Draining(Bag<int> &b);
+  [[clang::lifetime_checked(trusted, from(origin(this)))]] iterator begin();
+};
+
+// Here the element type can tell which reference the range yields.
+struct [[clang::owns(state, int, disjoint)]] Entry {
+  [[clang::lifetime_checked(trusted, destroys(e.state))]] Entry(Entry &e);
+  [[clang::lifetime_checked(trusted)]] Entry(const Entry &);
+};
+struct Unknown { Unknown(const int &); };
+
+namespace [[clang::lifetime_checked]] app {
+// inspect-remark@+1 {{stores(result.items, b.items)}}
+Bag<Ref> collect(Bag<int> &b) { return Bag<Ref>(tag, b); }
+// inspect-remark@+1 {{stores(result.items, b.items)}}
+Bag<Ref> relay(Bag<int> &b) { return collect(b); }
+// inspect-remark@+1 {{stores(result.items, origin(w))}}
+Bag<Ref> through(Window w) { return Bag<Ref>(tag, w); }
+
+int references() {
+  Bag<int> a, b;
+  auto x = relay(a);
+  auto y = through(b);
+  a.clear(); // expected-note {{dependency invalidated here}}
+  int n = y[0].get();
+  return n + x[0].get(); // expected-error {{use of invalidated dependency}}
+}
+int owned_values() {
+  Bag<int> a;
+  Bag<int> x(tag, a), y(tag, Values(a));
+  a.clear();
+  return x[0] + y[0];
+}
+int handles() {
+  Bag<int> a;
+  Bag<Ref> x(tag, Refs(a));
+  int n = x[0].get();
+  a.clear(); // expected-note {{dependency invalidated here}}
+  return n + x[0].get(); // expected-error {{use of invalidated dependency}}
+}
+void temporaries() {
+  Bag<int> a;
+  Bag<Ref> x(tag, Values(a)); // expected-error {{stored dependency refers to a temporary element of the range}}
+  // expected-note@-1 {{each 'int' is destroyed before the next is read}}
+}
+void stale() {
+  Bag<int> a;
+  Window w(a);
+  a.clear(); // expected-note {{dependency invalidated here}}
+  Bag<int> x(tag, w); // expected-error {{use of invalidated dependency}}
+}
+Bag<Ref> escape() {
+  Bag<int> a;
+  return Bag<Ref>(tag, a); // expected-error {{stored dependency escapes its source}}
+}
+
+// Copying descriptors keeps each one's own source. Their old slots can go.
+int descriptors() {
+  Bag<int> a, b;
+  Bag<Ref> x(tag, a);
+  Bag<Ref> y(tag, x);
+  x.clear();
+  int n = y[0].get();
+  a.clear(); // expected-note {{dependency invalidated here}}
+  return n + y[0].get(); // expected-error {{use of invalidated dependency}}
+}
+Bag<Ref> copy(const Bag<Ref> &x) { // inspect-remark {{stores(result.items, origin(x.items[all])), reads(x.items[all])}}
+  return Bag<Ref>(tag, x);
+}
+
+// The iterator, not the contract, says whether the source is const.
+Bag<Entry> from_mutable(Bag<Entry> &b) { // inspect-remark {{destroys(b.items.state)}}
+  return Bag<Entry>(tag, b);
+}
+Bag<Entry> from_const(const Bag<Entry> &b) { // inspect-remark {{inferred lifetime contract for 'from_const': none}}
+  return Bag<Entry>(tag, b);
+}
+
+void unknown_element(Bag<int> &b) {
+  Bag<Unknown> x(tag, b); // expected-error {{call to 'Unknown' has no verified lifetime contract}}
+}
+void unknown_range(Bag<int> &b) {
+  Bag<int> x(tag, Unchecked(b)); // expected-error {{call to 'begin' has no verified lifetime contract}}
+}
+void effectful_read(Bag<int> &b) {
+  Bag<int> x(tag, Draining(b)); // expected-error {{reading a range element must be lifetime-neutral}}
+}
+
+// A different descriptor type is converted from each entry's own source.
+struct [[clang::depends_on(target)]] Other {
+  [[clang::lifetime_checked(trusted, from(origin(r)))]] Other(const Ref &r);
+  [[clang::lifetime_checked(trusted, from(this.target))]] const int &get() const;
+};
+int converted(bool some) {
+  Bag<int> a;
+  Bag<Ref> x(tag, a), none;
+  Bag<Other> y(tag, x), z(tag, none);
+  x.clear();
+  int n = y[0].get();
+  if (some)
+    return n;
+  a.clear(); // expected-note {{dependency invalidated here}}
+  return y[0].get(); // expected-error {{use of invalidated dependency}}
+}
+} // namespace app

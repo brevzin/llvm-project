@@ -69,7 +69,7 @@ conflict. Two mutable handles may coexist and access the same
 | Representation | What does a value own or depend on? | `owns`, `depends_on`, `points_into`, `sequence` |
 | Preconditions | What must the caller establish? | `uses`, `disjoint`, `same_sequence`, `survives` |
 | Effects | What may the operation invalidate? | `invalidates`, `destroys` |
-| Postconditions | What relationships hold on normal return? | `returns_from`, `transfers`, `clears`, `stores` |
+| Postconditions | What relationships hold on normal return? | `returns_from`, `copies`, `transfers`, `clears`, `stores` |
 
 ### Representation
 
@@ -120,6 +120,10 @@ object itself.
   `from(p)` is the spelling inside `lifetime_checked` and in inferred
   summaries. For a same-type handle result, `from(first)` preserves all of
   `first`'s dependencies, not necessarily its position.
+* **`copies(x)`** says that every new element is constructed from an element
+  of `x`: a braced list, another owner's region, or a range. It doesn't say
+  that those constructors are harmless, or what the elements depend on. The
+  checker finds out, by checking the selected constructors.
 * **`transfers(src.elements, this.elements)`** moves responsibility for
   existing storage to a new owner. Live dependencies follow the allocation;
   expired ones don't revive. Inferred `storage(...)` summaries can describe
@@ -1990,6 +1994,50 @@ that invalidates something is modeled, not presumed innocent. An unconstrained
 source. A braced list always has `const` elements, so `copies(init)` needs
 no such comparison and `vector<Odd>{a, b}` remains checkable. Assignment
 applies the same rule to the element's `operator=` and its constructor.
+
+### Step 47: construct from a range
+
+`vector(from_range, r)` is a loop around `emplace_back(*first)`. So say
+only where the elements come from:
+
+```cpp
+template<class R>
+[[clang::lifetime_checked(trusted, copies(range))]]
+vector(std::from_range_t, R&& range);
+```
+
+As with `writes(out, in)` in Step 26, this describes zero or more operations
+that the checker still has to look at. Sema resolves `*range.begin()` by the
+rules of a range-based `for`. Its type and value category select the element
+constructor, and its value supplies the source. Nothing in the contract says
+"reference", "const" or "view":
+
+| Construction | Each element | Result depends on |
+|---|---|---|
+| `vector<string_view>` from `const vector<string>&` | `string_view` from `const string&` | the strings' characters |
+| `vector<string>` from the same | `string(const string&)` | nothing |
+| `vector<string_view>` from `const vector<string_view>&` | copy of a descriptor | whatever each source descriptor did |
+| `vector<int>` from `span<const int>` | `int` | nothing |
+
+An unannotated `Views view(const Words& w) { return Views(std::from_range, w); }`
+infers `stores(result.elements, w.elements.characters)`. An rvalue range is
+still read through an lvalue, so `vector(from_range, std::move(words))` copies
+the strings. If the iterator yields a temporary, a stored dependency on it is
+an error at the construction, not later: the temporary dies before the next
+element is read, so no caller could ever use the result.
+
+An owner range lends the elements of its one region. For a handle, check the
+contracts of `begin()` and the iterator's `operator*`. libc++ unwraps vector
+iterators into pointers, so nothing else in the program may have instantiated
+that `operator*`. The checker instantiates it and checks its body too.
+
+What's still trusted is the traversal: that `size`, `end`, `++` and `!=` do
+nothing interesting. libc++ says so for vectors, spans and string views with
+`__lifetime_range`, and only for the path which allocates once up front. The
+input-only path really does call `emplace_back` and relocates as it goes. No
+audited range uses that path, so it has no contract. A [runtime test](../libcxx/test/libcxx/containers/sequences/vector/copy-source.pass.cpp)
+counts the moves in both. See the [header-free](../clang/test/SemaCXX/lifetime-place-range-construct.cpp)
+and [libc++](../libcxx/test/libcxx/containers/sequences/vector/lifetime-from-range.verify.cpp) tests.
 
 ### Open question: virtual dispatch
 

@@ -599,6 +599,11 @@ inline constexpr bool ranges::enable_borrowed_range<span<_Tp, _Extent> > = true;
 template <class _ElementType, size_t _Extent>
 inline constexpr bool ranges::enable_view<span<_ElementType, _Extent>> = true;
 
+#    if __has_cpp_attribute(_Clang::__lifetime_when__)
+template <class _Tp, size_t _Extent>
+struct __lifetime_range<span<_Tp, _Extent>> : true_type {};
+#    endif
+
 //  as_bytes & as_writable_bytes
 template <class _Tp, size_t _Extent>
 [[nodiscard]] _LIBCPP_HIDE_FROM_ABI auto as_bytes(span<_Tp, _Extent> __s) noexcept {
