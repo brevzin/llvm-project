@@ -26,6 +26,15 @@ struct [[clang::owns(entries, View, disjoint)]] List {
   [[clang::lifetime_checked(trusted, clears(this.entries))]] void clear();
 };
 
+[[clang::lifetime_checked(trusted, returns_from(list.entries))]] View &free_slot(List &list);
+struct Slots {
+  [[clang::lifetime_checked(trusted, returns_from(list.entries))]] static View &get(List &list);
+};
+struct [[clang::owns(entries, View, disjoint)]] ExplicitList {
+  [[clang::lifetime_checked(trusted, empty(this.entries))]] ExplicitList();
+  [[clang::lifetime_checked(trusted, returns_from(self.entries))]] View &at(this ExplicitList &self);
+};
+
 struct Bundle { List left, right; };
 struct Index { Source data; List links; };
 template<class T>
@@ -186,6 +195,24 @@ void replaced_descriptor() {
   ++old_target;
   ++list.at(0).get();
   ++slot.get(); // expected-error {{use of invalidated dependency}}
+}
+// Only implicit-object member accessors support descriptor replacement.
+void replaced_through_free_function() {
+  Source a, b;
+  List list;
+  list.append(a);
+  free_slot(list) = View(b); // expected-error {{unsupported CallExpr}}
+}
+void replaced_through_static_member() {
+  Source a, b;
+  List list;
+  list.append(a);
+  Slots::get(list) = View(b); // expected-error {{unsupported CallExpr}}
+}
+void replaced_through_explicit_object() {
+  Source b;
+  ExplicitList list;
+  list.at() = View(b); // expected-error {{unsupported CallExpr}}
 }
 View first(List &list) { return list.at(0); } // inspect-remark {{reads(list.entries[*]), returns_from(origin(list.entries[*]))}}
 View &first_ref(List &list) { return list.at(0); } // inspect-remark {{slot(list.entries), returns_from(origin(list.entries[*]))}}

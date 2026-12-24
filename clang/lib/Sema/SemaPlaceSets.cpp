@@ -3828,7 +3828,9 @@ Value Checker::replaceElement(const CallExpr *E, ArrayRef<Value> Args,
                               Value Replacement) {
   const auto *F = E->getDirectCallee();
   Contract C;
-  if (!trustedContract(F, C) || !isPureElementAccessor(C) ||
+  // Only implicit-object members supply the collection as argument zero in
+  // addition to their declared parameters.
+  if (!trustedContract(F, C) || !isPureElementAccessor(C) || !hasReceiver(F) ||
       cast<CXXMethodDecl>(F)->isVirtual() ||
       Args.size() != F->getNumParams() + 1 || Replacement.Sources.empty())
     return unsupported(E);
