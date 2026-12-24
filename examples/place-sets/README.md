@@ -95,6 +95,28 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -fsyntax-only -D
 build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -fsyntax-only -DBAD_INVARIANT examples/place-sets/checked-table.cpp
 ```
 
+## Same constructor, different elements
+
+[ranges.cpp](ranges.cpp) builds a `vector<string_view>` from a `vector<string>`
+and from three transformations of it. The constructor's contract is just
+`copies(range)`. What the elements depend on follows from what the range yields:
+
+```cpp
+auto copies = words | std::views::transform([](const std::string& s) { return s; });
+std::vector<std::string_view> a(std::from_range, words);  // OK: views of words
+std::vector<std::string_view> b(std::from_range, copies); // error: views of temporaries
+std::vector<std::string> c(std::from_range, copies);      // OK: owns the new strings
+```
+
+```sh
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
+    -Rlifetime-contract -fsyntax-only examples/place-sets/ranges.cpp
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
+    -DBAD_RANGES -fsyntax-only examples/place-sets/ranges.cpp
+```
+
+The second command should fail. **Don't run that version.**
+
 ## Same loop, different dependencies
 
 `split_as<Part>` appends substrings to a local vector and returns it. Change

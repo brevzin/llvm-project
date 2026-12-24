@@ -26,6 +26,7 @@
 #include <__ranges/size.h>
 #include <__ranges/view_interface.h>
 #include <__type_traits/is_object.h>
+#include <__type_traits/remove_cv.h>
 #include <__utility/declval.h>
 #include <__utility/forward.h>
 
@@ -97,6 +98,11 @@ ref_view(_Range&) -> ref_view<_Range>;
 template <class _Tp>
 inline constexpr bool enable_borrowed_range<ref_view<_Tp>> = true;
 } // namespace ranges
+
+#  if __has_cpp_attribute(_Clang::__lifetime_when__)
+template <class _Range>
+struct __lifetime_range<ranges::ref_view<_Range>> : __lifetime_range<remove_cv_t<_Range>> {};
+#  endif
 
 #endif // _LIBCPP_STD_VER >= 20
 

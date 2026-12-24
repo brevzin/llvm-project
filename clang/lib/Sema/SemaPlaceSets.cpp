@@ -18,6 +18,7 @@
 #include "clang/Sema/SemaDiagnostic.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
 #include <map>
 #include <vector>
@@ -882,7 +883,6 @@ struct Contract : Effects {
     if (Trusted && take("compose")) {
       Adapt = Compose;
       return take("(") && take(")") && !Offset && F->getNumParams() == 2 &&
-             handle(F->getParamDecl(0)->getType()) &&
              handle(F->getReturnType()) && Text.empty();
     }
     if (Trusted && take("yields")) {
@@ -907,9 +907,19 @@ struct Contract : Effects {
         return false;
       Path Base, Fn;
       if (!take("(") || !path(Base) || !take(",") || !path(Fn) || !take(")") ||
-          !Text.empty() || !typedRegion(Base.Projections) ||
-          Fn.Param < Offset || Base.Param == Fn.Param ||
-          !handle(F->getReturnType()))
+          !Text.empty() || Base.Origin || !Base.Projections.empty() ||
+          !Base.Any.isNull() || Base.Param < Offset || Fn.Param < Offset ||
+          Base.Param == Fn.Param || !handle(F->getReturnType()))
+        return false;
+      // The result refers to an owner, but copies a handle. It would have to
+      // become an owner itself in order to keep the elements of an rvalue.
+      QualType T = inputType(F, Base.Param);
+      if (handle(T))
+        Base.Origin = true;
+      else if (auto *A = region(T) ? singleRegion(record(T)) : nullptr;
+               A && T->isLValueReferenceType())
+        Base.Projections.push_back(A);
+      else
         return false;
       Callable = Fn.Param;
       From.push_back(Base);
@@ -1362,7 +1372,9 @@ struct Value {
   // An owner reference paired with a cached position cannot follow a
   // transfer of just the allocation.
   bool Pinned = false;
-  bool Partial = false;
+  // The function object overload which bound the trailing arguments of a
+  // call, leaving the first argument for a later composition to supply.
+  const CXXMethodDecl *Partial = nullptr;
   std::vector<Conflict> Conflicts;
   // A stable reference can select one of several owners. Equal may-sets
   // alone do not imply that two positions have the same sequence.
@@ -1705,6 +1717,12 @@ class Checker {
   bool Failed = false;
   unsigned Steps = 0;
   unsigned Mutations = 0;
+  // The current element of a range, if it is a temporary. Moving from it is
+  // not an effect that another argument of the same call could observe.
+  const Expr *Consumed = nullptr;
+  bool consumes(const Place &P) const {
+    return Consumed && P.sameRoot(Place{nullptr, Consumed});
+  }
   struct LoopFrame {
     State &Exit;
     SmallVector<const VarDecl *, 4> Locals;
@@ -1975,7 +1993,7 @@ class Checker {
   Contents *contents(const Value &Storage, SourceLocation Loc);
   Value readStored(const Value &Storage, std::optional<unsigned> Index,
                    SourceLocation Loc);
-  Value makeHandle(QualType T, const Value &Site, ArrayRef<QualType> Refs,
+  Value makeHandle(QualType T, const Value *Site, ArrayRef<QualType> Refs,
                    ArrayRef<Value> Args, SourceLocation Loc);
   Contents snapshot(const Value &Storage, const Contents &Data,
                     SourceLocation Loc);
@@ -1998,7 +2016,8 @@ class Checker {
   }
   void kill(const Value &V, const Path &Effect, SourceLocation Loc,
             ArrayRef<Value> Forwarded) {
-    ++Mutations;
+    if (!llvm::all_of(V.Sources, [&](const Place &P) { return consumes(P); }))
+      ++Mutations;
     bool NeedsDestroy = false;
     if (Effect.Destroys) {
       QualType Element = typedRegion(Effect.Projections)->getElement();
@@ -2172,7 +2191,12 @@ class Checker {
   }
   void transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
                 const Value *Object, bool Initializing, SourceLocation Loc);
-  Value adapt(const Contract &C, ArrayRef<Value> Args, SourceLocation Loc);
+  Value adapt(const Contract &C, const FunctionDecl *F, ArrayRef<Value> Args,
+              SourceLocation Loc, const Value *Init);
+  Value compose(const FunctionDecl *F, const Value &Range, const Value &Bound,
+                SourceLocation Loc);
+  Value readProjected(const Value &Range, QualType Element, SourceLocation Loc,
+                      const Value *Init);
   Value eval(const Expr *E, const Value *Init = nullptr);
   // Delay reading a named handle passed by reference until the selected
   // operation supplies its requirements. Never skip evaluating a call,
@@ -3455,12 +3479,17 @@ Value Checker::readStored(const Value &Storage, std::optional<unsigned> Index,
   return Loan;
 }
 
-Value Checker::makeHandle(QualType T, const Value &Site,
+Value Checker::makeHandle(QualType T, const Value *Site,
                           ArrayRef<QualType> Refs, ArrayRef<Value> Args,
                           SourceLocation Loc) {
   const CXXConversionDecl *Conversion = nullptr;
-  auto *Ctor = selectConstructor(S, T, Refs, Loc, &Conversion);
-  if (Ctor && Ctor->isCopyOrMoveConstructor() && Ctor->isTrivial()) {
+  // Initialization from a prvalue of the same type calls no constructor.
+  bool Elided = Refs.size() == 1 && !Refs.front()->isReferenceType() &&
+                S.Context.hasSameUnqualifiedType(T, Refs.front());
+  auto *Ctor =
+      Elided ? nullptr : selectConstructor(S, T, Refs, Loc, &Conversion);
+  if (Elided ||
+      (Ctor && Ctor->isCopyOrMoveConstructor() && Ctor->isTrivial())) {
     Value Copy = Args.front();
     Copy.Anchors.clear();
     return Copy;
@@ -3470,7 +3499,7 @@ Value Checker::makeHandle(QualType T, const Value &Site,
     error(Loc, "unsupported handle construction");
     return {};
   }
-  return delegate(Op, &Site, Args, Loc);
+  return delegate(Op, Site, Args, Loc);
 }
 
 // Use the same constructor and destination semantics as a local declaration.
@@ -3713,6 +3742,15 @@ void Checker::copyRange(const Contract::Copy &Copy, const FunctionDecl *F,
       return; // An empty source constructs nothing.
   }
   Value Site(Place{nullptr, Read});
+  // An element stored inside the iterator lasts no longer than a temporary.
+  Place Iterator;
+  if (auto *Call = dyn_cast<CXXOperatorCallExpr>(Read->IgnoreImplicit())) {
+    const Expr *E = Call->getArg(0)->IgnoreParens();
+    while (auto *C = dyn_cast<ImplicitCastExpr>(E))
+      E = C->getSubExpr()->IgnoreParens();
+    Iterator.Temporary = E;
+  }
+  llvm::SaveAndRestore Current(Consumed, Fresh ? Read : nullptr);
   repeat(Loc, [&] {
     unsigned Before = Mutations;
     Value Element = Slots.at(Position);
@@ -3733,18 +3771,27 @@ void Checker::copyRange(const Contract::Copy &Copy, const FunctionDecl *F,
         Element = Site;
     }
     if (storedHandle(T)) {
-      Value Item = makeHandle(T, Target, Ref, Element, Loc);
+      Value Item = makeHandle(T, &Target, Ref, Element, Loc);
       if (!Failed && Item.Sources.empty())
         error(Loc, "cannot establish stored dependency");
       if (Failed)
         return;
       if (llvm::any_of(Item.Sources, [&](const Place &P) {
+            return Iterator.Temporary && P.sameRoot(Iterator);
+          })) {
+        error(Loc, "stored dependency refers to the range's iterator");
+        return;
+      }
+      if (llvm::any_of(Item.Sources, [&](const Place &P) {
             return P.sameRoot(Site.Sources.front());
           })) {
         error(Loc, "stored dependency refers to a temporary element of the "
                    "range");
-        S.Diag(Loc, diag::note_place_set)
-            << ("each '" + From.getAsString(S.Context.getPrintingPolicy()) +
+        S.Diag(Range.Callback ? Range.Callback->getBeginLoc() : Loc,
+               diag::note_place_set)
+            << ("each '" +
+                From.getCanonicalType().getUnqualifiedType().getAsString(
+                    S.Context.getPrintingPolicy()) +
                 "' is destroyed before the next is read");
         return;
       }
@@ -3838,7 +3885,7 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
       return stateless(Self) && record(T) && record(T)->hasTrivialDestructor();
     if (C.Adapt == Contract::Yield)
       return handle(Self) &&
-             (T.getNonReferenceType()->isArithmeticType() || handle(T));
+             (handle(T) || supportedElement(T.getNonReferenceType()));
     if (!handle(Self) && !region(Self) && !stateless(Self))
       return false;
     if (C.namesHandleSlot(F))
@@ -4137,7 +4184,9 @@ void Checker::renameStorage(ArrayRef<StorageFlow> Flows, SourceLocation Loc) {
           Spec.Separate.emplace_back(Path{A}, Path{B});
       }
   }
-  ++Mutations;
+  if (!llvm::all_of(Flows,
+                    [&](const StorageFlow &F) { return consumes(F.Before); }))
+    ++Mutations;
   Memory.forEachLoan([&](Value &Loan) { Loan.transfer(Flows, Loc); });
 }
 
@@ -4211,122 +4260,234 @@ void Checker::transfer(const Contract::Transfer &Move, ArrayRef<Value> Args,
   });
 }
 
-// A predicate may run repeatedly, so verify that it has no lifetime effects.
-// A projection runs only when the child is read. Bind its environment now,
-// but obtain any reference into a captured owner from the state at that read.
-Value Checker::adapt(const Contract &C, ArrayRef<Value> Args,
-                     SourceLocation Loc) {
-  if (C.Adapt == Contract::Partial) {
-    Value Bound;
-    Bound.Partial = true;
-    Bound.Callback = Args.back().Callback;
-    if (Bound.Callback && Bound.Callback->capture_size())
-      error(Loc, "cannot bind a capturing projection by value");
-    return Bound;
+static Expr *operand(Sema &S, QualType T, SourceLocation Loc) {
+  return new (S.Context) OpaqueValueExpr(Loc, T.getNonReferenceType(),
+                                         Expr::getValueKindForType(T));
+}
+
+// Resolve a call of a function object without evaluating it. In particular
+// select the specialization of a generic lambda for this argument.
+static const CXXMethodDecl *callOperator(Sema &S, QualType Object,
+                                         ArrayRef<QualType> Types,
+                                         SourceLocation Loc) {
+  EnterExpressionEvaluationContext Unevaluated(
+      S, Sema::ExpressionEvaluationContext::Unevaluated);
+  SmallVector<Expr *, 2> Args;
+  for (QualType T : Types)
+    Args.push_back(operand(S, T, Loc));
+  auto Result = S.BuildCallToObjectOfClassType(
+      nullptr, operand(S, S.Context.getLValueReferenceType(Object), Loc), Loc,
+      Args, Loc);
+  auto *Call = Result.isUsable()
+                   ? dyn_cast<CallExpr>(Result.get()->IgnoreImplicit())
+                   : nullptr;
+  auto *Op =
+      Call ? dyn_cast_or_null<CXXMethodDecl>(Call->getDirectCallee()) : nullptr;
+  return Op && hasReceiver(Op) && Op->getNumParams() == Types.size() ? Op
+                                                                     : nullptr;
+}
+
+// x | f(a) means f(x, a). Apply that call's own contract instead of having the
+// pipe restate which combinations of ranges and adapters are supported.
+Value Checker::compose(const FunctionDecl *F, const Value &Range,
+                       const Value &Bound, SourceLocation Loc) {
+  const CXXMethodDecl *Direct = nullptr;
+  if (auto *Make = Bound.Partial) {
+    QualType T = Make->getParamDecl(0)->getType().getNonReferenceType();
+    T = T.getUnqualifiedType();
+    // The closure forwards its bound argument with its own value category.
+    T = F->getParamDecl(1)->getType()->isLValueReferenceType()
+            ? S.Context.getLValueReferenceType(T)
+            : S.Context.getRValueReferenceType(T);
+    Direct = callOperator(S, Make->getFunctionObjectParameterType(),
+                          {F->getParamDecl(0)->getType(), T}, Loc);
   }
-  if (C.Adapt == Contract::Compose) {
-    Value Result = Args.front();
-    if (!Args.back().Partial || Result.Callback || Result.Pinned ||
-        !Result.Parts.empty())
-      error(Loc, "unsupported adapter composition");
-    Result.Callback = Args.back().Callback;
-    return Result;
+  if (!Direct) {
+    error(Loc, "unsupported adapter composition");
+    return {};
   }
-  const Value &Fn = C.Adapt == Contract::Yield
-                        ? *Args.front().part(*C.BoundPart)
-                        : Args[C.Callable];
-  auto *L = Fn.Callback;
-  auto *Op = L ? L->getCallOperator() : nullptr;
-  // A captureless projection can travel in an inferred result. Its sole
-  // instantiated call operator must map a borrowed value to a borrowed value.
-  bool HandleMap = C.Adapt == Contract::Yield && !Fn.Pinned;
-  if (HandleMap && Op && Op->getDescribedFunctionTemplate()) {
-    auto Arms = Op->getDescribedFunctionTemplate()->specializations();
-    Op = llvm::hasSingleElement(Arms) ? dyn_cast<CXXMethodDecl>(*Arms.begin())
-                                      : nullptr;
-  }
+  Value Argument = Bound;
+  Argument.Partial = nullptr;
+  return apply(Direct, {Value(), Range, Argument}, Loc);
+}
+
+// Call the stored projection on one element of the underlying range, whose
+// type is that of dereferencing the underlying iterator. The body runs now, so
+// it reads its captures from the current state rather than from when the view
+// was created. Its result is whatever the call returns: a reference, a handle
+// or a new object, which is constructed in place of the read.
+Value Checker::readProjected(const Value &Range, QualType Element,
+                             SourceLocation Loc, const Value *Init) {
+  auto *L = Range.Callback;
+  const auto *Lent =
+      Range.Sources.empty() ? nullptr : typedRegion(Range.Sources.front().Path);
+  if (Element.isNull() && Lent)
+    Element = S.Context.getLValueReferenceType(Lent->getElement());
+  const CXXMethodDecl *Op =
+      L && !Element.isNull() ? L->getCallOperator() : nullptr;
+  if (Op && Op->getDescribedFunctionTemplate())
+    Op = callOperator(S, S.Context.getCanonicalTagType(L->getLambdaClass()),
+                      Element, Loc);
   auto *Body = Op ? dyn_cast_or_null<CompoundStmt>(Op->getBody()) : nullptr;
   auto *Ret = Body && Body->size() == 1
                   ? dyn_cast<ReturnStmt>(Body->body_back())
                   : nullptr;
   auto *P = Op && Op->getNumParams() == 1 ? Op->getParamDecl(0) : nullptr;
-  bool Predicate = C.Adapt == Contract::Observe;
-  if (!Ret || !P || L->capture_size() != Fn.Captures.size() ||
+  if (!Ret || !P || L->capture_size() != Range.Captures.size() ||
       Op->isVariadic() || Op->isDependentContext() ||
-      Slots.count({P, nullptr}) ||
-      (HandleMap
-           ? (!storedHandle(P->getType()) || P->getType()->isReferenceType() ||
-              !storedHandle(Op->getReturnType()) ||
-              Op->getReturnType()->isReferenceType())
-           : !Op->getReturnType().getNonReferenceType()->isArithmeticType()) ||
-      (Predicate &&
-       (L->capture_size() || !Op->getReturnType()->isBooleanType()))) {
-    error(Loc, Predicate ? "expected a captureless scalar predicate"
-                         : "expected a unary scalar projection");
+      Slots.count({P, nullptr})) {
+    error(Loc, "expected a unary projection returning a single expression");
     return {};
   }
-  // A by-value handle projection could silently invoke a converting
-  // constructor before entering the lambda. Require the actual argument
-  // type supplied by the adapter, not merely a compatible return type.
-  if (HandleMap &&
-      (C.ProjectionArgument.isNull() ||
-       !S.Context.hasSameUnqualifiedType(C.ProjectionArgument, P->getType()))) {
-    error(Loc, "unsupported conversion in deferred call");
+  // Initializing a parameter could itself run a conversion before the body.
+  QualType From = Element.getNonReferenceType(), To = P->getType();
+  bool ByValue = !To->isReferenceType() && storedHandle(To);
+  if (!ByValue && !directArgument(S.Context, From, To)) {
+    error(Loc, "unsupported parameter initialization in deferred call");
     return {};
   }
+  unsigned Before = Mutations;
   Value Input;
-  if (C.Adapt != Contract::Yield) {
-    auto *A = typedRegion(C.From.front().Projections);
-    if (!A->getElement()->isArithmeticType() ||
-        !S.Context.hasSameUnqualifiedType(P->getType().getNonReferenceType(),
-                                          A->getElement())) {
-      error(Loc, "unsupported conversion in deferred call");
-      return {};
+  if (!From->isArithmeticType() || Element->isReferenceType()) {
+    Input.Sources = Range.Sources;
+    // A stored descriptor lends its own dependency, not that of its slot.
+    if (storedHandle(From) && Lent && storedHandle(Lent->getElement())) {
+      Input = readStored(Input, std::nullopt, Loc);
+      Input.Anchors.append(Range.Sources.begin(), Range.Sources.end());
     }
-    Input = bind(C.From.front(), Args);
-    Input.Pinned = true;
-    if (!Predicate) {
-      Input.Callback = L;
-      Input.Captures = Fn.Captures;
-      return Input;
-    }
-  } else {
-    Input.Sources = Fn.Sources;
   }
+  if (ByValue && !Failed)
+    Input = makeHandle(To, nullptr, Element, Input, Loc);
+  else if (To->isReferenceType() && Input.Sources.empty())
+    error(Loc, "unsupported temporary in deferred call");
+  QualType Out = Op->getReturnType();
+  bool Fresh = !Out->isReferenceType() && !handle(Out);
+  if (handle(Out) ? !storedHandle(Out)
+                  : !supportedElement(Out.getNonReferenceType()) ||
+                        (Fresh && !canDestroy(Out)))
+    error(Loc, "unsupported projection result");
+  if (Failed)
+    return {};
   SmallVector<Slot, 2> Bound;
-  unsigned I = 0;
-  for (const auto &Capture : L->captures()) {
+  for (auto [Capture, V] : llvm::zip_equal(L->captures(), Range.Captures)) {
     Slot Key{captureRoot(Capture), nullptr};
-    if (Slots.try_emplace(Key, Fn.Captures[I++]).second)
+    if (Slots.try_emplace(Key, V).second)
       Bound.push_back(Key);
   }
-  if (HandleMap || P->getType()->isReferenceType())
+  if (To->isReferenceType() || ByValue)
     Slots[{P, nullptr}] = Input;
-  unsigned Before = Mutations;
   Calls.push_back(Loc);
-  Value Result = eval(Ret->getRetValue());
+  Value Result = eval(Ret->getRetValue(), Fresh ? Init : nullptr);
   Calls.pop_back();
   Slots.erase({P, nullptr});
   for (auto Key : Bound)
     Slots.erase(Key);
   if (Before != Mutations)
     error(Loc, "deferred call must be lifetime-neutral");
-  if (Predicate)
-    return Input;
-  if (!HandleMap && !Op->getReturnType()->isReferenceType())
+  if (Fresh)
     return {};
+  if (!Out->isReferenceType())
+    Result.Anchors.clear();
+  // An input temporary expires at the caller's full-expression, not on
+  // return from the projection. Anything created by the body does not last.
   if (Result.Sources.empty() ||
+      (handle(Out) && Out->isReferenceType() && Result.Anchors.empty()) ||
       llvm::any_of(Result.Sources, [&](const Place &Source) {
-        // An input temporary expires at the caller's full-expression,
-        // not on return from the projection.
         return Source.Root == P ||
-               (Source.Temporary && !isa<StringLiteral>(Source.Temporary) &&
+               (Source.Temporary && !Source.Root &&
+                !isa<StringLiteral>(Source.Temporary) &&
                 !llvm::any_of(Input.Sources, [&](const Place &A) {
                   return A.sameRoot(Source);
                 }));
       }))
     error(Loc, "projection result depends on transient storage");
   return Result;
+}
+
+// A predicate may run repeatedly, so verify that it has no lifetime effects.
+// A projection runs only when an element is read. Bind its environment now,
+// but obtain any reference into a captured owner from the state at that read.
+Value Checker::adapt(const Contract &C, const FunctionDecl *F,
+                     ArrayRef<Value> Args, SourceLocation Loc,
+                     const Value *Init) {
+  if (C.Adapt == Contract::Compose)
+    return compose(F, Args.front(), Args.back(), Loc);
+  if (C.Adapt == Contract::Yield) {
+    // The element type of the underlying range is known to the library.
+    return readProjected(*Args.front().part(*C.BoundPart), C.ProjectionArgument,
+                         Loc, Init);
+  }
+  const Value &Fn =
+      C.Adapt == Contract::Partial ? Args.back() : Args[C.Callable];
+  auto *L = Fn.Callback;
+  // The closure can be copied along with references to known variables.
+  if (L ? L->capture_size() != Fn.Captures.size() : C.Adapt == Contract::Map) {
+    error(Loc, "expected a projection with known reference captures");
+    return {};
+  }
+  if (C.Adapt == Contract::Partial) {
+    Value Bound;
+    Bound.Partial = cast<CXXMethodDecl>(F);
+    Bound.Callback = L;
+    Bound.Captures = Fn.Captures;
+    return Bound;
+  }
+  // A view of an owner refers to that object, not just to its elements.
+  const Path &Base = C.From.front();
+  Value Input = bind(Base, Args);
+  Input.Object.reset();
+  Input.Anchors.clear();
+  Input.Pinned |= !Base.Origin;
+  // So does a handle whose representation is a pointer to an owner. Its
+  // elements are the owner's, and don't outlive them.
+  if (auto *Field = handleField(record(inputType(F, Base.Param)));
+      Base.Origin && Field && region(Field->getType()->getPointeeType())) {
+    auto *A = singleRegion(record(Field->getType()->getPointeeType()));
+    if (!A) {
+      error(Loc, "unsupported adapter composition");
+      return {};
+    }
+    Input = Input.project(Projection(A));
+    Input.Pinned = true;
+  }
+  if (C.Adapt == Contract::Map) {
+    if (Input.Callback || !Input.Parts.empty()) {
+      error(Loc, "unsupported adapter composition");
+      return {};
+    }
+    Input.Callback = L;
+    Input.Captures = Fn.Captures;
+    return Input;
+  }
+  auto *Op = L ? L->getCallOperator() : nullptr;
+  auto *Body = Op ? dyn_cast_or_null<CompoundStmt>(Op->getBody()) : nullptr;
+  auto *Ret = Body && Body->size() == 1
+                  ? dyn_cast<ReturnStmt>(Body->body_back())
+                  : nullptr;
+  auto *P = Op && Op->getNumParams() == 1 ? Op->getParamDecl(0) : nullptr;
+  if (!Ret || !P || L->capture_size() || Op->isVariadic() ||
+      Op->isDependentContext() || Slots.count({P, nullptr}) ||
+      !Op->getReturnType()->isBooleanType()) {
+    error(Loc, "expected a captureless scalar predicate");
+    return {};
+  }
+  auto *A = typedRegion(Base.Projections);
+  if (!A || !A->getElement()->isArithmeticType() ||
+      !S.Context.hasSameUnqualifiedType(P->getType().getNonReferenceType(),
+                                        A->getElement())) {
+    error(Loc, "unsupported conversion in deferred call");
+    return {};
+  }
+  if (P->getType()->isReferenceType())
+    Slots[{P, nullptr}] = Input;
+  unsigned Before = Mutations;
+  Calls.push_back(Loc);
+  eval(Ret->getRetValue());
+  Calls.pop_back();
+  Slots.erase({P, nullptr});
+  if (Before != Mutations)
+    error(Loc, "deferred call must be lifetime-neutral");
+  return Input;
 }
 
 Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
@@ -4427,7 +4588,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     }
   }
   if (C.Adapt)
-    return adapt(C, Args, Loc);
+    return adapt(C, F, Args, Loc, Init);
   if (C.InvokeOne) {
     invokeOne(*C.InvokeOne, F, Args, Loc);
     return {};
@@ -4528,7 +4689,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     SmallVector<QualType, 4> Refs;
     for (auto *P : F->parameters())
       Refs.push_back(P->getType());
-    Inserted = makeHandle(C.Construct->getElement(), Storage, Refs,
+    Inserted = makeHandle(C.Construct->getElement(), &Storage, Refs,
                           Args.drop_front(), Loc);
     if (Inserted.Sources.empty()) {
       error(Loc, "cannot establish stored dependency");

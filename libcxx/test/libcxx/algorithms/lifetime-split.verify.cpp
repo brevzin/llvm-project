@@ -57,10 +57,10 @@ char stale() {
 }
 void conversion(S s) {
   auto p = s | std::views::split(',') | std::views::transform([](Converted) { return S("ok"); });
-  (void)*p.begin(); // expected-error {{unsupported conversion in deferred call}}
+  (void)*p.begin(); // expected-error {{unsupported handle construction}}
 }
 char capture(S s, S other) {
-  auto p = s | std::views::split(',') | std::views::transform([&](auto) { return other; }); // expected-error {{cannot bind a capturing projection}}
+  auto p = s | std::views::split(',') | std::views::transform([&](auto) { return other; }); // expected-error {{expected a projection with known reference captures}}
   return (*p.begin())[0];
 }
 #endif

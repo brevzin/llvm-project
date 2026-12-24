@@ -111,6 +111,7 @@ public:
 
   _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __from__(__elements__ = this.__elements__, __parent__ = this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator<false> begin() { return __iterator<false>{*this, ranges::begin(__base_)}; }
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __from__(__elements__ = this.__elements__, __parent__ = this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator<true> begin() const
     requires range<const _View> && __regular_invocable_with_range_ref<const _Fn&, const _View>
   {
@@ -407,8 +408,8 @@ namespace views {
 namespace __transform {
 struct __fn {
   template <class _Range, class _Fn>
-  _LIBCPP_LIFETIME_WHEN(__lifetime_scalar_source<_Range>::value)
-  _LIBCPP_LIFETIME_TRUSTED(__maps__(__range.__elements__, __f))
+  _LIBCPP_LIFETIME_WHEN(__lifetime_range<remove_cvref_t<_Range>>::value)
+  _LIBCPP_LIFETIME_TRUSTED(__maps__(__range, __f))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr auto operator()(_Range&& __range, _Fn&& __f) const
       noexcept(noexcept(transform_view(std::forward<_Range>(__range), std::forward<_Fn>(__f))))
           -> decltype(transform_view(std::forward<_Range>(__range), std::forward<_Fn>(__f))) {
@@ -431,6 +432,12 @@ inline constexpr auto transform = __transform::__fn{};
 } // namespace views
 
 } // namespace ranges
+
+#  if __has_cpp_attribute(_Clang::__lifetime_when__)
+// Only reading an element invokes the projection.
+template <class _View, class _Fn>
+struct __lifetime_range<ranges::transform_view<_View, _Fn>> : __lifetime_range<_View> {};
+#  endif
 
 #endif // _LIBCPP_STD_VER >= 20
 

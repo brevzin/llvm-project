@@ -1579,7 +1579,7 @@ dependency survives copying the child. A reference obtained by dereferencing
 while the parent is alive needs only the element. A temporary span's iterator
 doesn't acquire a parent dependency at all.
 
-The trusted `observes(region, pred)` boundary is limited in libc++ to direct
+The trusted `observes(range, pred)` boundary is limited in libc++ to direct
 calls on default-allocator scalar vector lvalues. Check the captureless unary
 predicate's single return expression for lifetime effects. `bound(this)`
 requires evidence of that check before using the adapter. Pin the base
@@ -1595,7 +1595,7 @@ auto i = view.begin();
 int& x = *i;
 ```
 
-`maps(region, fn)` keeps the source and the actual closure bindings. The
+`maps(range, fn)` keeps the source and the actual closure bindings. The
 child borrows the parent too. `yields(this)` checks the projection at the
 **read**, not at adapter construction: refilling `values` gives the next
 read a fresh loan and does not revive `x`. Clearing `indices` instead
@@ -1607,6 +1607,7 @@ single-expression unary lambdas with matching arithmetic inputs, arithmetic
 values or references as results and the existing reference captures. No
 invalidation during the projection, implicit element conversion, unknown
 callable environment or general parent-dependent return is assumed safe.
+Step 48 extends both the elements and the results.
 
 ### Step 32: a lazy tokenizer
 
@@ -1627,9 +1628,9 @@ pair of underlying positions, so the result depends only on the characters
 
 The libc++ boundary admits `string_view` with a character delimiter (also
 the two-argument form) and an optional captureless transformation of the
-resulting tokens. `partial()` binds a scalar or a captureless lambda and
-`compose()` carries the loan through the selected pipe. Only these immediate
-pipe shapes are enabled. A captureless projection can cross a return boundary;
+resulting tokens. `partial()` binds a scalar or a lambda. `compose()` says
+that `x | f(a)` means `f(x, a)` (Step 48), so a pipe is supported exactly
+when the direct call is. A captureless projection can cross a return boundary;
 check its single instantiated unary body at dereference. The range constructor
 of `string_view` requires C++23. This does not check arbitrary pipes, custom
 patterns, or every operation on `subrange`.
@@ -1642,7 +1643,7 @@ Three failures reproduced in compile-only tests:
   converting constructor before the lambda. A scratch conversion cleared a
   global vector while the checker inferred no effects. `yields` now checks
   the selected parameter against the actual argument type supplied by the
-  adapter, rejecting the conversion rather than checking just the body.
+  adapter, and checks the conversion as well as the body.
 * Joining a known iterator with an opaque parameter of the same type could
   index a missing capture array in one branch order. Keep evidence only if
   present on both paths and reject invoking the unresolved projection. Test
@@ -2038,6 +2039,81 @@ input-only path really does call `emplace_back` and relocates as it goes. No
 audited range uses that path, so it has no contract. A [runtime test](../libcxx/test/libcxx/containers/sequences/vector/copy-source.pass.cpp)
 counts the moves in both. See the [header-free](../clang/test/SemaCXX/lifetime-place-range-construct.cpp)
 and [libc++](../libcxx/test/libcxx/containers/sequences/vector/lifetime-from-range.verify.cpp) tests.
+
+### Step 48: what does a lazy range yield?
+
+```cpp
+std::vector<std::string> words;
+words.emplace_back("hello");
+auto copies = words | std::views::transform([](const std::string& s) { return s; });
+
+std::vector<std::string_view> a(std::from_range, words);  // OK
+std::vector<std::string_view> b(std::from_range, copies); // error
+```
+
+The constructor's contract is still `copies(range)`. Neither line has any
+special treatment. `*words.begin()` is an lvalue, so each view depends on
+characters that `words` owns. `*copies.begin()` is a new `std::string`, which
+dies before the constructor reads the next one:
+
+```text
+error: stored dependency refers to a temporary element of the range
+note: each 'std::string' is destroyed before the next is read
+```
+
+The note points at the lambda. Change only its result and the answer changes:
+
+| Projection of `const string& s` | Into `vector<string_view>` | Into `vector<string>` |
+|---|---|---|
+| `-> const string& { return s; }` | depends on `words` | independent |
+| `{ return string_view(s); }` | depends on `words` | not valid C++ (explicit conversion) |
+| `{ return s; }` | **error** | independent |
+| `-> const string& { return other[0]; }` | depends on the captured `other` | independent |
+| `-> string_view { return string(s); }` | **error**: transient storage in the lambda | not valid C++ |
+
+These answers come from evaluating the lambda's body on the element that
+the underlying iterator yields, at the read. The parameter's initialization,
+the captures and the construction of the result are part of that evaluation.
+A body that moves from its argument, or appends to a captured vector, isn't a
+harmless read and is rejected. So is one the checker can't follow.
+
+Two things became simpler for the library:
+
+* `maps(range, f)` and `observes(range, pred)` take a range, like
+  `copies(range)`. The checker knows whether that is an owner to refer to or a
+  view to copy. An rvalue owner would have to be moved into the view
+  (`owning_view`), which isn't modeled.
+* `compose()` on `operator|` has the checker resolve `f(x, a)` for `x | f(a)`
+  and apply that call's contract. This replaces `__lifetime_pipe`, a table
+  of the supported left and right operands.
+
+`transform_view`, `filter_view`, `ref_view` and `split_view` join vectors,
+spans and string views in the audited `__lifetime_range`. For instance
+`Views(from_range, s | split(',') | transform(to_view))` in an unannotated
+function infers `stores(result.elements, s.characters)`.
+
+Reviewing this found a hole. `views::all(words) | transform(f)` copies a
+handle, but what that `ref_view` refers to is the vector **object**, which
+survives `words.clear()`. Its elements don't. The checker sees the pointer to an
+owner in the representation, and treats it like mapping `words` directly.
+
+[ranges.cpp](../examples/place-sets/ranges.cpp) is the short version. See also
+the [libc++ tests](../libcxx/test/libcxx/containers/sequences/vector/lifetime-from-range-lazy.verify.cpp).
+What isn't there yet:
+
+* **Projections** are single-`return` unary lambdas with by-reference
+  captures of scalars and owners. No by-value `std::string` parameter, no
+  member pointers, no capture by copy.
+* **One projection per pipeline.** A second `transform` is an error.
+* **Passing a pipeline** to another inferred function loses the lambda, so
+  reading it there is an error. Creating it inside the function is fine.
+* **A view of a vector** depends on its *current* elements. Really a `ref_view`
+  can be iterated again after the vector grows. We reject that.
+* **The construction is diagnosed**, even if `copies` happens to be empty or
+  `b` is never read. Likewise for `vector<string_view>`, its elements are treated
+  as one set unless it copied another collection of views.
+* **`assign_range`, `append_range`, `ranges::to`** and iterating a pipeline by
+  hand with `for` have no contracts.
 
 ### Open question: virtual dispatch
 

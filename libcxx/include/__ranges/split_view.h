@@ -30,6 +30,7 @@
 #include <__ranges/view_interface.h>
 #include <__type_traits/decay.h>
 #include <__type_traits/is_nothrow_constructible.h>
+#include <__type_traits/is_same.h>
 #include <__utility/forward.h>
 #include <__utility/move.h>
 
@@ -226,30 +227,18 @@ struct __fn {
 };
 } // namespace __split_view
 
-#  if __has_cpp_attribute(_Clang::__lifetime_when__)
-namespace __transform {
-struct __fn;
-}
-#  endif
-
 inline namespace __cpo {
 inline constexpr auto split = __split_view::__fn{};
 } // namespace __cpo
 } // namespace views
 
-#  if __has_cpp_attribute(_Clang::__lifetime_when__)
-template <>
-struct __lifetime_pipe<string_view, __pipeable<__bind_back_t<views::__split_view::__fn, tuple<char>>>> {
-  enum { enabled = true };
-};
-template <class _View, class _Fn>
-struct __lifetime_pipe<split_view<_View, single_view<char>>,
-                       __pipeable<__bind_back_t<views::__transform::__fn, tuple<_Fn>>>> {
-  enum { enabled = __is_same(_View, string_view) };
-};
-#  endif
-
 } // namespace ranges
+
+#  if __has_cpp_attribute(_Clang::__lifetime_when__)
+// string_view may still be incomplete here, so don't name that specialization.
+template <class _View>
+struct __lifetime_range<ranges::split_view<_View, ranges::single_view<char>>> : is_same<_View, string_view> {};
+#  endif
 
 #endif // _LIBCPP_STD_VER >= 20
 

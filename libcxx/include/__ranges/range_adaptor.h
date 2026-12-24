@@ -67,16 +67,8 @@ concept _RangeAdaptorClosure = !ranges::range<remove_cvref_t<_Tp>> && requires {
   { ranges::__derived_from_range_adaptor_closure((remove_cvref_t<_Tp>*)nullptr) } -> same_as<remove_cvref_t<_Tp>>;
 };
 
-#  if __has_cpp_attribute(_Clang::__lifetime_when__)
-template <class, class>
-struct __lifetime_pipe {
-  enum { enabled = false };
-};
-#  endif
-
 template <ranges::range _Range, _RangeAdaptorClosure _Closure>
   requires invocable<_Closure, _Range>
-_LIBCPP_LIFETIME_WHEN(__lifetime_pipe<remove_cvref_t<_Range>, _Closure>::enabled)
 _LIBCPP_LIFETIME_TRUSTED(__compose__())
 [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr decltype(auto)
 operator|(_Range&& __range, _Closure&& __closure) noexcept(is_nothrow_invocable_v<_Closure, _Range>) {

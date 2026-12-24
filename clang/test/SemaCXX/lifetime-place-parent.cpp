@@ -15,7 +15,7 @@ struct [[clang::lifetime_handle]] Query {
   [[clang::lifetime_checked(trusted, yields(this))]] int& get();
 };
 template<class F>
-[[clang::lifetime_checked(trusted, maps(p.codes, f))]] Query lookup(Packet& p, F&& f);
+[[clang::lifetime_checked(trusted, maps(p, f))]] Query lookup(Packet& p, F&& f);
 
 struct [[clang::lifetime_handle]] Token {
   [[clang::lifetime_checked(trusted, from(x))]] Token(int& x);
@@ -28,6 +28,8 @@ struct [[clang::lifetime_handle]] Channel {
 struct Bound {};
 struct Bind {
   template<class F> [[clang::lifetime_checked(trusted, partial())]] Bound operator()(F&&) const;
+  // connect(t, bind(f)) has the contract of bind(t, f).
+  template<class F> [[clang::lifetime_checked(trusted, maps(t, f))]] Channel operator()(Token t, F&& f) const;
 };
 inline constexpr Bind bind{};
 [[clang::lifetime_checked(trusted, compose())]] Channel connect(Token, Bound&&);

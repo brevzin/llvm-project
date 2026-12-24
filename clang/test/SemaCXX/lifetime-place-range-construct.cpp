@@ -60,6 +60,37 @@ struct [[clang::lifetime_handle]] Draining {
   [[clang::lifetime_checked(trusted, from(origin(this)))]] iterator begin();
 };
 
+// Each element refers to a member of the iterator, itself a temporary.
+struct [[clang::depends_on(items)]] Stash {
+  struct [[clang::depends_on(items)]] cursor {
+    [[clang::lifetime_checked(trusted, from(target = this))]] Ref operator*() const;
+  };
+  [[clang::lifetime_checked(trusted, from(b.items))]] Stash(Bag<int> &b);
+  [[clang::lifetime_checked(trusted, from(this.items))]] cursor begin();
+};
+
+// Projections run when an element is read, on whatever the range yields.
+template<class F>
+struct [[clang::depends_on(items)]] Mapped {
+  struct [[clang::depends_on(items, parent)]] iterator {
+    using argument = int &;
+    [[clang::lifetime_checked(trusted, yields(this.items, argument))]] decltype(auto) operator*() const { return (*f)(*p); }
+    F *f;
+    int *p;
+  };
+  [[clang::lifetime_checked(trusted, bound(this), from(items = this.items, parent = this))]] iterator begin();
+};
+template<class F>
+[[clang::lifetime_checked(trusted, maps(b, f))]] Mapped<F> map(Bag<int> &b, F &&f);
+
+// A handle can instead refer to the owner. Its elements belong to that owner.
+struct [[clang::lifetime_handle]] Whole {
+  Bag<int> *p;
+  [[clang::lifetime_checked(trusted, from(b))]] Whole(Bag<int> &b);
+};
+template<class F>
+[[clang::lifetime_checked(trusted, maps(w, f))]] Mapped<F> map(Whole w, F &&f);
+
 // Here the element type can tell which reference the range yields.
 struct [[clang::owns(state, int, disjoint)]] Entry {
   [[clang::lifetime_checked(trusted, destroys(e.state))]] Entry(Entry &e);
@@ -142,6 +173,43 @@ void unknown_range(Bag<int> &b) {
 }
 void effectful_read(Bag<int> &b) {
   Bag<int> x(tag, Draining(b)); // expected-error {{reading a range element must be lifetime-neutral}}
+}
+Bag<Ref> stashed(Bag<int> &b) {
+  return Bag<Ref>(tag, Stash(b)); // expected-error {{stored dependency refers to the range's iterator}}
+}
+
+void projected_value(Bag<int> &b) {
+  auto copies = map(b, [](int &i) { return i; });
+  Bag<int> x(tag, copies);
+  b.clear();
+  ++x[0];
+}
+void projected_temporary(Bag<int> &b) {
+  auto copies = map(b, [](int &i) { return i; }); // expected-note {{each 'int' is destroyed before the next is read}}
+  Bag<Ref> x(tag, copies); // expected-error {{stored dependency refers to a temporary element of the range}}
+}
+int projected_reference() {
+  Bag<int> a, b;
+  Bag<Ref> x(tag, map(a, [](int &i) -> int & { return i; }));
+  Bag<Ref> y(tag, map(a, [&](int &) -> int & { return b[0]; }));
+  Bag<Ref> z(tag, map(a, [](int &i) { return Ref(i); }));
+  int n = x[0].get() + z[0].get();
+  a.clear(); // expected-note {{dependency invalidated here}}
+  n += y[0].get(); // This one depends on b.
+  return n + z[0].get(); // expected-error {{use of invalidated dependency}}
+}
+int projected_owner() {
+  Bag<int> a;
+  Bag<Ref> x(tag, map(Whole(a), [](int &i) -> int & { return i; }));
+  int n = x[0].get();
+  a.clear(); // expected-note {{dependency invalidated here}}
+  return n + x[0].get(); // expected-error {{use of invalidated dependency}}
+}
+void projected_local(Bag<int> &b) {
+  Bag<Ref> x(tag, map(b, [](int i) -> const int & { return i; })); // expected-warning {{reference to stack memory}} expected-error {{projection result depends on transient storage}}
+}
+void projected_effect(Bag<int> &b, Bag<int> &other) {
+  Bag<int> x(tag, map(b, [&](int &) -> int & { return other.replace(); })); // expected-error {{deferred call must be lifetime-neutral}}
 }
 
 // A different descriptor type is converted from each entry's own source.

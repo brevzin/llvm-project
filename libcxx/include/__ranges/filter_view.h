@@ -251,7 +251,7 @@ namespace __filter {
 struct __fn {
   template <class _Range, class _Pred>
   _LIBCPP_LIFETIME_WHEN(__lifetime_scalar_source<_Range>::value)
-  _LIBCPP_LIFETIME_TRUSTED(__observes__(__range.__elements__, __pred))
+  _LIBCPP_LIFETIME_TRUSTED(__observes__(__range, __pred))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr auto operator()(_Range&& __range, _Pred&& __pred) const
       noexcept(noexcept(filter_view(std::forward<_Range>(__range), std::forward<_Pred>(__pred))))
           -> decltype(filter_view(std::forward<_Range>(__range), std::forward<_Pred>(__pred))) {
@@ -273,6 +273,11 @@ inline constexpr auto filter = __filter::__fn{};
 } // namespace views
 
 } // namespace ranges
+
+#  if __has_cpp_attribute(_Clang::__lifetime_when__)
+template <class _View, class _Pred>
+struct __lifetime_range<ranges::filter_view<_View, _Pred>> : __lifetime_range<_View> {};
+#  endif
 
 #endif // _LIBCPP_STD_VER >= 20
 
