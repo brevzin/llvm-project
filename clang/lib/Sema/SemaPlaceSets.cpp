@@ -519,7 +519,6 @@ struct Contract : Effects {
   const LifetimeOwnsAttr *InitiallyEmpty = nullptr;
   struct Copy {
     const LifetimeOwnsAttr *Region;
-    QualType Ref;
     bool List;
   };
   std::optional<Copy> Copies;
@@ -830,9 +829,6 @@ struct Contract : Effects {
       auto *A = singleRegion(M->getParent());
       if (!A)
         return false;
-      ASTContext &Ctx = F->getASTContext();
-      QualType T = A->getElement();
-      QualType Ref = Ctx.getLValueReferenceType(T.withConst());
       bool List = !F->getParamDecl(0)->getType()->isReferenceType();
       if (List) {
         if (!take(Source->getParamDecl(0)->getName()))
@@ -844,21 +840,8 @@ struct Contract : Effects {
             !path(Src) || Src.Param != Offset || Src.Projections.size() != 1 ||
             typedRegion(Src.Projections) != A || !Src.Any.isNull())
           return false;
-        // A const owner need not expose const elements to its implementation.
-        if (take(",")) {
-          auto Found = M->getParent()->lookup(&Ctx.Idents.get(word()));
-          if (!Found.isSingleResult() || !take(word()))
-            return false;
-          auto *Alias = dyn_cast<TypedefNameDecl>(Found.front());
-          if (!Alias)
-            return false;
-          Ref = Alias->getUnderlyingType();
-          if (!Ref->isLValueReferenceType() ||
-              !Ctx.hasSameUnqualifiedType(Ref.getNonReferenceType(), T))
-            return false;
-        }
       }
-      Copies = Copy{A, Ref, List};
+      Copies = Copy{A, List};
       if (!take(")"))
         return false;
       if (!Ctor) {
@@ -3559,11 +3542,24 @@ void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
   }
   if (T->isArithmeticType())
     return;
+  // A list has const elements. An implementation copying a const owner can
+  // still read them through a pointer to mutable T, so require every such
+  // expression to select the same operation instead of guessing which it is.
+  QualType Ref = S.Context.getLValueReferenceType(T.withConst());
+  auto select = [&](auto Select) {
+    auto *Op = Select(Ref);
+    if (Op && !Copy.List && Select(S.Context.getLValueReferenceType(T)) != Op)
+      error(Loc, "element copy depends on whether its source is const");
+    return Op;
+  };
   // Capacity reuse can assign a prefix and construct a suffix. A full
   // replacement is covered by zero assignments and repeated construction.
   if (Assign) {
-    auto *Method =
-        T->isRecordType() ? selectAssignment(S, T, Copy.Ref, Loc) : nullptr;
+    auto *Method = select([&](QualType From) {
+      return T->isRecordType() ? selectAssignment(S, T, From, Loc) : nullptr;
+    });
+    if (Failed)
+      return;
     if (!Method || (storedHandle(T) && (!Method->isTrivial() ||
                                         !Method->isCopyAssignmentOperator()))) {
       error(Loc, "cannot verify element copy assignment");
@@ -3574,11 +3570,14 @@ void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
     if (Failed)
       return;
   }
+  auto *Ctor =
+      select([&](QualType From) { return selectConstructor(S, T, From, Loc); });
+  if (Failed)
+    return;
   if (!storedHandle(T)) {
-    repeat(Loc, [&] { construct(Copy.Region, Base, Copy.Ref, Source, Loc); });
+    repeat(Loc, [&] { construct(Copy.Region, Base, Ref, Source, Loc); });
     return;
   }
-  auto *Ctor = selectConstructor(S, T, Copy.Ref, Loc);
   if (!Ctor || !Ctor->isCopyConstructor() || !Ctor->isTrivial()) {
     error(Loc, "cannot verify handle copy construction");
     return;

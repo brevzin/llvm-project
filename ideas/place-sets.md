@@ -1921,17 +1921,17 @@ first builds the backing array, then each element is constructed from a
 source, not the address of its array slot. For instance `vector<string_view>
 v{a, b}` retains two independent dependencies on the characters of `a` and `b`.
 
-For a same-type copy, `copies(src.elements)` defaults to `const T&`. This
-libc++ uses `copies(src.elements, reference)` because it reads `*src.__begin_`:
-constness of the vector qualifies the pointer, **not its pointee**. A runtime
-probe with both overloads confirmed `T(const T&)` for lists and `T(T&)` for
-vector copies. The latter can have lifetime effects on the source. Checking
-those operations replaces the arithmetic/string-view whitelist. It does not
+For a same-type copy, this libc++ reads `*src.__begin_`: constness of the
+vector qualifies the pointer, **not its pointee**. A runtime probe with both
+overloads confirmed `T(const T&)` for lists and `T(T&)` for vector copies. The
+latter can have lifetime effects on the source. (This step declared which one
+with a second argument to `copies`. Step 46 removes it.) Checking the
+selected operations replaces the arithmetic/string-view whitelist. It does not
 make unchecked element constructors safe, or admit custom allocator hooks.
 
 ### Step 44: copying into an existing owner
 
-`operator=(const vector&)` uses the same `copies(src.elements, reference)`
+`operator=(const vector&)` uses the same `copies(src.elements)`
 contract as the constructor, plus `from(this)`. The list overload uses
 `copies(init)`. In assignment, the contract also promises no action on exact
 self-assignment. Otherwise, conservatively retire the old destination elements
@@ -1968,6 +1968,28 @@ escape and invalidation checking. This doesn't infer permutations, handle
 an arbitrary partly modified unknown prefix, or correlate alias tests
 across calls. Direct self-assignment is recognized; an inferred assignment
 wrapper may require the input storage to survive replacing the output.
+
+### Step 46: one kind of copy
+
+`X(X&)` and `X(const X&)` doing different things isn't a distinction worth
+a word in the library's contracts. `copies(src.elements)` now has no second
+argument and no alias lookup. But the checker mustn't *assume* the harmless
+overload either. It asks Sema to select the element operation from both
+`const T&` and `T&`, and requires the same function:
+
+```cpp
+struct Odd { Odd(Odd&); Odd(const Odd&); };
+void f(const std::vector<Odd>& v) {
+    auto w = v; // error: element copy depends on whether its source is const
+}
+```
+
+The selected function's effects are still checked, so a copy constructor
+that invalidates something is modeled, not presumed innocent. An unconstrained
+`template<class U> T(U&&)` is rejected too, since it wins for a mutable
+source. A braced list always has `const` elements, so `copies(init)` needs
+no such comparison and `vector<Odd>{a, b}` remains checkable. Assignment
+applies the same rule to the element's `operator=` and its constructor.
 
 ### Open question: virtual dispatch
 

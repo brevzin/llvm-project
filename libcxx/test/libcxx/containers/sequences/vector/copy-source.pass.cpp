@@ -1,8 +1,9 @@
 // Copyright Jump Trading LLC
 // UNSUPPORTED: c++03, c++11, c++14, c++17
 
-// Keep the source reference types in the copy contracts in sync with the
-// actual expressions used by this implementation, including capacity reuse.
+// Copying a const vector reads its elements through a pointer to mutable T.
+// An initializer list always has const elements. The copy contracts therefore
+// reject an element type which, like this one, tells the two apart.
 #include <cassert>
 #include <vector>
 

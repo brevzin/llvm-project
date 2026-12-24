@@ -8,16 +8,27 @@ struct [[clang::owns(state, int, disjoint)]] Entry {
   [[clang::lifetime_checked(trusted, from(this))]] Entry& operator=(const Entry &);
 };
 
-template<class T>
-struct [[clang::owns(data, T, disjoint)]] Batch {
-  using reference = T&;
-  [[clang::lifetime_checked(trusted, copies(src.data, reference))]] Batch(const Batch &src);
-  [[clang::lifetime_checked(trusted, copies(src.data, reference), from(this))]]
-  Batch &operator=(const Batch &src);
+// Copying has an effect, but not one that depends on the source's constness.
+struct [[clang::owns(state, int, disjoint)]] Shared {
+  [[clang::lifetime_checked(trusted, destroys(other.state))]] Shared(const Shared &other);
+  [[clang::lifetime_checked(trusted, destroys(other.state), from(this))]] Shared& operator=(const Shared &other);
+};
+struct [[clang::owns(state, int, disjoint)]] Assigned {
+  [[clang::lifetime_checked(trusted)]] Assigned(const Assigned &);
+  [[clang::lifetime_checked(trusted, from(this))]] Assigned& operator=(const Assigned &);
+  [[clang::lifetime_checked(trusted, from(this))]] Assigned& operator=(Assigned &);
+};
+// An unconstrained constructor is a better match for a mutable source.
+struct Greedy {
+  Greedy(const Greedy &) = default;
+  template<class T> Greedy(T &&);
 };
 
-struct [[clang::owns(data, Entry, disjoint)]] Snapshot {
-  [[clang::lifetime_checked(trusted, copies(src.data))]] Snapshot(const Snapshot &src);
+template<class T>
+struct [[clang::owns(data, T, disjoint)]] Batch {
+  [[clang::lifetime_checked(trusted, copies(src.data))]] Batch(const Batch &src);
+  [[clang::lifetime_checked(trusted, copies(src.data), from(this))]]
+  Batch &operator=(const Batch &src);
 };
 
 struct Opaque { Opaque(const Opaque &); };
@@ -26,13 +37,20 @@ namespace [[clang::lifetime_checked]] app {
 Batch<Opaque> unknown(const Batch<Opaque> &b) {
   return b; // expected-error {{has no verified lifetime contract}}
 }
-Batch<Entry> copy(const Batch<Entry> &b) { // inspect-remark {{destroys(b.data.state)}}
+Batch<Shared> copy(const Batch<Shared> &b) { // inspect-remark {{destroys(b.data.state)}}
   return b;
 }
-void replace(Batch<Entry> &a, const Batch<Entry> &b) { // inspect-remark {{destroys(a.data), destroys(b.data.state)}}
+void replace(Batch<Shared> &a, const Batch<Shared> &b) { // inspect-remark {{destroys(a.data), destroys(b.data.state)}}
   a = b;
 }
-Snapshot snapshot(const Snapshot &s) { // inspect-remark {{inferred lifetime contract for 'snapshot': none}}
-  return s;
+// The implementation chooses how to spell its source expression. Don't guess.
+Batch<Entry> divergent(const Batch<Entry> &b) {
+  return b; // expected-error {{element copy depends on whether its source is const}}
+}
+Batch<Greedy> greedy(const Batch<Greedy> &b) {
+  return b; // expected-error {{element copy depends on whether its source is const}}
+}
+void divergent(Batch<Assigned> &a, const Batch<Assigned> &b) {
+  a = b; // expected-error {{element copy depends on whether its source is const}}
 }
 } // namespace app

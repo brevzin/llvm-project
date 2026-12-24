@@ -69,10 +69,10 @@ public:
     [[clang::lifetime_checked(trusted, copies(init))]]
     vector(std::initializer_list<T> init);
 
-    [[clang::lifetime_checked(trusted, copies(src.elements, reference))]]
+    [[clang::lifetime_checked(trusted, copies(src.elements))]]
     vector(const vector& src);
 
-    [[clang::lifetime_checked(trusted, copies(src.elements, reference), from(this))]]
+    [[clang::lifetime_checked(trusted, copies(src.elements), from(this))]]
     vector& operator=(const vector& src);
 
     [[clang::lifetime_checked(trusted, copies(init), from(this))]]

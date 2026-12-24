@@ -19,6 +19,12 @@ struct [[clang::owns(payload, int, disjoint)]] Element {
   [[clang::lifetime_checked(trusted, from(this.payload))]] int& read();
 };
 
+struct [[clang::owns(payload, int, disjoint)]] Shared {
+  [[clang::lifetime_checked(trusted)]] Shared();
+  [[clang::lifetime_checked(trusted, destroys(x.payload))]] Shared(const Shared& x);
+  [[clang::lifetime_checked(trusted, from(this.payload))]] int& read();
+};
+
 struct Unknown {
   Unknown(const Unknown&);
 };
@@ -75,10 +81,8 @@ void overloaded() {
   // List construction passes const Element&. Copying a vector in this
   // implementation instead dereferences a pointer to mutable Element.
   std::vector<Element> a{Element{}};
-  int& x = a[0].read();
-  auto b = a; // expected-note {{dependency invalidated here}}
+  auto b = a; // expected-error {{element copy depends on whether its source is const}}
   b.clear();
-  ++x; // expected-error {{use of invalidated dependency}}
 }
 void backing_array() {
   Element e;
@@ -125,14 +129,17 @@ void words() {
 }
 void assignment_effect() {
   std::vector<Assigned> a{Assigned{}}, b{Assigned{}};
-  int& x = a[0].read();
-  b = a; // expected-note {{dependency invalidated here}}
-  ++x; // expected-error {{use of invalidated dependency}}
+  b = a; // expected-error {{element copy depends on whether its source is const}}
 }
 void construction_effect() {
   std::vector<Element> a{Element{}}, b;
+  b = a; // expected-error {{element copy depends on whether its source is const}}
+}
+void uniform_effect() {
+  std::vector<Shared> a{Shared{}};
   int& x = a[0].read();
-  b = a; // expected-note {{dependency invalidated here}}
+  auto b = a; // expected-note {{dependency invalidated here}}
+  b.clear();
   ++x; // expected-error {{use of invalidated dependency}}
 }
 char assigned_views() {
