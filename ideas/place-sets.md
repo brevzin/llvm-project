@@ -268,6 +268,12 @@ Visible definitions infer both automatically.
   `maps(range, fn)`, `yields(this[, ArgAlias])`, `bound(this)`, `partial()`,
   `compose()`.
 
+**`constructs`** and **`assigns`** name an element of the receiver, or a field
+of one: `constructs(this.nodes.second, args...)`. The checker resolves the
+actual constructor or assignment and applies its contract. That code runs in
+the middle of the container's operation, so it can't invalidate the container
+or any of its regions. A parameter that isn't listed has to be a scalar.
+
 ---
 
 ## 3. How the model works
@@ -487,16 +493,28 @@ class [[clang::depends_on(nodes, order), clang::sequence(order)]] iterator;
 |---|---|---|---|
 | `find`, `begin`, `end` | `returns_from(nodes = this.nodes, order = this.order)` | valid | valid |
 | `at` | `returns_from(this.nodes.second)` | valid | valid |
+| `m[k]` | `invalidates(this.order), constructs(this.nodes.second), returns_from(this.nodes.second)` | **invalid** | valid |
 | `rehash`, `reserve` | `invalidates(this.order)` | **invalid** | valid |
 | `clear` | `destroys(this.nodes, this.order)` | **invalid** | **invalid** |
 
 * Dereferencing an iterator needs both dependencies, but the reference keeps
   only `nodes` (`returns_from(this.nodes)`), so it survives a rehash.
+* **Nested owners:** for `unordered_map<int, vector<int>>`, `auto& v = it->second`
+  is `m.nodes.second` and `v[0]` is `m.nodes.second.elements`. So rehashing
+  affects neither, `v.clear()` affects only the latter, and `m.clear()`
+  affects both. Helpers infer this too:
+  `add(m, k, n) { m[k].push_back(n); }` has the contract
+  `invalidates(m.order), invalidates(m.nodes.second.elements)`.
+* `m[k]` might insert, and might rehash. The checker accounts for both but
+  proves neither: it doesn't compare keys or know whether `find` succeeded.
+  The mapped type's default constructor is checked.
 * A lookup never depends on its key: `m.find(int(1))` is fine.
 * There is nothing about maps in Clang. `p->x` through a checked `operator->`
   means `(*p).x`; the pointer itself can't be stored.
 * `order`'s element type is not part of the interface. It has to be some type
   whose destruction is trivial.
+* A mapped type can be a scalar, an owner, or a plain record of scalars.
+  Mapped *borrows*, such as `string_view`, are rejected.
 * These contracts are conditional (`lifetime_when`) on an integral key with
   `std::hash`, `std::equal_to` and `std::allocator`, so no user code can run
   during a lookup or a rehash. Other specializations work as usual in

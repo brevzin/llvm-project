@@ -145,3 +145,62 @@ struct HiddenInitializer {
   [[clang::lifetime_checked]] HiddenInitializer(Buffer &b) : n(clear(b)) {} // expected-error {{invalidation is not covered by the function contract}}
 };
 } // namespace app
+
+// A constructor or an assignment runs in the middle of its owner's operation.
+// It can't invalidate anything the operation still needs: neither a sibling
+// region nor the owner itself.
+struct Tree;
+struct Relinks {
+  [[clang::lifetime_checked(trusted, invalidates(t.links))]] Relinks(Tree &t);
+  [[clang::lifetime_checked(trusted, invalidates(t.links))]] void operator=(Tree &t);
+};
+struct Node { const int key; Relinks value; };
+struct [[clang::owns(nodes, Node, disjoint), clang::owns(links, void *, disjoint)]] Tree {
+  [[clang::lifetime_checked(trusted, constructs(this.nodes.value, t))]] void add(Tree &t, int key);
+  [[clang::lifetime_checked(trusted, assigns(this.nodes.value, t))]] void set(int key, Tree &t);
+  // Not a scalar, so the contract has to say what happens to it.
+  [[clang::lifetime_checked(trusted, constructs(this.nodes.value, t))]] void hidden(Tree &t, Buffer &b);
+  [[clang::lifetime_checked(trusted, assigns(this.nodes.key, n))]] void set_key(const int &n);
+};
+struct Rows;
+struct Moves {
+  [[clang::lifetime_checked(trusted, invalidates(r.rows))]] Moves(Rows &r);
+};
+struct [[clang::owns(cells, Moves, disjoint)]] Row {
+  [[clang::lifetime_checked(trusted, constructs(this.cells, r))]] void add(Rows &r);
+};
+struct [[clang::owns(rows, Row, disjoint)]] Rows {
+  [[clang::lifetime_checked(trusted, returns_from(this.rows))]] Row &front();
+};
+
+namespace [[clang::lifetime_checked]] app {
+void construct_from_other() {
+  Tree a, b;
+  a.add(b, 1);
+  a.set(1, b);
+}
+void construct_from_self() {
+  Tree t;
+  t.add(t, 1); // expected-error {{constructor may invalidate the owner that called it}}
+}
+void assign_from_self() {
+  Tree t;
+  t.set(1, t); // expected-error {{assignment may invalidate the owner that called it}}
+}
+void add_from(Tree &a, Tree &b) { a.add(b, 1); } // expected-note {{dependency must still be valid for this use}}
+void construct_through_helper() {
+  Tree a, b;
+  add_from(a, b);
+  add_from(a, a); // expected-error {{argument may be invalidated before use}}
+}
+void relocate_caller() {
+  Rows r;
+  r.front().add(r); // expected-error {{constructor may invalidate the owner that called it}}
+}
+void unlisted_parameter(Tree &t, Buffer &b) {
+  t.hidden(t, b); // expected-error {{call to 'hidden' has no verified lifetime contract}}
+}
+void assign_const_field(Tree &t) {
+  t.set_key(1); // expected-error {{call to 'set_key' has no verified lifetime contract}}
+}
+} // namespace app

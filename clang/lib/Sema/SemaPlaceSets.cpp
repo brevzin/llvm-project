@@ -316,11 +316,26 @@ bool supportedElement(QualType T) {
   return T->isArithmeticType() || region(T) || scalarRecord(T);
 }
 
+// A record can be referred to when every borrow it might contain is confined
+// to the region of a field. This says nothing about constructing or copying
+// it, which might run code that the checker hasn't seen.
+bool supportedReferent(QualType T) {
+  if (supportedElement(T))
+    return true;
+  auto *D = record(T);
+  return D && !D->isUnion() && !D->getNumBases() && !D->isLambda() &&
+         !D->isPolymorphic() && !handle(T) &&
+         llvm::all_of(D->fields(), [](const FieldDecl *F) {
+           return !F->getType()->isReferenceType() &&
+                  supportedElement(F->getType());
+         });
+}
+
 // An overloaded operator-> lends a pointer to an element. Its referent can be
 // used at once, like that of operator*. This does not make such a pointer a
 // supported variable, parameter or stored handle.
 bool elementPointer(QualType T) {
-  return T->isPointerType() && supportedElement(T->getPointeeType());
+  return T->isPointerType() && supportedReferent(T->getPointeeType());
 }
 
 // Stateless customization-point objects, default projections and empty
@@ -481,8 +496,14 @@ struct Effects {
   };
   SmallVector<Store, 0> Stores;
   SmallVector<Path, 2> Kills;
-  const LifetimeOwnsAttr *Construct = nullptr;
-  const LifetimeOwnsAttr *Assign = nullptr;
+  // Construct or assign an element of the receiver, or a field of one, from
+  // the listed inputs.
+  struct Operation {
+    RegionPath Where;
+    QualType Type;
+    SmallVector<unsigned, 4> Args;
+  };
+  std::optional<Operation> Construct, Assign;
   struct Transfer {
     Path Source, Target;
     bool Exchange;
@@ -978,32 +999,48 @@ struct Contract : Effects {
         Path P;
         if (!Trusted || Relocated || Arm.Construct || Arm.Assign ||
             (!Offset && !isa<CXXConstructorDecl>(F)) || word() != "this" ||
-            !path(P, Construction) || P.Projections.size() != 1 ||
-            !P.Any.isNull())
+            !path(P, Construction) || P.Projections.empty() || !P.Any.isNull())
           return false;
-        // Bind either the entire pack or each reference parameter in order.
-        for (auto *Param : Source->parameters())
-          if (!Param->getIdentifier() || !take(",") ||
-              !take(Param->getName()) ||
-              (Param->isParameterPack() && !take("...")))
-            return false;
-        if (llvm::any_of(F->parameters(), [](const ParmVarDecl *D) {
-              return !D->getType()->isReferenceType();
+        // Name a whole element, or a field of one.
+        ArrayRef<Projection> Where = P.Projections;
+        auto *Region = dyn_cast<const LifetimeOwnsAttr *>(Where.front());
+        if (!Region || !llvm::all_of(Where.drop_front(), [](Projection X) {
+              return isa<const FieldDecl *>(X);
             }))
           return false;
-        auto *Region = typedRegion(P.Projections);
-        if (!Region ||
-            (!supportedElement(Region->getElement()) &&
-             !(Op != "assigns" && &Arm == this && Offset &&
-               Region->getLayout() && storedHandle(Region->getElement()))))
+        Effects::Operation Do{P.Projections, Region->getElement(), {}};
+        if (Where.size() > 1)
+          Do.Type = cast<const FieldDecl *>(Where.back())->getType();
+        // Bind each listed parameter, in order, and a pack as a unit. Reading
+        // any other parameter must not run code that the contract hides.
+        unsigned I = 0;
+        for (auto *Param : Source->parameters()) {
+          StringRef Rest = Text;
+          bool Pack = Param->isParameterPack();
+          bool Listed = Param->getIdentifier() && take(",") &&
+                        take(Param->getName()) && (!Pack || take("..."));
+          if (!Listed)
+            Text = Rest;
+          for (unsigned E = Pack ? F->getNumParams() : I + 1; I < E; ++I) {
+            QualType T = F->getParamDecl(I)->getType();
+            if (Listed ? !T->isReferenceType()
+                       : !T.getNonReferenceType()->isArithmeticType())
+              return false;
+            if (Listed)
+              Do.Args.push_back(I + Offset);
+          }
+        }
+        if (!supportedElement(Do.Type) &&
+            !(Op != "assigns" && &Arm == this && Offset && Where.size() == 1 &&
+              Region->getLayout() && storedHandle(Do.Type)))
           return false;
         if (Op == "assigns") {
-          if (!Offset || F->getNumParams() != 1 || !Arm.Kills.empty() ||
-              Region->getElement().isConstQualified())
+          if (!Offset || Do.Args.size() != 1 || !Arm.Kills.empty() ||
+              Do.Type.isConstQualified())
             return false;
-          Arm.Assign = Region;
+          Arm.Assign = std::move(Do);
         } else
-          Arm.Construct = Region;
+          Arm.Construct = std::move(Do);
         return true;
       }
       if (Op != "invalidates" && Op != "destroys")
@@ -1112,7 +1149,7 @@ struct Contract : Effects {
         if (!Relocated ||
             (!supportedElement(Relocated->getElement()) &&
              !storedHandle(Relocated->getElement())) ||
-            (Construct && Relocated != Construct))
+            (Construct && typedRegion(Construct->Where) != Relocated))
           return false;
         auto *Owner = cast<CXXMethodDecl>(F)->getParent();
         auto *Name = &F->getASTContext().Idents.get(word());
@@ -1252,8 +1289,7 @@ struct Contract : Effects {
                           [I](const Path &P) { return P.ResultPart == I; }))
           return false;
     return Text.empty() && (!ForwardPack || Construct) &&
-           (!Construct || !storedHandle(Construct->getElement()) ||
-            Relocated) &&
+           (!Construct || !storedHandle(Construct->Type) || Relocated) &&
            (Outcomes.empty() ||
             (!Storage && !Construct && !Assign && Kills.empty())) &&
            (!Relocated || (!Storage && !Assign && Outcomes.empty())) &&
@@ -1877,6 +1913,8 @@ class Checker {
   SmallVector<const CXXMethodDecl *, 4> Delegates;
   SmallVector<const FunctionDecl *, 4> Projections;
   const Value *Destination = nullptr;
+  // Owners whose operations are waiting for a constructor or an assignment.
+  SmallVector<std::pair<Value, const CXXRecordDecl *>, 2> Operating;
   Value delegate(const CXXMethodDecl *Method, const Value *Site,
                  ArrayRef<Value> Args, SourceLocation Loc);
   void applyEffects(const Effects &E, const FunctionDecl *F,
@@ -1906,7 +1944,7 @@ class Checker {
     }
     Memory = std::move(Exits);
   }
-  void construct(const LifetimeOwnsAttr *Region, const Value *Base,
+  void construct(ArrayRef<Projection> Where, QualType T, const Value *Base,
                  ArrayRef<QualType> Refs, ArrayRef<Value> Forwarded,
                  SourceLocation Loc);
   Contents *contents(const Value &Storage, SourceLocation Loc);
@@ -1930,6 +1968,30 @@ class Checker {
         requireSurvival(K, Destroys, P, Loc, Loc, false);
       else if (K.sameRoot(P) ? K.retires(P, Destroys) : overlaps(K, P))
         error(Loc, Message);
+    }
+  }
+  // An operation that runs an element's constructor or assignment goes on to
+  // use its own representation. Protect the owner and all of its regions, not
+  // just the element. An element's interior isn't part of either.
+  void protectOwners(const Place &K, bool Destroys, SourceLocation Loc) {
+    auto *Region = typedRegion(K.Path);
+    for (const auto &[Owner, Record] : Operating) {
+      StringRef Message =
+          isa<CXXConstructorDecl>(Delegates.back())
+              ? "constructor may invalidate the owner that called it"
+              : "assignment may invalidate the owner that called it";
+      auto check = [&](const Value &V, bool MayAlias) {
+        Value Relevant = V;
+        llvm::erase_if(Relevant.Sources, [&](const Place &P) {
+          return !K.sameRoot(P) && !MayAlias;
+        });
+        protect(K, Relevant, Destroys, Loc, Message);
+      };
+      // Distinct inputs can only name the same region, or have one region
+      // contain the other's owner. Scalars don't contain owners.
+      check(Owner, !Region || !Region->getElement()->isScalarType());
+      for (auto *A : Record->specific_attrs<LifetimeOwnsAttr>())
+        check(Owner.project(Projection(A)), !Region || Region == A);
     }
   }
   void kill(const Value &V, const Path &Effect, SourceLocation Loc,
@@ -1959,6 +2021,8 @@ class Checker {
                 isa<CXXConstructorDecl>(Delegates.back())
                     ? "constructor may invalidate its destination storage"
                     : "assignment may invalidate its destination storage");
+      if (!Failed && !Delegates.empty())
+        protectOwners(K, Effect.Destroys, Loc);
       if (Failed)
         return;
       bool OwnCleanup =
@@ -2745,10 +2809,9 @@ Value Checker::eval(const Expr *E, const Value *Init) {
       Args.push_back(argument(A));
     if (Failed)
       return {};
-    // Building a single backing array is sequenced left to right and
-    // finishes before the list constructor reads its const elements.
-    if (Mutations != Before &&
-        !(C->getNumArgs() == 1 && isa<CXXStdInitializerListExpr>(C->getArg(0))))
+    // A sole argument is complete before the constructor reads it. This
+    // includes a backing array, which is built from left to right.
+    if (Mutations != Before && C->getNumArgs() != 1)
       return unsupported(E);
     return apply(Ctor, Args, E->getExprLoc(), nullptr, Init);
   }
@@ -2904,10 +2967,16 @@ Value Checker::call(const CallExpr *E, const Value *Replacement,
 
   // Do not assume an order among side-effecting arguments. Initially reject
   // nested writes/invalidations rather than evaluating just one permutation.
+  // The object of a member access and the first operand of a subscript are
+  // sequenced before the other arguments, so their effects are already over.
+  // Nor does a sole argument have anything to conflict with.
   unsigned Before = Mutations;
   SmallVector<Value, 4> Args;
-  if (Member)
+  if (Member) {
     Args.push_back(argument(Member->getImplicitObjectArgument()));
+    if (S.getLangOpts().CPlusPlus17)
+      Before = Mutations;
+  }
   // Forwarders may adapt the receiver's value category.
   // The capture slots already describe that receiver; evaluate only the
   // actual invocation arguments, not the verified reference adapter again.
@@ -2929,6 +2998,10 @@ Value Checker::call(const CallExpr *E, const Value *Replacement,
       Args.push_back(Site);
     } else {
       Args.push_back(argument(Arg));
+      if (!I && !Member &&
+          (E->getNumArgs() == 1 || (Op && Op->getOperator() == OO_Subscript &&
+                                    S.getLangOpts().CPlusPlus17)))
+        Before = Mutations;
       if (Independent) {
         // A transfer may only be sequenced against independent scalar reads.
         const Expr *A = Arg->IgnoreParenImpCasts();
@@ -3087,10 +3160,9 @@ selectConstructor(Sema &S, QualType T, ArrayRef<QualType> Refs,
   return Ctor;
 }
 
-void Checker::construct(const LifetimeOwnsAttr *Region, const Value *Base,
-                        ArrayRef<QualType> Refs, ArrayRef<Value> Forwarded,
-                        SourceLocation Loc) {
-  QualType T = Region->getElement();
+void Checker::construct(ArrayRef<Projection> Where, QualType T,
+                        const Value *Base, ArrayRef<QualType> Refs,
+                        ArrayRef<Value> Forwarded, SourceLocation Loc) {
   for (unsigned I = 0; I < Forwarded.size(); ++I) {
     QualType Arg = Refs[I].getNonReferenceType();
     const auto &Sources = Forwarded[I].Sources;
@@ -3116,7 +3188,7 @@ void Checker::construct(const LifetimeOwnsAttr *Region, const Value *Base,
   }
   Value Site;
   if (Base)
-    Site = Base->project(Projection(Region));
+    Site = Base->project(Where);
   delegate(Ctor, Base ? &Site : nullptr, Forwarded, Loc);
 }
 
@@ -3539,7 +3611,7 @@ void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
   if (Failed)
     return;
   if (!storedHandle(T)) {
-    repeat(Loc, [&] { construct(Copy.Region, Base, Ref, Source, Loc); });
+    repeat(Loc, [&] { construct(Region, T, Base, Ref, Source, Loc); });
     return;
   }
   if (!Ctor || !Ctor->isCopyConstructor() || !Ctor->isTrivial()) {
@@ -3707,7 +3779,7 @@ void Checker::copyRange(const Contract::Copy &Copy, const FunctionDecl *F,
       if (auto *To = contents(Target, Loc))
         To->add(Item);
     } else if (!T->isArithmeticType() || !From->isArithmeticType())
-      construct(Copy.Region, Base, Ref, Element, Loc);
+      construct(Projection(Copy.Region), T, Base, Ref, Element, Loc);
     // The iterator is still needed to advance.
     if (!Failed)
       use(Slots.at(Position), Loc);
@@ -3755,7 +3827,7 @@ void Checker::relocate(const Contract &C, const Value &Base,
       Retirement.Destroys = !transfersStorage(Ctor, Move);
     }
   } else {
-    construct(C.Relocated, &Base, Ref, Elements, Loc);
+    construct(Projection(C.Relocated), T, &Base, Ref, Elements, Loc);
   }
   if (Failed) {
     S.Diag(Loc, diag::note_place_set)
@@ -3776,13 +3848,12 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   if (!Source || !C.parse(F, Source) || !C.Trusted)
     return false;
   if (C.Construct) {
-    QualType Element = C.Construct->getElement();
     if (!C.From.empty() &&
         (C.From.size() != 1 ||
-         typedRegion(C.From.front().Projections) != C.Construct ||
+         C.From.front().Projections != C.Construct->Where ||
          !F->getReturnType()->isLValueReferenceType() ||
          !F->getASTContext().hasSameType(
-             Element, F->getReturnType().getNonReferenceType())))
+             C.Construct->Type, F->getReturnType().getNonReferenceType())))
       return false;
   }
   if (const auto *Ctor = dyn_cast<CXXConstructorDecl>(F))
@@ -3814,7 +3885,7 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   }
   if (T->isReferenceType() || supportedHandle(T) || elementPointer(T))
     return !C.From.empty() && (supportedHandle(T) || elementPointer(T) ||
-                               supportedElement(T.getNonReferenceType()));
+                               supportedReferent(T.getNonReferenceType()));
   return (T->isArithmeticType() || T->isVoidType()) && C.From.empty();
 }
 
@@ -3979,26 +4050,37 @@ void Checker::applyEffects(const Effects &E, const FunctionDecl *F,
     transfer(*E.Storage, Args, Object, Initializing, Loc);
     return;
   }
-  auto Forwarded = Args.drop_front(hasReceiver(F));
+  SmallVector<Value, 4> Forwarded;
+  SmallVector<QualType, 4> Refs;
+  if (const auto &Do = E.Construct ? E.Construct : E.Assign)
+    for (unsigned I : Do->Args) {
+      Forwarded.push_back(Args[I]);
+      Refs.push_back(inputType(F, I));
+    }
   for (const Path &P : E.Kills) {
     Value K = bind(P, Args);
     if (K.Sources.empty()) {
       error(Loc, "cannot establish invalidation target");
       return;
     }
-    kill(K, P, Loc, E.Construct || E.Assign ? Forwarded : ArrayRef<Value>());
+    kill(K, P, Loc, Forwarded);
     if (Failed)
       return;
   }
+  // The rest runs on behalf of an operation that's still using its receiver.
+  if (hasReceiver(F))
+    Operating.emplace_back(Args.front(), record(inputType(F, 0)));
+  llvm::scope_exit Finish([&] {
+    if (hasReceiver(F))
+      Operating.pop_back();
+  });
   if (E.Construct) {
-    SmallVector<QualType, 4> Refs;
-    for (auto *P : F->parameters())
-      Refs.push_back(P->getType());
-    construct(E.Construct, hasReceiver(F) ? &Args.front() : Destination, Refs,
-              Forwarded, Loc);
+    construct(E.Construct->Where, E.Construct->Type,
+              hasReceiver(F) ? &Args.front() : Destination, Refs, Forwarded,
+              Loc);
   } else if (E.Assign) {
-    QualType T = E.Assign->getElement();
-    QualType Ref = F->getParamDecl(0)->getType();
+    QualType T = E.Assign->Type;
+    QualType Ref = Refs.front();
     QualType Source = Ref.getNonReferenceType();
     if (!supportedElement(Source) || Args.front().Sources.empty() ||
         Forwarded.front().Sources.empty()) {
@@ -4013,7 +4095,7 @@ void Checker::applyEffects(const Effects &E, const FunctionDecl *F,
       error(Loc, "unsupported delegated assignment or argument conversion");
       return;
     }
-    Value Site = Args.front().project(Projection(E.Assign));
+    Value Site = Args.front().project(E.Assign->Where);
     delegate(Method, &Site, {Site, Forwarded.front()}, Loc);
   }
 }
@@ -4590,13 +4672,15 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   if (Failed)
     return {};
   Value Inserted;
-  if (C.Construct && storedHandle(C.Construct->getElement())) {
-    Value Storage = Args.front().project(Projection(C.Construct));
+  if (C.Construct && storedHandle(C.Construct->Type)) {
+    Value Storage = Args.front().project(C.Construct->Where);
     SmallVector<QualType, 4> Refs;
-    for (auto *P : F->parameters())
-      Refs.push_back(P->getType());
-    Inserted = makeHandle(C.Construct->getElement(), &Storage, Refs,
-                          Args.drop_front(), Loc);
+    SmallVector<Value, 4> Forwarded;
+    for (unsigned I : C.Construct->Args) {
+      Refs.push_back(inputType(F, I));
+      Forwarded.push_back(Args[I]);
+    }
+    Inserted = makeHandle(C.Construct->Type, &Storage, Refs, Forwarded, Loc);
     if (Inserted.Sources.empty()) {
       error(Loc, "cannot establish stored dependency");
       return {};
@@ -5508,7 +5592,8 @@ void addContract(Sema &S, Contracts &Specs, const FunctionDecl *F) {
          !(C.Infer && (C.Infer->ReturnsCallable ||
                        !C.Infer->ResultRegions.empty() || stateless(T)))) ||
         (T->isReferenceType() && !SelfRef && !(C.Infer && storedHandle(T)) &&
-         !supportedElement(T.getNonReferenceType()) && !invariant(record(T))) ||
+         !supportedReferent(T.getNonReferenceType()) &&
+         !invariant(record(T))) ||
         (!C.Infer && HasDependencies != !C.From.empty())) {
       if (!Lazy)
         S.Diag(Loc, diag::err_place_set)

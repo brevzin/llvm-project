@@ -84,6 +84,24 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
 The second command should fail. The functions in the example have no
 annotations. The checker doesn't know whether `find` succeeded.
 
+With `std::unordered_map<int, std::vector<int>> m`, there is another level:
+
+```cpp
+auto it = m.find(1);
+auto& v = it->second;
+auto& x = v[0];
+```
+
+| | `it` | `v` | `x` |
+|---|---|---|---|
+| `m.rehash(100)` | invalid | OK | OK |
+| `v.clear()` | OK | OK | invalid |
+| `m.clear()` | invalid | invalid | invalid |
+
+`m[1]` might insert and therefore rehash, so it has the effect of the first
+row. That also applies to a helper like `add` in the example, whose inferred
+contract is `invalidates(m.order), invalidates(m.nodes.second.elements)`.
+
 ## A new vector object needn't have new storage
 
 [owners.cpp](owners.cpp) compares Peter Dimov's `const&` and by-value
