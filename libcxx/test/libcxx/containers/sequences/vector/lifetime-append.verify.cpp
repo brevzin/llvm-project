@@ -59,9 +59,9 @@ void element() {
   v.emplace_back(1);
   v.push_back(v[0]);
   auto& old   = v[0];
-  auto& fresh = v.emplace_back(old); // expected-note {{borrow invalidated here}}
+  auto& fresh = v.emplace_back(old); // expected-note {{dependency invalidated here}}
   ++fresh.n;
-  ++old.n; // expected-error {{use of invalidated borrow}}
+  ++old.n; // expected-error {{use of invalidated dependency}}
 }
 
 void move_temporary() {
@@ -79,9 +79,9 @@ T& append(std::vector<T>& v, Args&&... args) {
 void forward_pack() {
   std::vector<Item> v;
   auto& old   = append(v, 42);
-  auto& fresh = append(v, old); // expected-note {{borrow invalidated here}}
+  auto& fresh = append(v, old); // expected-note {{dependency invalidated here}}
   ++fresh.n;
-  ++old.n; // expected-error {{use of invalidated borrow}}
+  ++old.n; // expected-error {{use of invalidated dependency}}
 }
 
 void copy_fallback() {
@@ -120,8 +120,8 @@ void other_effect() {
   std::vector<int> source{1};
   int& old = source[0];
   std::vector<Reset> v;
-  append(v, source); // expected-note {{borrow invalidated here}}
-  ++old; // expected-error {{use of invalidated borrow}}
+  append(v, source); // expected-note {{dependency invalidated here}}
+  ++old; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::invalidates(v.elements)]]

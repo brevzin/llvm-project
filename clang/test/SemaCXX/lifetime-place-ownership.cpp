@@ -27,15 +27,15 @@ struct [[clang::region_alias(values, storage.items)]] Buffer {
 [[clang::destroys(b.values)]]
 int through_public_name(Buffer &b) {
   auto p = b.storage.begin();
-  b.reset(); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  b.reset(); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::destroys(b.values)]]
 int through_private_path(Buffer &b) {
   auto p = b.data();
-  b.storage.clear(); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  b.storage.clear(); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 // Inferring the result source must not also select the differently typed region.
@@ -84,22 +84,22 @@ int relocated(Matrix<Row> &m) {
 [[clang::invalidates(m.rows)]]
 int old_row(Matrix<Row> &m) {
   auto &r = m.row();
-  m.relocate(); // expected-note {{borrow invalidated here}}
-  return *r.begin(); // expected-error {{use of invalidated borrow}}
+  m.relocate(); // expected-note {{dependency invalidated here}}
+  return *r.begin(); // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::invalidates(m.rows)]]
 int relocated_inline(Matrix<InlineRow> &m) {
   auto p = m.row().begin();
-  m.relocate(); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  m.relocate(); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::destroys(m.rows)]]
 int destroyed(Matrix<Row> &m) {
   auto p = m.row().begin();
-  m.clear(); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  m.clear(); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::destroys(m.rows)]]
@@ -107,8 +107,8 @@ int relocated_then_destroyed(Matrix<Row> &m) {
   auto p = m.row().begin();
   m.relocate();
   *p = 1;
-  m.clear(); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  m.clear(); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::invalidates(m.rows)]]

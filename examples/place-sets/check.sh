@@ -7,7 +7,7 @@ mkdir -p "$HOME/tmp"
 d=$(mktemp -d "$HOME/tmp/place-programs.XXXXXXXX")
 trap 'rm -rf -- "$d"' EXIT
 cxx=(build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -Wall -Wextra -Werror)
-for tool in count uniq split borrowed lazy table checked-table owners; do
+for tool in count uniq split borrowed lazy table checked-table owners dependencies; do
     "${cxx[@]}" "examples/place-sets/$tool.cpp" \
         -Wl,-rpath,"$PWD/build/lib/$(build/bin/clang++ -dumpmachine)" -o "$d/$tool"
 done
@@ -18,6 +18,8 @@ done
 "$d/table"
 "$d/checked-table"
 "$d/owners"
+"$d/dependencies"
+"${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_DEPENDENCY examples/place-sets/dependencies.cpp
 "${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_OWNER examples/place-sets/owners.cpp
 "${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_INVARIANT examples/place-sets/checked-table.cpp
 "${cxx[@]}" -w -fsyntax-only -Xclang -verify -DBAD_MOVE examples/place-sets/table.cpp
@@ -61,12 +63,12 @@ done
 void misplaced_replacement() {
     Line prev{1}, line{2};
     auto first = prev.cbegin(), last = prev.cend();
-    replace(prev, line); // expected-note {{borrow invalidated here}}
-    print_run(first, last, 1); // expected-error {{use of invalidated borrow}}
+    replace(prev, line); // expected-note {{dependency invalidated here}}
+    print_run(first, last, 1); // expected-error {{use of invalidated dependency}}
 }
 void mixed_endpoints() {
     Line prev{1}, line{2};
     print_run(prev.cbegin(), line.cend(), 1); // expected-error {{cannot prove arguments belong to the same sequence}}
 }
 EOF
-printf 'count, uniq -c, eager and lazy split, borrowed ranges, tables, owners and lifetime diagnostics passed\n'
+printf 'count, uniq -c, eager and lazy split, borrowed ranges, tables, owners, named dependencies and lifetime diagnostics passed\n'

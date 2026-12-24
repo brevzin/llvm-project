@@ -25,7 +25,7 @@ void one_specialization() {
     auto ca = clearer(a), cb = clearer(b);
     static_assert(std::is_same_v<decltype(ca), decltype(cb)>);
     after(cb, a[0]);  // safe
-    after(ca, a[0]);  // expected-error {{callback may invalidate a borrow used after invocation}}
+    after(ca, a[0]);  // expected-error {{callback may invalidate a dependency used after invocation}}
 }
 
 void changed_order() {
@@ -58,7 +58,7 @@ template<class F>
 [[clang::lifetime_checked(contextual)]]
 void replay_after(F fn, int* p) {
     fn();
-    ++*p; // expected-error {{use of invalidated borrow}}
+    ++*p; // expected-error {{use of invalidated dependency}}
 }
 
 template<class F>
@@ -105,7 +105,7 @@ void hidden_effect() {
     V a{1}, b{2};
     auto j = b.begin();
     protected_after([&](int) { b.clear(); }, a.data());
-    ++j; // expected-error {{use of invalidated borrow}}
+    ++j; // expected-error {{use of invalidated dependency}}
 }
 
 template<class F>
@@ -125,13 +125,13 @@ void once_safe() {
 void twice_unsafe() {
     V b{2};
     int* p = b.data();
-    twice([&] { ++*p; b.clear(); }); // expected-error {{use of invalidated borrow}}
+    twice([&] { ++*p; b.clear(); }); // expected-error {{use of invalidated dependency}}
 }
 
 void fictitious_second_call() {
     V a{1}, b{2};
     int* p = b.data();
-    protected_after([&](int) { ++*p; b.clear(); }, a.data()); // expected-error {{use of invalidated borrow}}
+    protected_after([&](int) { ++*p; b.clear(); }, a.data()); // expected-error {{use of invalidated dependency}}
 }
 
 void certain_rebind() {
@@ -147,14 +147,14 @@ void fictitious_zero_calls() {
     int* p = a.data();
     protected_after([&](int) { p = b.data(); }, a.data());
     a.clear();
-    ++*p; // expected-error {{use of invalidated borrow}}
+    ++*p; // expected-error {{use of invalidated dependency}}
 }
 
 void rebound_then_expired() {
     V a{1}, b{2};
     int* p = a.data();
     protected_after([&](int) { p = b.data(); b.clear(); }, a.data());
-    ++*p; // expected-error {{use of invalidated borrow}}
+    ++*p; // expected-error {{use of invalidated dependency}}
 }
 
 // A capture of a slot isn't a snapshot. The first call reads a, then the
@@ -162,7 +162,7 @@ void rebound_then_expired() {
 void stateful_repeat() {
     V a{1}, b{2};
     int* p = a.data();
-    twice([&] { ++*p; p = b.data(); b.clear(); }); // expected-error {{use of invalidated borrow}}
+    twice([&] { ++*p; p = b.data(); b.clear(); }); // expected-error {{use of invalidated dependency}}
 }
 
 // Same two operations, same affected places. Only their order differs.
@@ -179,7 +179,7 @@ void ordered() {
 void reversed() {
     V v{1};
     int* p = v.data();
-    sequence([&] { v.clear(); }, [&] { ++*p; }); // expected-error {{use of invalidated borrow}}
+    sequence([&] { v.clear(); }, [&] { ++*p; }); // expected-error {{use of invalidated dependency}}
 }
 
 // Mutation alone is allowed. It does not retire the element.
@@ -207,7 +207,7 @@ struct [[clang::owns(base, int), clang::owns(extension, int)]] Interface {
 [[clang::destroys(b.extension)]]
 void insufficient(Interface& b, int& x) {
     b.touch();
-    ++x; // expected-error {{use of invalidated borrow}}
+    ++x; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::destroys(b.extension), clang::disjoint(x, b.extension)]]
@@ -237,6 +237,6 @@ void last_use(Interface& b) { before(b, b.hidden_value()); }
 void not_last(Interface& b) {
     auto& x = b.hidden_value();
     before(b, x);
-    ++x; // expected-error {{use of invalidated borrow}}
+    ++x; // expected-error {{use of invalidated dependency}}
 }
 } // namespace slot

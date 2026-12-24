@@ -34,12 +34,12 @@ int main() {
 
 #ifdef BAD_BORROW
 int dangling_iterator() {
-    auto i = std::ranges::find(View{V{1, 2, 3}}, 2); // expected-note {{borrow invalidated here}}
+    auto i = std::ranges::find(View{V{1, 2, 3}}, 2); // expected-note {{dependency invalidated here}}
     static_assert(std::same_as<decltype(i), View::iterator>);
-    return *i; // expected-error {{use of invalidated borrow}}
+    return *i; // expected-error {{use of invalidated dependency}}
 }
 char dangling_character() {
-    auto p = std::ranges::find(std::string_view{std::string("hello")}, 'e'); // expected-note {{borrow invalidated here}}
-    return *p; // expected-error {{use of invalidated borrow}}
+    auto p = std::ranges::find(std::string_view{std::string("hello")}, 'e'); // expected-note {{dependency invalidated here}}
+    return *p; // expected-error {{use of invalidated dependency}}
 }
 #endif

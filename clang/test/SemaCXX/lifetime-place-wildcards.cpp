@@ -13,7 +13,7 @@ struct B { int i; };
 int &field(B &b, int &x) { return b.i; }
 #endif
 int &pass(B &b, int &x) {
-  return field(b, x); // common-error {{returned borrow is not covered}}
+  return field(b, x); // common-error {{result dependency is not covered}}
 }
 int &forward(B &b, int &x) { return field(b, x); }
 
@@ -24,8 +24,8 @@ int escaped() {
   {
     B b{1};
     p = &forward(b, x);
-  } // complete-note {{borrow invalidated here}}
-  return *p; // complete-error {{use of invalidated borrow}}
+  } // complete-note {{dependency invalidated here}}
+  return *p; // complete-error {{use of invalidated dependency}}
 }
 #else
 [[clang::returns_from(b.i)]] // opaque-error {{invalid lifetime contract}}
@@ -42,13 +42,13 @@ int *right(Pair &p) { return &p.b; }
 }
 
 [[clang::returns_from(p.a)]] int *lie(Pair &p) {
-  return &p.b; // common-error {{returned borrow is not covered}}
+  return &p.b; // common-error {{result dependency is not covered}}
 }
 [[clang::returns_from(p)]] int *not_the_object(Pair &p) {
-  return &p.a; // common-error {{returned borrow is not covered}}
+  return &p.a; // common-error {{result dependency is not covered}}
 }
 [[clang::returns_from(p.a)]] int *cannot_narrow(Pair &p) {
-  return left(p); // common-error {{returned borrow is not covered}}
+  return left(p); // common-error {{result dependency is not covered}}
 }
 int different() {
   Pair p{1, 2};
@@ -113,20 +113,20 @@ int sibling() {
 int broad_sibling() {
   Both b;
   auto p = broad(b);
-  b.reset(); // common-note {{borrow invalidated here}}
-  return *p; // common-error {{use of invalidated borrow}}
+  b.reset(); // common-note {{dependency invalidated here}}
+  return *p; // common-error {{use of invalidated dependency}}
 }
 int child_kill() {
   Both b;
   auto p = broad(b);
-  b.left.clear(); // common-note {{borrow invalidated here}}
-  return *p; // common-error {{use of invalidated borrow}}
+  b.left.clear(); // common-note {{dependency invalidated here}}
+  return *p; // common-error {{use of invalidated dependency}}
 }
 int child_kill_explicit() {
   Both b;
   auto p = part(b);
-  b.left.clear(); // common-note {{borrow invalidated here}}
-  return *p; // common-error {{use of invalidated borrow}}
+  b.left.clear(); // common-note {{dependency invalidated here}}
+  return *p; // common-error {{use of invalidated dependency}}
 }
 [[clang::invalidates(p.a)]] // common-error {{invalid lifetime contract}}
 void not_a_region(Pair &p) {}

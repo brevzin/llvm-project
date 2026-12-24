@@ -50,15 +50,15 @@ void construction_effect() {
   S s;
   Source src;
   int &x = src.first();
-  s.set<1>(src); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  s.set<1>(src); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void assignment_effect() {
   S s;
   Source src;
   int &x = src.second();
-  s.set<1>(src); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  s.set<1>(src); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void identity() {
   S s;
@@ -71,15 +71,15 @@ void replace_first() {
   S s;
   Source src;
   int &x = first(s);
-  s.set<1>(src); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  s.set<1>(src); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void replace_last() {
   S s;
   Source src;
   int &x = last(s);
-  s.set<1>(src); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  s.set<1>(src); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void unchecked() {
   Storage<Missing> s;

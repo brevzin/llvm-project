@@ -6,6 +6,9 @@
 #ifdef BAD_NAMES
 struct [[clang::depends_on(a, a)]] Duplicate {}; // decl-error {{duplicate or reserved dependency name}}
 struct [[clang::depends_on(a, b), clang::sequence(c)]] Unknown {}; // decl-error {{sequence must name a dependency}}
+struct [[clang::depends_on(x)]] Missing {
+  [[clang::points_into(y)]] int *p; // decl-error {{expected a pointer mapped to a dependency}}
+};
 #endif
 
 struct [[clang::depends_on(nodes, order), clang::sequence(order)]] Cursor {
@@ -49,7 +52,7 @@ int &live(int &x) {
 }
 int &dead(int &x) {
   int y = 0;
-  return Pair(y, x).get(); // expected-error {{returned borrow is not covered}}
+  return Pair(y, x).get(); // expected-error {{result dependency is not covered}}
 }
 [[clang::same_sequence(i, j)]] // expected-error {{invalid lifetime contract}}
 void missing_role(Pair i, Pair j) {}
@@ -69,33 +72,45 @@ void parent(int &x) {
   {
     View w(x);
     i = from_view(w);
-  } // expected-note {{borrow invalidated here}}
+  } // expected-note {{dependency invalidated here}}
   ++i.peek();
-  ++i.read(); // expected-error {{use of invalidated borrow}}
+  ++i.read(); // expected-error {{use of invalidated dependency}}
 }
 void lifetimes() {
   Map m;
   auto i = relay(m.begin());
   int &x = i.read();
-  m.rehash(); // expected-note {{borrow invalidated here}}
+  m.rehash(); // expected-note {{dependency invalidated here}}
   ++x;
   ++peek(i);
-  ++i.read(); // expected-error {{use of invalidated borrow}}
+  ++i.read(); // expected-error {{use of invalidated dependency 'order'}}
 }
 void both() {
   Map m;
   auto i = m.begin();
   auto j = i;
-  m.clear(); // expected-note {{borrow invalidated here}}
-  ++j.peek(); // expected-error {{use of invalidated borrow}}
+  m.clear(); // expected-note {{dependency invalidated here}}
+  ++j.peek(); // expected-error {{use of invalidated dependency 'nodes'}}
 }
 void role() {
   Map a, b;
   auto i = generic(mix(a, b), b.begin());
   a.rehash();
   ++i.read();
-  b.rehash(); // expected-note {{borrow invalidated here}}
-  ++i.read(); // expected-error {{use of invalidated borrow}}
+  b.rehash(); // expected-note {{dependency invalidated here}}
+  ++i.read(); // expected-error {{use of invalidated dependency}}
+}
+void shared_selection(bool c) {
+  Map a, b;
+  auto i = c ? a.begin() : b.begin();
+  auto j = i;
+  select(i, j);
+}
+void separate_selections(bool c) {
+  Map a, b;
+  auto i = c ? a.begin() : b.begin();
+  auto j = c ? b.begin() : a.begin();
+  select(i, j); // expected-error {{cannot prove arguments belong to the same sequence}}
 }
 void wrong_sequence() {
   Map a, b;
@@ -107,12 +122,12 @@ void joined(bool c) {
   if (c) i = mix(b, a);
   a.rehash();
   ++i.peek();
-  b.clear(); // expected-note {{borrow invalidated here}}
-  ++i.peek(); // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  ++i.peek(); // expected-error {{use of invalidated dependency}}
 }
 [[clang::returns_from(nodes = i.order, order = i.nodes)]]
 Cursor lie(Cursor i) {
-  return i; // expected-error {{returned borrow is not covered}}
+  return i; // expected-error {{result dependency is not covered}}
 }
 [[clang::returns_from(nodes = i.nodes)]] // expected-error {{invalid lifetime contract}}
 Cursor missing(Cursor i) { return i; }

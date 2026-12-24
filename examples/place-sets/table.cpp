@@ -42,20 +42,20 @@ char copied() {
     Table<std::vector<char>> a{{'x', ',', 'y'}, {}};
     index_row(a.fields, {a.contents.data(), a.contents.size()});
     auto b = a;
-    a.contents.clear(); // expected-note {{borrow invalidated here}}
-    return b.fields[1][0]; // expected-error {{use of invalidated borrow}}
+    a.contents.clear(); // expected-note {{dependency invalidated here}}
+    return b.fields[1][0]; // expected-error {{use of invalidated dependency}}
 }
 char inline_chars() {
     Table<std::string> a{"red,blue", {}};
     index_row(a.fields, a.contents);
-    auto b = std::move(a); // expected-note {{borrow invalidated here}}
-    return b.fields[1][0]; // expected-error {{use of invalidated borrow}}
+    auto b = std::move(a); // expected-note {{dependency invalidated here}}
+    return b.fields[1][0]; // expected-error {{use of invalidated dependency}}
 }
 char released() {
     Table<std::vector<char>> a{{'x', ',', 'y'}, {}};
     index_row(a.fields, {a.contents.data(), a.contents.size()});
     auto b = std::move(a);
-    b.contents.clear(); // expected-note {{borrow invalidated here}}
-    return b.fields[1][0]; // expected-error {{use of invalidated borrow}}
+    b.contents.clear(); // expected-note {{dependency invalidated here}}
+    return b.fields[1][0]; // expected-error {{use of invalidated dependency}}
 }
 #endif

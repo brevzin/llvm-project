@@ -40,8 +40,8 @@ void category() {
   int &x = b.front();
   as_rvalue(1, b);
   ++x;
-  as_lvalue(1, b); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  as_lvalue(1, b); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void precondition() {
   Buffer a, b;
@@ -53,8 +53,8 @@ void origin() {
   int &x = pick(a, b);
   a.reset();
   ++x;
-  b.reset(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  b.reset(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 [[clang::lifetime_checked]] void undeclared(Buffer &b) {
   b.reset(); // expected-error {{invalidation is not covered by the function contract}}

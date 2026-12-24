@@ -27,8 +27,8 @@ void direct() {
   auto j = i;
   *i = 1;
   *j = 2;
-  v.clear(); // expected-note {{borrow invalidated here}}
-  ++j; // expected-error {{use of invalidated borrow}}
+  v.clear(); // expected-note {{dependency invalidated here}}
+  ++j; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked]]
@@ -36,8 +36,8 @@ int wrapped() {
   V v;
   V &w = v;
   auto i = v.begin();
-  empty_out(w); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  empty_out(w); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked(invalidates(v.elements))]]
@@ -49,8 +49,8 @@ int before(V &v, int const &x) {
 
 [[clang::lifetime_checked(invalidates(v.elements))]]
 int broken(V &v, int const &x) {
-  v.clear(); // expected-note {{borrow invalidated here}}
-  return x; // expected-error {{use of invalidated borrow}}
+  v.clear(); // expected-note {{dependency invalidated here}}
+  return x; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked(disjoint(x, v.elements), invalidates(v.elements))]]
@@ -76,7 +76,7 @@ void wrong(V &a, V &b) {
 
 [[clang::lifetime_checked(from(x))]]
 int &wrong_source(int &x, int &y) {
-  return y; // expected-error {{returned borrow is not covered}}
+  return y; // expected-error {{result dependency is not covered}}
 }
 
 [[clang::lifetime_checked(from(x, y))]]
@@ -85,8 +85,8 @@ int const &choose(bool c, int const &x, int const &y) { return c ? x : y; }
 [[clang::lifetime_checked]]
 int temporary(bool c) {
   int x = 1;
-  int const &r = choose(c, x, 42); // expected-note {{borrow invalidated here}}
-  return r; // expected-error {{use of invalidated borrow}}
+  int const &r = choose(c, x, 42); // expected-note {{dependency invalidated here}}
+  return r; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked]]
@@ -96,8 +96,8 @@ int scope(bool c) {
   if (c) {
     int y = 2;
     p = &y;
-  } // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  } // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked(same_sequence(first, last))]]
@@ -133,8 +133,8 @@ void back_edge(bool c) {
   V v;
   auto i = v.begin();
   while (c) {
-    ++i; // expected-error {{use of invalidated borrow}}
-    v.clear(); // expected-note {{borrow invalidated here}}
+    ++i; // expected-error {{use of invalidated dependency}}
+    v.clear(); // expected-note {{dependency invalidated here}}
   }
 }
 
@@ -146,8 +146,8 @@ int behind_ref() {
   i = b.begin();
   a.clear();
   *r = 1;
-  b.clear(); // expected-note {{borrow invalidated here}}
-  return *r; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  return *r; // expected-error {{use of invalidated dependency}}
 }
 
 // P1179R1's fixed two passes would not yet see y in p's points-to set.
@@ -162,34 +162,34 @@ int delayed_escape(unsigned n) {
       q = r;
       r = &y;
     }
-  } // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  } // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 template<class F>
 [[clang::lifetime_checked(contextual)]]
 void visit(int *first, int *last, F f) {
-  for (; first != last; ++first) // expected-error {{use of invalidated borrow}}
+  for (; first != last; ++first) // expected-error {{use of invalidated dependency}}
     f(*first);
 }
 
 [[clang::lifetime_checked]]
 void reentrant() {
   V v;
-  visit(v.begin(), v.end(), [&](int) { v.clear(); }); // expected-note {{borrow invalidated here}} expected-note {{in checked call here}}
+  visit(v.begin(), v.end(), [&](int) { v.clear(); }); // expected-note {{dependency invalidated here}} expected-note {{in checked call here}}
 }
 
 [[clang::lifetime_checked]]
 int escaped_effect() {
   V src, dst;
   auto i = dst.begin();
-  visit(src.begin(), src.end(), [&](int) { dst.clear(); }); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  visit(src.begin(), src.end(), [&](int) { dst.clear(); }); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked]]
 void bad_retarget(int *&out, int *other) {
-  out = other; // expected-error {{unmodeled write through a borrow slot}}
+  out = other; // expected-error {{unmodeled write through a handle slot}}
 }
 
 [[clang::lifetime_checked(contextual)]]
@@ -200,8 +200,8 @@ int hidden_retarget() {
   V a, b;
   auto i = a.begin();
   retarget(i, b.begin());
-  b.clear(); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 
 struct [[clang::lifetime_region(keys), clang::lifetime_region(values)]] Table {
@@ -223,8 +223,8 @@ int stable(Table const &t) {
 [[clang::lifetime_checked(invalidates(t.values))]]
 int unstable(Table const &t) {
   auto &v = t.value();
-  t.refresh(); // expected-note {{borrow invalidated here}}
-  return v; // expected-error {{use of invalidated borrow}}
+  t.refresh(); // expected-note {{dependency invalidated here}}
+  return v; // expected-error {{use of invalidated dependency}}
 }
 
 struct Drop {
@@ -250,12 +250,12 @@ void hidden_call() {
 
 [[clang::lifetime_checked(from(y))]]
 int &bad_conditional(bool c, int &x, int &y) {
-  return c ? (x = 1) : y; // expected-error {{returned borrow is not covered}}
+  return c ? (x = 1) : y; // expected-error {{result dependency is not covered}}
 }
 
 [[clang::lifetime_checked(from(v))]]
 int *wrong_domain(V &v) {
-  return v.begin(); // expected-error {{returned borrow is not covered}}
+  return v.begin(); // expected-error {{result dependency is not covered}}
 }
 
 void opaque(V &);

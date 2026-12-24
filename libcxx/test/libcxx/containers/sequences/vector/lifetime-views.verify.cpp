@@ -19,23 +19,23 @@ char slot_and_target() {
   auto& slot = views[0];
   auto copy = slot;
   auto& c = slot[0];
-  views.clear(); // expected-note {{borrow invalidated here}}
+  views.clear(); // expected-note {{dependency invalidated here}}
   char x = copy[0] + c;
-  return slot[0] + x; // expected-error {{use of invalidated borrow}}
+  return slot[0] + x; // expected-error {{use of invalidated dependency}}
 }
 
 char first_use_after_clear() {
   std::string s = "hello";
   Views views;
   views.emplace_back(s);
-  s.clear(); // expected-note {{borrow invalidated here}}
-  return views[0][0]; // expected-error {{use of invalidated borrow}}
+  s.clear(); // expected-note {{dependency invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated dependency}}
 }
 
 char temporary() {
   Views views;
-  views.emplace_back(std::string("hello")); // expected-note {{borrow invalidated here}}
-  return views.front()[0]; // expected-error {{use of invalidated borrow}}
+  views.emplace_back(std::string("hello")); // expected-note {{dependency invalidated here}}
+  return views.front()[0]; // expected-error {{use of invalidated dependency}}
 }
 
 char expired() {
@@ -43,8 +43,8 @@ char expired() {
   {
     std::string s = "hello";
     views.emplace_back(s);
-  } // expected-note {{borrow invalidated here}}
-  return views[0][0]; // expected-error {{use of invalidated borrow}}
+  } // expected-note {{dependency invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated dependency}}
 }
 
 char reuse() {
@@ -75,11 +75,11 @@ void span_reference() {
   auto& slot = views.emplace_back(data);
   int& x = slot[0];
   int* p = slot.data();
-  views.reserve(32); // expected-note {{borrow invalidated here}}
+  views.reserve(32); // expected-note {{dependency invalidated here}}
   ++x;
   ++*p;
   ++views.front()[0];
-  ++slot[0]; // expected-error {{use of invalidated borrow}}
+  ++slot[0]; // expected-error {{use of invalidated dependency}}
 }
 
 void span_move() {
@@ -89,8 +89,8 @@ void span_move() {
   std::vector<int> b(std::move(a));
   a.clear();
   ++views[0][0];
-  b.clear(); // expected-note {{borrow invalidated here}}
-  ++views[0][0]; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  ++views[0][0]; // expected-error {{use of invalidated dependency}}
 }
 
 char self_append() {
@@ -109,32 +109,32 @@ char after_call() {
   std::string s = "hello";
   Views views;
   remember(views, s);
-  s.clear(); // expected-note {{borrow invalidated here}}
-  return views[0][0]; // expected-error {{use of invalidated borrow}}
+  s.clear(); // expected-note {{dependency invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated dependency}}
 }
 char temporary_argument() {
   Views views;
-  remember(views, std::string("hello")); // expected-note {{borrow invalidated here}}
-  return views[0][0]; // expected-error {{use of invalidated borrow}}
+  remember(views, std::string("hello")); // expected-note {{dependency invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated dependency}}
 }
 char incoming_view() {
   std::string s = "hello";
   Views views;
   remember_view(views, s);
-  s.clear(); // expected-note {{borrow invalidated here}}
-  return views[0][0]; // expected-error {{use of invalidated borrow}}
+  s.clear(); // expected-note {{dependency invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated dependency}}
 }
 int incoming_span() {
   std::vector<int> src{1};
   Spans spans;
   remember_span(spans, src);
-  src.clear(); // expected-note {{borrow invalidated here}}
-  return spans.front()[0]; // expected-error {{use of invalidated borrow}}
+  src.clear(); // expected-note {{dependency invalidated here}}
+  return spans.front()[0]; // expected-error {{use of invalidated dependency}}
 }
 void escape(Views& out) {
   std::string local = "hello";
   remember(out, local);
-} // expected-error {{stored borrow escapes its source}}
+} // expected-error {{stored dependency escapes its source}}
 
 void replace(Views& out, const std::string& s) {
   out.clear();
@@ -161,19 +161,19 @@ char precise() {
   views.push_back(a);
   views.push_back(b);
   views.reserve(64);
-  a.clear(); // expected-note {{borrow invalidated here}}
+  a.clear(); // expected-note {{dependency invalidated here}}
   const Views& cv = views;
   char x = views[1][0] + cv.at(1)[0] + cv.back()[0];
-  return views[0][0] + x; // expected-error {{use of invalidated borrow}}
+  return views[0][0] + x; // expected-error {{use of invalidated dependency}}
 }
 char other_order() {
   std::string a = "first", b = "second";
   Views views;
   remember(views, a);
   remember(views, b);
-  b.clear(); // expected-note {{borrow invalidated here}}
+  b.clear(); // expected-note {{dependency invalidated here}}
   char x = views.front()[0];
-  return views.back()[0] + x; // expected-error {{use of invalidated borrow}}
+  return views.back()[0] + x; // expected-error {{use of invalidated dependency}}
 }
 char overwrite() {
   std::string a = "first", b = "second";
@@ -184,8 +184,8 @@ char overwrite() {
   char x = copy[0];
   a.clear();
   char y = views[0][0];
-  b.clear(); // expected-note {{borrow invalidated here}}
-  return x + y + views[0][0]; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  return x + y + views[0][0]; // expected-error {{use of invalidated dependency}}
 }
 char repair() {
   std::string a = "first", b = "second";
@@ -201,8 +201,8 @@ char dynamic_write(unsigned i) {
   views.push_back(a);
   views.push_back(a);
   views[i] = b;
-  b.clear(); // expected-note {{borrow invalidated here}}
-  return views[0][0]; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated dependency}}
 }
 void maybe_clear(Views& out, bool flag) {
   if (flag)
@@ -214,16 +214,16 @@ char shifted(bool flag) {
   views.push_back(a);
   maybe_clear(views, flag);
   views.push_back(b);
-  b.clear(); // expected-note {{borrow invalidated here}}
-  return views[0][0]; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated dependency}}
 }
 char dynamic(unsigned i) {
   std::string a = "first", b = "second";
   Views views;
   views.push_back(a);
   views.push_back(b);
-  a.clear(); // expected-note {{borrow invalidated here}}
-  return views[i][0]; // expected-error {{use of invalidated borrow}}
+  a.clear(); // expected-note {{dependency invalidated here}}
+  return views[i][0]; // expected-error {{use of invalidated dependency}}
 }
 void indexed_span() {
   std::vector<int> a{1}, b{2};
@@ -233,9 +233,9 @@ void indexed_span() {
   std::vector<int> c(std::move(a));
   a.clear();
   ++spans[0][0];
-  c.clear(); // expected-note {{borrow invalidated here}}
+  c.clear(); // expected-note {{dependency invalidated here}}
   ++spans[1][0];
-  ++spans[0][0]; // expected-error {{use of invalidated borrow}}
+  ++spans[0][0]; // expected-error {{use of invalidated dependency}}
 }
 char loop(int n) {
   std::string a = "first", b = "second";
@@ -243,8 +243,8 @@ char loop(int n) {
   for (int i = 0; i < n; ++i)
     views.push_back(a);
   views.push_back(b);
-  a.clear(); // expected-note {{borrow invalidated here}}
-  return views[0][0]; // expected-error {{use of invalidated borrow}}
+  a.clear(); // expected-note {{dependency invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated dependency}}
 }
 } // namespace app
 #else

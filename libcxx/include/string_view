@@ -281,7 +281,8 @@ __char_traits_length_checked(const typename _Traits::char_type* __s) _NOEXCEPT {
 }
 
 template <class _CharT, class _Traits>
-class _LIBCPP_LIFETIME_HANDLE(__is_same(_CharT, char) && __is_same(_Traits, char_traits<char>)) basic_string_view {
+class _LIBCPP_LIFETIME_HANDLE(__is_same(_CharT, char) && __is_same(_Traits, char_traits<char>))
+    _LIBCPP_DEPENDS_ON(__characters__) basic_string_view {
   _LIBCPP_REFLECT_CONSTANT_DEFAULT
 
 public:
@@ -736,7 +737,7 @@ private:
       : __data_(__s),
         __size_(__len) {}
 
-  const value_type* __data_;
+  _LIBCPP_POINTS_INTO(__characters__) const value_type* __data_;
   size_type __size_;
 
   template <class, class, class>

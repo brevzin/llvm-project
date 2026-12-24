@@ -32,11 +32,11 @@ int main() {
     auto literals = split("a,,b,", ',');
     if (views.size() != 2 || views[1][0] != 'b')
         return 1;
-    s.clear(); // expected-note {{borrow invalidated here}}
+    s.clear(); // expected-note {{dependency invalidated here}}
     if (copies[1][0] != 'b' || literals.size() != 4 || literals[1].size() != 0)
         return 2;
 #ifdef BAD_SPLIT
-    return views[1][0]; // expected-error {{use of invalidated borrow}}
+    return views[1][0]; // expected-error {{use of invalidated dependency}}
 #else
     return literals[2][0] != 'b';
 #endif
@@ -44,12 +44,12 @@ int main() {
 
 #ifdef BAD_SPLIT
 char temporary() {
-    auto parts = split(std::string("red,blue"), ','); // expected-note {{borrow invalidated here}}
-    return parts[1][0]; // expected-error {{use of invalidated borrow}}
+    auto parts = split(std::string("red,blue"), ','); // expected-note {{dependency invalidated here}}
+    return parts[1][0]; // expected-error {{use of invalidated dependency}}
 }
 
 auto escape() {
     std::string local = "red,blue";
-    return split(local, ','); // expected-error {{stored borrow escapes its source}}
+    return split(local, ','); // expected-error {{stored dependency escapes its source}}
 }
 #endif

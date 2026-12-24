@@ -39,9 +39,9 @@ namespace [[clang::lifetime_checked]] app {
 void copy() {
   Table<Item, Copy> t;
   auto &old = t.append(42);
-  auto &fresh = t.append(old); // expected-note {{borrow invalidated here}}
+  auto &fresh = t.append(old); // expected-note {{dependency invalidated here}}
   ++fresh.n;
-  ++old.n; // expected-error {{use of invalidated borrow}}
+  ++old.n; // expected-error {{use of invalidated dependency}}
 }
 
 void unchecked_move() {

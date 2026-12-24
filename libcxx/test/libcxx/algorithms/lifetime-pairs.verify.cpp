@@ -32,8 +32,8 @@ int find_result() {
   auto p = std::find(a.begin(), a.end(), b[0]);
   b.clear();
   ++*p;
-  a.clear(); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  a.clear(); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 bool independent_pairs() {
@@ -58,8 +58,8 @@ int copy_result() {
   auto out = std::copy(a.cbegin(), a.cend(), b.begin());
   a.clear();
   ++*out;
-  b.clear(); // expected-note {{borrow invalidated here}}
-  return *out; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  return *out; // expected-error {{use of invalidated dependency}}
 }
 
 void selected(bool c) {

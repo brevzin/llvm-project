@@ -27,8 +27,8 @@ void zap(V& x) { x.clear(); }
 int use() {
   V v;
   int *p = v.get();
-  zap(v); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  zap(v); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked(external)]] void lie(V&);

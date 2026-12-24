@@ -41,9 +41,9 @@ Index forward() { return create(); } // inspect-remark {{stores(result.links.ent
 void returned() {
   auto x = forward();
   auto y = create();
-  x.data.reset(); // expected-note {{borrow invalidated here}}
+  x.data.reset(); // expected-note {{dependency invalidated here}}
   ++y.links.read().get();
-  ++x.links.read().get(); // expected-error {{use of invalidated borrow}}
+  ++x.links.read().get(); // expected-error {{use of invalidated dependency}}
 }
 void copy_bundle() {
   Source a, b;
@@ -53,8 +53,8 @@ void copy_bundle() {
   Bundle q = p;
   p.left.clear();
   ++q.left.read().get();
-  b.reset(); // expected-note {{borrow invalidated here}}
-  ++q.right.read().get(); // expected-error {{use of invalidated borrow}}
+  b.reset(); // expected-note {{dependency invalidated here}}
+  ++q.right.read().get(); // expected-error {{use of invalidated dependency}}
 }
 void independent_fields() {
   Source a, b;
@@ -62,16 +62,16 @@ void independent_fields() {
   p.left.append(a);
   p.right.append(b);
   Bundle q = take(p);
-  a.reset(); // expected-note {{borrow invalidated here}}
+  a.reset(); // expected-note {{dependency invalidated here}}
   ++q.right.read().get();
-  ++q.left.read().get(); // expected-error {{use of invalidated borrow}}
+  ++q.left.read().get(); // expected-error {{use of invalidated dependency}}
 }
 void source_dies() {
   Source s;
   List list;
   list.append(s);
-  s.reset(); // expected-note {{borrow invalidated here}}
-  ++list.read().get(); // expected-error {{use of invalidated borrow}}
+  s.reset(); // expected-note {{dependency invalidated here}}
+  ++list.read().get(); // expected-error {{use of invalidated dependency}}
 }
 void slot_dies() {
   Source s;
@@ -79,10 +79,10 @@ void slot_dies() {
   View &v = list.append(s);
   View copy = v;
   int &x = v.get();
-  list.clear(); // expected-note {{borrow invalidated here}}
+  list.clear(); // expected-note {{dependency invalidated here}}
   ++x;
   ++copy.get();
-  ++v.get(); // expected-error {{use of invalidated borrow}}
+  ++v.get(); // expected-error {{use of invalidated dependency}}
 }
 void uncertain_source(bool c) {
   Source a, b;
@@ -91,8 +91,8 @@ void uncertain_source(bool c) {
     list.append(a);
   else
     list.append(b);
-  a.reset(); // expected-note {{borrow invalidated here}}
-  ++list.read().get(); // expected-error {{use of invalidated borrow}}
+  a.reset(); // expected-note {{dependency invalidated here}}
+  ++list.read().get(); // expected-error {{use of invalidated dependency}}
 }
 void reuse() {
   Source a, b;
@@ -114,13 +114,13 @@ void relay() {
   Source s;
   List list;
   reordered(s, list);
-  s.reset(); // expected-note {{borrow invalidated here}}
-  ++list.read().get(); // expected-error {{use of invalidated borrow}}
+  s.reset(); // expected-note {{dependency invalidated here}}
+  ++list.read().get(); // expected-error {{use of invalidated dependency}}
 }
 void escape(List &out) {
   Source local;
   remember(out, local);
-} // expected-error {{stored borrow escapes its source}}
+} // expected-error {{stored dependency escapes its source}}
 void transient(List &out) {
   Source local;
   remember(out, local);
@@ -134,13 +134,13 @@ void declared(List &out, Source &s) { out.append(s); }
 [[clang::lifetime_checked(invalidates(out.entries), disjoint(out, s))]]
 void missing(List &out, Source &s) {
   out.append(s);
-} // expected-error {{stored borrow is not covered by 'stores'}}
+} // expected-error {{stored dependency is not covered by 'stores'}}
 
 [[clang::lifetime_checked(invalidates(out.entries), disjoint(out, a),
                           stores(out.entries, b.values))]]
 void wrong(List &out, Source &a, Source &b) {
   out.append(a);
-} // expected-error {{stored borrow is not covered by 'stores'}}
+} // expected-error {{stored dependency is not covered by 'stores'}}
 
 [[clang::lifetime_checked(clears(out.entries))]]
 void not_always(List &out, bool c) {
@@ -152,9 +152,9 @@ void indexed() {
   List list;
   list.append(a);
   list.append(b);
-  a.reset(); // expected-note {{borrow invalidated here}}
+  a.reset(); // expected-note {{dependency invalidated here}}
   ++list.at(1).get();
-  ++list.at(0).get(); // expected-error {{use of invalidated borrow}}
+  ++list.at(0).get(); // expected-error {{use of invalidated dependency}}
 }
 void via_helpers() {
   Source a, b;
@@ -172,9 +172,9 @@ void same_length(bool flag) {
   else
     list.append(b);
   list.append(b);
-  a.reset(); // expected-note {{borrow invalidated here}}
+  a.reset(); // expected-note {{dependency invalidated here}}
   ++list.at(1).get();
-  ++list.at(0).get(); // expected-error {{use of invalidated borrow}}
+  ++list.at(0).get(); // expected-error {{use of invalidated dependency}}
 }
 void different_lengths(bool flag) {
   Source a, b;
@@ -182,27 +182,27 @@ void different_lengths(bool flag) {
   if (flag)
     list.append(a);
   list.append(b);
-  a.reset(); // expected-note {{borrow invalidated here}}
-  ++list.at(0).get(); // expected-error {{use of invalidated borrow}}
+  a.reset(); // expected-note {{dependency invalidated here}}
+  ++list.at(0).get(); // expected-error {{use of invalidated dependency}}
 }
 void replaced_descriptor() {
   Source a, b;
   List list;
   View &slot = list.append(a);
   int &old_target = slot.get();
-  list.at(0) = View(b); // expected-note {{borrow invalidated here}}
+  list.at(0) = View(b); // expected-note {{dependency invalidated here}}
   ++old_target;
   ++list.at(0).get();
-  ++slot.get(); // expected-error {{use of invalidated borrow}}
+  ++slot.get(); // expected-error {{use of invalidated dependency}}
 }
 View first(List &list) { return list.at(0); } // inspect-remark {{reads(list.entries[0]), from(origin(list.entries[0]))}}
 View &first_ref(List &list) { return list.at(0); } // inspect-remark {{slot(list.entries), from(origin(list.entries[0]))}}
 void slots(List &list) {
   auto copy = first(list);
   auto &slot = first_ref(list);
-  list.clear(); // expected-note {{borrow invalidated here}}
+  list.clear(); // expected-note {{dependency invalidated here}}
   ++copy.get();
-  ++slot.get(); // expected-error {{use of invalidated borrow}}
+  ++slot.get(); // expected-error {{use of invalidated dependency}}
 }
 List build(Source &s) { // inspect-remark {{stores(result.entries, s.values)}}
   List result;
@@ -212,16 +212,16 @@ List build(Source &s) { // inspect-remark {{stores(result.entries, s.values)}}
 void returned_owner() {
   Source s;
   auto v = build(s);
-  s.reset(); // expected-note {{borrow invalidated here}}
-  ++v.read().get(); // expected-error {{use of invalidated borrow}}
+  s.reset(); // expected-note {{dependency invalidated here}}
+  ++v.read().get(); // expected-error {{use of invalidated dependency}}
 }
 List bad_owner() {
   Source local;
   List result;
   result.append(local);
-  return result; // expected-error {{stored borrow escapes its source}}
+  return result; // expected-error {{stored dependency escapes its source}}
 }
 [[clang::lifetime_checked]] void unknown(List &out) {
-  ++out.read().get(); // expected-error {{cannot read unknown incoming borrowed elements}}
+  ++out.read().get(); // expected-error {{cannot read unknown incoming element dependencies}}
 }
 } // namespace app

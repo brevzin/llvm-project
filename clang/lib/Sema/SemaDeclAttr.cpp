@@ -7962,16 +7962,29 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
         AL.getNumArgs() == 2 ? AL.getArgAsExpr(1) : nullptr, AL));
     break;
   case ParsedAttr::AT_LifetimeDependsOn: {
+    if (D->hasAttr<LifetimeDependsOnAttr>()) {
+      S.Diag(AL.getLoc(), diag::err_disallowed_duplicate_attribute) << AL;
+      break;
+    }
     if (!AL.checkAtLeastNumArgs(S, 1))
       break;
     SmallVector<const IdentifierInfo *, 4> Places;
-    for (unsigned I = 0; I < AL.getNumArgs(); ++I)
+    for (unsigned I = 0; I < AL.getNumArgs(); ++I) {
+      if (!AL.isArgIdent(I)) {
+        S.Diag(AL.getLoc(), diag::err_place_set) << "expected a dependency name";
+        return;
+      }
       Places.push_back(AL.getArgAsIdent(I)->getIdentifierInfo());
+    }
     D->addAttr(LifetimeDependsOnAttr::Create(S.Context, Places.data(),
                                               Places.size(), AL));
     break;
   }
   case ParsedAttr::AT_LifetimeSequence:
+    if (D->hasAttr<LifetimeSequenceAttr>()) {
+      S.Diag(AL.getLoc(), diag::err_disallowed_duplicate_attribute) << AL;
+      break;
+    }
     if (!AL.isArgIdent(0)) {
       S.Diag(AL.getLoc(), diag::err_place_set) << "expected a dependency name";
       break;

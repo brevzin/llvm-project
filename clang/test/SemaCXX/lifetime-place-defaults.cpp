@@ -16,14 +16,14 @@ int const& precise(int const& x, int const&) { return x; }
 
 int dangling() {
   int x = 42;
-  auto& y = larger(x, 0); // common-note {{borrow invalidated here}}
-  return y; // common-error {{use of invalidated borrow}}
+  auto& y = larger(x, 0); // common-note {{dependency invalidated here}}
+  return y; // common-error {{use of invalidated dependency}}
 }
 
 int conservative() {
   int x = 42;
-  auto& y = first(x, 0); // common-note {{borrow invalidated here}}
-  return y; // common-error {{use of invalidated borrow}}
+  auto& y = first(x, 0); // common-note {{dependency invalidated here}}
+  return y; // common-error {{use of invalidated dependency}}
 }
 
 int ok() {
@@ -40,7 +40,7 @@ int unrelated() {
 }
 
 [[clang::returns_from(x)]]
-int& lie(int& x, int& y) { return y; } // common-error {{returned borrow is not covered}}
+int& lie(int& x, int& y) { return y; } // common-error {{result dependency is not covered}}
 
 struct [[clang::lifetime_region(items)]] Buffer {
   [[clang::lifetime_checked(trusted, from(this.items))]] int& get();
@@ -70,8 +70,8 @@ int receiver() {
   {
     Box box{1};
     p = &box.value();
-  } // common-note {{borrow invalidated here}}
-  return *p; // common-error {{use of invalidated borrow}}
+  } // common-note {{dependency invalidated here}}
+  return *p; // common-error {{use of invalidated dependency}}
 }
 
 namespace nested {
@@ -92,8 +92,8 @@ void global(checked::Buffer& v) {
 void flag_control() {
   checked::Buffer v;
   int& x = v.get();
-  global(v); // flag-note {{borrow invalidated here}}
-  ++x; // flag-error {{use of invalidated borrow}}
+  global(v); // flag-note {{dependency invalidated here}}
+  ++x; // flag-error {{use of invalidated dependency}}
 }
 
 struct [[clang::lifetime_checked]] Group {
@@ -103,4 +103,4 @@ struct [[clang::lifetime_checked]] Group {
 };
 
 [[clang::returns_from(x)]]
-int& explicitly_wrong(int& x, int& y) { return y; } // common-error {{returned borrow is not covered}}
+int& explicitly_wrong(int& x, int& y) { return y; } // common-error {{result dependency is not covered}}

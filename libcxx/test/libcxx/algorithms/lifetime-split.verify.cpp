@@ -21,20 +21,20 @@ void parent(S s) {
   auto named = split(s);
   auto i = named.begin();
   ++i;
-  auto j = direct(s).begin(); // expected-note {{borrow invalidated here}}
+  auto j = direct(s).begin(); // expected-note {{dependency invalidated here}}
   auto token = *j; // The two endpoints already exist in the iterator.
   (void)token;
-  ++j; // expected-error {{use of invalidated borrow}}
+  ++j; // expected-error {{use of invalidated dependency}}
 }
 
 void source() {
-  auto p = split(std::string("one,two")); // expected-note {{borrow invalidated here}}
-  (void)p.begin(); // expected-error {{use of invalidated borrow}}
+  auto p = split(std::string("one,two")); // expected-note {{dependency invalidated here}}
+  (void)p.begin(); // expected-error {{use of invalidated dependency}}
 }
 
 auto escape() {
   std::string local = "one,two";
-  return split(local); // expected-error {{returned borrow is not covered}}
+  return split(local); // expected-error {{result dependency is not covered}}
 }
 
 #if __cplusplus >= 202302L
@@ -52,8 +52,8 @@ char stale() {
   auto i = w.begin();
   ++i;
   auto token = *i;
-  s.clear(); // expected-note {{borrow invalidated here}}
-  return token[0]; // expected-error {{use of invalidated borrow}}
+  s.clear(); // expected-note {{dependency invalidated here}}
+  return token[0]; // expected-error {{use of invalidated dependency}}
 }
 void conversion(S s) {
   auto p = s | std::views::split(',') | std::views::transform([](Converted) { return S("ok"); });

@@ -24,22 +24,22 @@ struct [[clang::owns(nodes, int, disjoint), clang::owns(order, int, disjoint)]] 
 void separate_dependencies(Chain& c) {
     auto it = c.begin();
     int& x = it.read();
-    c.reorder(); // expected-note {{borrow invalidated here}}
+    c.reorder(); // expected-note {{dependency invalidated here}}
     ++x;       // OK: the reference depends only on the node.
-    it.read(); // expected-error {{use of invalidated borrow}}
+    it.read(); // expected-error {{use of invalidated dependency 'order'}}
 }
 
 void cursor(Chain& c) {
     auto it = c.both();
-    c.reorder(); // expected-note {{borrow invalidated here}}
-    it.next(); // expected-error {{use of invalidated borrow}}
+    c.reorder(); // expected-note {{dependency invalidated here}}
+    it.next(); // expected-error {{use of invalidated dependency}}
 }
 
 void reference(Chain& c) {
     auto it = c.both();
     int& x = it.read();
-    c.reorder(); // expected-note {{borrow invalidated here}}
-    ++x; // expected-error {{use of invalidated borrow}}
+    c.reorder(); // expected-note {{dependency invalidated here}}
+    ++x; // expected-error {{use of invalidated dependency}}
     // The reference should survive. The origin union is too coarse.
 }
 

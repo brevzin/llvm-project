@@ -35,7 +35,7 @@ int direct() {
     V v{1, 2};
     auto i = v.begin();
     v.clear();
-    return *i;                      // place-error {{use of invalidated borrow}}
+    return *i;                      // place-error {{use of invalidated dependency}}
 }
 
 void empty_out(V& v) { v.clear(); }
@@ -44,7 +44,7 @@ int wrapped() {
     V v{1, 2};
     auto i = v.begin();
     empty_out(v);
-    return *i;                      // place-error {{use of invalidated borrow}}
+    return *i;                      // place-error {{use of invalidated dependency}}
 }
 
 int alias() {
@@ -52,7 +52,7 @@ int alias() {
     auto& w = v;
     auto i = v.begin();
     w.clear();
-    return *i;                      // place-error {{use of invalidated borrow}}
+    return *i;                      // place-error {{use of invalidated dependency}}
 }
 
 struct Pair { V left, right; };
@@ -61,7 +61,7 @@ int field() {
     Pair p{{1}, {2}};
     auto i = p.left.begin();
     p.left.clear();
-    return *i;                      // place-error {{use of invalidated borrow}}
+    return *i;                      // place-error {{use of invalidated dependency}}
 }
 
 int sibling() {
@@ -115,7 +115,7 @@ void stale_end() {
     V v{1, 2};
     auto last = v.end();
     v.erase(v.begin());
-    fill(v.begin(), last, 0);       // place-error {{use of invalidated borrow}}
+    fill(v.begin(), last, 0);       // place-error {{use of invalidated dependency}}
 }
 
 void fresh() {
@@ -134,7 +134,7 @@ int stale_copy() {
     auto i = v.begin();
     auto old = i;
     i = v.erase(i);
-    return *old;                    // place-error {{use of invalidated borrow}}
+    return *old;                    // place-error {{use of invalidated dependency}}
 }
 
 template<class F>
@@ -158,7 +158,7 @@ int escaped_effect() {
     V src{1, 2}, dst{3};
     auto i = dst.begin();
     visit(src.begin(), src.end(), [&](int) { dst.clear(); });
-    return *i;                      // place-error {{use of invalidated borrow}}
+    return *i;                      // place-error {{use of invalidated dependency}}
 }
 
 int behind_ref() {
@@ -167,7 +167,7 @@ int behind_ref() {
     I const& r = i;
     i = b.begin();
     b.clear();
-    return *r;                      // place-error {{use of invalidated borrow}}
+    return *r;                      // place-error {{use of invalidated dependency}}
 }
 
 int behind_ref_live() {
@@ -189,7 +189,7 @@ int hidden_retarget() {
     auto i = a.begin();
     retarget(i, b.begin());
     b.clear();
-    return *i;                      // place-error {{use of invalidated borrow}}
+    return *i;                      // place-error {{use of invalidated dependency}}
 }
 
 I find_value(I first, I last, int x) {
@@ -208,7 +208,7 @@ void returned_sequence(bool c, int x) {
 
 int dangling_temp() {
     auto i = V{1, 2}.begin();
-    return *i;                      // place-error {{use of invalidated borrow}}
+    return *i;                      // place-error {{use of invalidated dependency}}
 }
 
 int const& choose(bool c, int const& x, int const& y) {
@@ -218,7 +218,7 @@ int const& choose(bool c, int const& x, int const& y) {
 int dangling_choice(bool c) {
     int x = 0;
     int const& r = choose(c, x, 42);
-    return r;                       // place-error {{use of invalidated borrow}}
+    return r;                       // place-error {{use of invalidated dependency}}
 }
 
 // P1179R1 section 2.4.9: a dependency that needs three back edges.
@@ -233,7 +233,7 @@ int delayed_escape(unsigned n) {
             r = &y;
         }
     }
-    return *p;                      // place-error {{use of invalidated borrow}}
+    return *p;                      // place-error {{use of invalidated dependency}}
 }
 
 int delayed_refresh(unsigned n) {

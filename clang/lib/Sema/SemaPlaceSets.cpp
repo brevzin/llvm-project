@@ -1,4 +1,4 @@
-//===- SemaPlaceSets.cpp - Experimental checked borrows -------------------===//
+//===- SemaPlaceSets.cpp - Experimental lifetime dependencies -------------===//
 // Copyright Jump Trading LLC
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -88,7 +88,7 @@ bool region(QualType T);
 
 // A verified single-loan representation has exactly one pointer field. Do not
 // guess which pointer an origin denotes for a more complicated representation.
-const FieldDecl *borrowField(const CXXRecordDecl *D) {
+const FieldDecl *handleField(const CXXRecordDecl *D) {
   if (!D || D->isUnion() || !D->hasAttr<LifetimeHandleAttr>() ||
       llvm::any_of(D->bases(), [](const CXXBaseSpecifier &Base) {
         auto *B = record(Base.getType());
@@ -1324,7 +1324,7 @@ struct Value {
   std::vector<Conflict> Conflicts;
   // A stable reference can select one of several owners. Equal may-sets
   // alone do not imply that two positions have the same sequence.
-  const VarDecl *Selection = nullptr;
+  std::optional<std::pair<const VarDecl *, unsigned>> Selection;
   SourceLocation Dead;
   const LambdaExpr *Callback = nullptr;
   std::vector<Value> Captures;
@@ -1337,12 +1337,12 @@ struct Value {
   Value() = default;
   explicit Value(Place P) : Sources{P} {}
   static Value input(Place P, QualType T) {
+    if (!P.Incoming)
+      return Value(P);
     unsigned N = dependencies(T).size();
     Value V;
-    if (P.Incoming) {
-      V.Object = P;
-      V.Object->Incoming = false;
-    }
+    V.Object = P;
+    V.Object->Incoming = false;
     if (N <= 1) {
       P.Part = N;
       V.Sources.push_back(P);
@@ -1380,7 +1380,7 @@ struct Value {
       return;
     }
     if (Selection != V.Selection || Sources != V.Sources)
-      Selection = nullptr;
+      Selection.reset();
     for (Place P : V.Sources)
       if (!llvm::is_contained(Sources, P))
         Sources.push_back(P);
@@ -1422,7 +1422,7 @@ struct Value {
           if (Pinned)
             Dead = Loc;
           Moved = true;
-          Selection = nullptr;
+          Selection.reset();
           for (Place To : Flow.After) {
             To.Path.append(P.Path.begin() + Flow.Before.Path.size(),
                            P.Path.end());
@@ -1446,7 +1446,7 @@ struct Value {
       if (!P.Any)
         P.Path.append(R.begin(), R.end());
       if (P.Any || Any)
-        Result.Selection = nullptr;
+        Result.Selection.reset();
       P.Any |= Any;
     }
     return Result;
@@ -1723,16 +1723,18 @@ class Checker {
       Spec.Infer->Requires.push_back({Kill, Used, Use, Callback});
       return;
     }
-    error(Loc, Callback
-                   ? "callback may invalidate a borrow used after invocation"
-                   : "argument may be invalidated before use");
+    error(Loc,
+          Callback
+              ? "callback may invalidate a dependency used after invocation"
+              : "argument may be invalidated before use");
     if (Loc != Use)
       S.Diag(Use, diag::note_place_set)
-          << (Callback ? "borrow must survive the callback for this use"
-                       : "borrow must still be valid for this use");
+          << (Callback ? "dependency must survive the callback for this use"
+                       : "dependency must still be valid for this use");
   }
 
-  void use(const Value &V, SourceLocation Loc) {
+  void use(const Value &V, SourceLocation Loc,
+           const IdentifierInfo *Name = nullptr) {
     for (const auto &Part : V.Parts)
       use(Part, Loc);
     if (V.Pinned)
@@ -1752,8 +1754,12 @@ class Checker {
         error(Loc, "dependency use is not covered by 'uses'");
     }
     if (V.Dead.isValid() && !Failed) {
-      error(Loc, "use of invalidated borrow");
-      S.Diag(V.Dead, diag::note_place_set) << "borrow invalidated here";
+      if (Name)
+        error(Loc, "use of invalidated dependency '" +
+                       regionName(Name->getName()) + "'");
+      else
+        error(Loc, "use of invalidated dependency");
+      S.Diag(V.Dead, diag::note_place_set) << "dependency invalidated here";
     }
     for (const auto &C : V.Conflicts)
       requireSurvival(C.Kill, C.Destroys, C.Loan, Loc, Loc, C.Callback);
@@ -2044,7 +2050,7 @@ class Checker {
                   D.first == Function->getParamDecl(Spec.Rebind->first.Param);
     if (!D.first || !Slots.count(D) ||
         (D.first->getType()->isReferenceType() && !Output) || V.empty()) {
-      error(LHS->getExprLoc(), "unmodeled write through a borrow slot");
+      error(LHS->getExprLoc(), "unmodeled write through a handle slot");
       return {};
     }
     ++Mutations;
@@ -2093,7 +2099,7 @@ class Checker {
       if ((!P.external() &&
            !(Spec.Infer && isa_and_nonnull<StringLiteral>(P.Temporary))) ||
           (!Spec.Infer && !covered(P, Spec.From, false, Part)))
-        error(Loc, "returned borrow is not covered by 'from'");
+        error(Loc, "result dependency is not covered by 'from'");
       else if (Spec.Infer) {
         Path Source = inputPath(P, Loc);
         Source.ResultPart = Part;
@@ -2314,7 +2320,7 @@ public:
       // Constructor initializers execute outside the CompoundStmt. The new
       // handle's carried loan is the result, even though the return type is
       // void.
-      auto *Field = borrowField(Ctor->getParent());
+      auto *Field = handleField(Ctor->getParent());
       // A nonempty body could invalidate the loan after we check its source.
       auto *Body = dyn_cast<CompoundStmt>(Ctor->getBody());
       if (!Field || !Body || !Body->body_empty() ||
@@ -2579,8 +2585,9 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     if (Parent->hasAttr<LifetimeDependsOnAttr>()) {
       auto *A = Field->getAttr<LifetimePointsIntoAttr>();
       QualType T = S.Context.getCanonicalTagType(Parent);
-      if (A && handle(T) && supportedHandle(Field->getType()) &&
-          Field->getType()->isPointerType()) {
+      if (A && handle(T) && Field->getType()->isPointerType() &&
+          (supportedHandle(Field->getType()) ||
+           region(Field->getType()->getPointeeType()))) {
         unsigned I = dependency(T, A->getRegion()->getName());
         Value Base;
         if (isa<CXXThisExpr>(M->getBase()->IgnoreParenImpCasts()) &&
@@ -2598,7 +2605,7 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     }
     Value V = eval(M->getBase());
     if (Parent->hasAttr<LifetimeHandleAttr>()) {
-      if (Field != borrowField(Parent))
+      if (Field != handleField(Parent))
         return unsupported(E);
       return V;
     }
@@ -3177,9 +3184,10 @@ void Checker::checkInvariant(const Value &Storage, const Value &Source,
   for (const auto &Item : Data->Items) {
     if (Item.Dead.isValid() || Item.Sources != Source.Sources ||
         !Item.Anchors.empty() || Item.Pinned) {
-      error(Loc, "stored borrow violates the storage invariant");
+      error(Loc, "stored dependency violates the storage invariant");
       if (Item.Dead.isValid())
-        S.Diag(Item.Dead, diag::note_place_set) << "borrow invalidated here";
+        S.Diag(Item.Dead, diag::note_place_set)
+            << "dependency invalidated here";
       return;
     }
     use(Item, Loc);
@@ -3201,7 +3209,7 @@ void Checker::checkStores(SourceLocation Loc, bool Returning) {
         return;
     }
     if (Sink.Target.Param == Path::Result && Data.UnknownPrefix) {
-      error(Loc, "unknown borrowed elements in returned owner");
+      error(Loc, "unknown element dependencies in returned owner");
       return;
     }
     if (Data.UnknownPrefix && llvm::is_contained(Spec.Clears, Sink.Target)) {
@@ -3218,13 +3226,13 @@ void Checker::checkStores(SourceLocation Loc, bool Returning) {
             !P.Any && llvm::is_contained(Spec.Infer->ResultRegions, P.Path))
           continue;
         if (!P.external() && !isa_and_nonnull<StringLiteral>(P.Temporary)) {
-          error(Loc, "stored borrow escapes its source");
+          error(Loc, "stored dependency escapes its source");
           return;
         }
         if (!Spec.Infer && !llvm::any_of(Spec.Stores, [&](const auto &Entry) {
               return Entry.Target == Sink.Target && covered(P, Entry.Sources);
             })) {
-          error(Loc, "stored borrow is not covered by 'stores'");
+          error(Loc, "stored dependency is not covered by 'stores'");
           return;
         }
       }
@@ -3280,7 +3288,7 @@ Contents *Checker::contents(const Value &Storage, SourceLocation Loc) {
         return &It->second;
     }
   }
-  error(Loc, "untracked storage for borrowed elements");
+  error(Loc, "untracked storage for handles");
   return nullptr;
 }
 
@@ -3300,7 +3308,7 @@ Value Checker::readStored(const Value &Storage, std::optional<unsigned> Index,
   } else {
     const Place &P = Storage.Sources.front();
     if (!Spec.Infer || !P.external() || !Data->Items.empty()) {
-      error(Loc, "cannot read unknown incoming borrowed elements");
+      error(Loc, "cannot read unknown incoming element dependencies");
       return {};
     }
     Path Collection = inputPath(P, Loc);
@@ -3320,14 +3328,14 @@ Value Checker::readStored(const Value &Storage, std::optional<unsigned> Index,
     for (const auto &K : Data->PriorKills) {
       auto Dead = bind(K, Inputs);
       protect(Dead.Sources.front(), Storage, K.Destroys, Loc,
-              "borrowed element storage may have changed before the read");
+              "handle storage may have changed before the read");
       requireSurvival(Dead.Sources.front(), K.Destroys, Payload, Loc, Loc,
                       false);
     }
     Loan = Value(Payload);
   }
   if (Loan.Sources.empty())
-    error(Loc, "cannot establish stored borrow origin");
+    error(Loc, "cannot establish stored dependency");
   use(Loan, Loc);
   return Loan;
 }
@@ -3346,7 +3354,7 @@ Value Checker::makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
   }
   auto *Op = Ctor ? static_cast<const CXXMethodDecl *>(Ctor) : Conversion;
   if (!Op) {
-    error(Loc, "unsupported borrowed element construction");
+    error(Loc, "unsupported handle construction");
     return {};
   }
   return delegate(Op, &Site, Args, Loc);
@@ -3406,7 +3414,7 @@ void Checker::relocate(const Contract &C, const Value &Base,
   if (storedHandle(T)) {
     auto *Ctor = selectConstructor(S, T, Ref, Loc);
     if (!Ctor || !Ctor->isCopyOrMoveConstructor() || !Ctor->isTrivial())
-      error(Loc, "cannot verify borrowed element relocation");
+      error(Loc, "cannot verify handle relocation");
   } else if (region(T)) {
     const auto *Ctor = selectConstructor(S, T, Ref, Loc);
     Contract Move;
@@ -3609,7 +3617,7 @@ static bool projectCall(const FunctionDecl *F, ProjectedCall &Out) {
     else if (auto *Field = dyn_cast<MemberExpr>(Self->IgnoreParenImpCasts());
              Field && hasReceiver(F) && isa<CXXThisExpr>(Field->getBase()) &&
              Field->getMemberDecl() ==
-                 borrowField(cast<CXXMethodDecl>(F)->getParent()))
+                 handleField(cast<CXXMethodDecl>(F)->getParent()))
       Out.Inputs.push_back(0);
     else if (!bind(Self))
       return false;
@@ -3945,7 +3953,7 @@ Value Checker::adapt(const Contract &C, ArrayRef<Value> Args,
                   return A.sameRoot(Source);
                 }));
       }))
-    error(Loc, "projection returns a borrow of transient storage");
+    error(Loc, "projection result depends on transient storage");
   return Result;
 }
 
@@ -3982,18 +3990,29 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     error(Loc, "cannot project a call requiring caller slots");
     return {};
   }
-  if (llvm::any_of(Args, [](const Value &V) { return !V.Parts.empty(); })) {
-    if (C.Infer && C.Infer->Status == Inference::Pending)
+  if (C.Infer) {
+    if (C.Infer->Status == Inference::Pending)
       Checker(S, Specs, F, C).run();
-    for (unsigned I = 0; I != Args.size(); ++I) {
-      const Value &V = Args[I];
-      for (unsigned J = 0; J != V.Parts.size(); ++J)
-        if (C.needs(I, J + 1))
-          use(V.Parts[J], Loc);
-    }
-    if (Failed)
+    if (C.Infer->Status != Inference::Complete) {
+      error(Loc, "recursive or invalid inferred lifetime contract");
       return {};
+    }
   }
+  for (unsigned I = 0; I != Args.size(); ++I) {
+    const auto &Parts = Args[I].Parts;
+    auto Names = dependencies(inputType(F, I));
+    if (Parts.empty() && Names.size() <= 1)
+      continue;
+    if (Names.size() != Parts.size()) {
+      error(Loc, "cannot establish argument dependencies");
+      return {};
+    }
+    for (unsigned J = 0; J != Parts.size(); ++J)
+      if (C.needs(I, J + 1))
+        use(Parts[J], Loc, Names[J]);
+  }
+  if (Failed)
+    return {};
   if (C.Project) {
     if (Projections.size() >= 32 || llvm::is_contained(Projections, F)) {
       error(Loc, "recursive lifetime projection");
@@ -4047,12 +4066,6 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   }
   SmallVector<Value, 4> Actuals;
   if (C.Infer) {
-    if (C.Infer->Status == Inference::Pending)
-      Checker(S, Specs, F, C).run();
-    if (C.Infer->Status != Inference::Complete) {
-      error(Loc, "recursive or invalid inferred lifetime contract");
-      return {};
-    }
     for (const auto &[Target, Source] : C.Infer->Invariants) {
       checkInvariant(bind(Target, Args), bind(Source, Args), Loc);
       if (Failed)
@@ -4118,14 +4131,14 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     Inserted = makeHandle(C.Construct->getElement(), Storage, F,
                           Args.drop_front(), Loc);
     if (Inserted.Sources.empty()) {
-      error(Loc, "cannot establish stored borrow origin");
+      error(Loc, "cannot establish stored dependency");
       return {};
     }
     // Copying a descriptor before relocation is safe, but retaining a
     // pointer into the storage being relocated is not.
     for (const Place &K : Storage.Sources)
       protect(K, Inserted, false, Loc,
-              "relocation may invalidate the stored borrow");
+              "relocation may invalidate the stored dependency");
     if (Failed)
       return {};
     relocate(C, Args.front(), Loc);
@@ -4150,7 +4163,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     auto *From = contents(Args.front().project(Region), Loc);
     auto *To = Init ? contents(Init->project(Region), Loc) : nullptr;
     if (!From || !To || From->UnknownPrefix) {
-      error(Loc, "cannot copy unknown borrowed elements");
+      error(Loc, "cannot copy unknown element dependencies");
       return {};
     }
     for (const auto &Item : From->Items)
@@ -4184,7 +4197,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       Loan.merge(From.Param == Path::Result ? Init->project(From.Projections)
                                             : bind(From, Args));
     if (Loan.Sources.empty()) {
-      error(Loc, "cannot establish stored borrow origin");
+      error(Loc, "cannot establish stored dependency");
       return {};
     }
     Loan.Anchors.clear();
@@ -4280,7 +4293,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     Result.Callback = C.Infer->ReturnedProjection;
   // A call selecting a subowner does not identify which element was chosen.
   if (F->getReturnType()->isReferenceType() && region(F->getReturnType()))
-    Result.Selection = nullptr;
+    Result.Selection.reset();
   return Result;
 }
 
@@ -4422,7 +4435,7 @@ void Checker::applyCallback(const CallExpr *Call, const ParmVarDecl *Callback,
     contextual(Op, Call, {Value{}}, &Closure);
     if (auto Kill = Slots.at(Witness).Dead; Kill.isValid() && !Failed) {
       error(Loc, "callback may invalidate the protected sequence");
-      S.Diag(Kill, diag::note_place_set) << "borrow invalidated here";
+      S.Diag(Kill, diag::note_place_set) << "dependency invalidated here";
       return;
     }
     use(Slots.at(Witness), Loc);
@@ -4604,12 +4617,12 @@ bool Checker::declareAggregate(const VarDecl *V) {
       !D->isTriviallyCopyable() || !D->hasTrivialDestructor() ||
       D->getNumBases())
     return false;
-  auto IsBorrow = [](const FieldDecl *F) {
+  auto IsDependency = [](const FieldDecl *F) {
     QualType T = F->getType();
     return T->isReferenceType() ? T.getNonReferenceType()->isIntegerType()
                                 : supportedHandle(T);
   };
-  if (!llvm::any_of(D->fields(), IsBorrow))
+  if (!llvm::any_of(D->fields(), IsDependency))
     return false;
   auto *Init = V->getInit();
   if (auto *Clean = dyn_cast_or_null<ExprWithCleanups>(Init))
@@ -4624,7 +4637,7 @@ bool Checker::declareAggregate(const VarDecl *V) {
   if ((!List || List->getNumInits() !=
                     std::distance(D->field_begin(), D->field_end())) &&
       (!Source.first || Source.second)) {
-    error(V->getLocation(), "unsupported borrow aggregate initialization");
+    error(V->getLocation(), "unsupported aggregate dependency initialization");
     return true;
   }
   unsigned I = 0;
@@ -4640,8 +4653,8 @@ bool Checker::declareAggregate(const VarDecl *V) {
         use(Loan, Init->getExprLoc());
       }
     }
-    if (!IsBorrow(Field) || Loan.Sources.empty()) {
-      error(V->getLocation(), "cannot establish stored borrow origin");
+    if (!IsDependency(Field) || Loan.Sources.empty()) {
+      error(V->getLocation(), "cannot establish stored dependency");
       return true;
     }
     Slots[{V, Field}] = Loan;
@@ -4705,12 +4718,21 @@ void Checker::declare(const VarDecl *D) {
     Slots[{D, nullptr}] = V;
   } else if (T->isReferenceType() || handle(T)) {
     if (V.empty())
-      error(D->getLocation(), "cannot establish borrow origin");
+      error(D->getLocation(), "cannot establish dependency origin");
     // A declaration inside a loop or a contextual callee may execute again
     // with a different selection. Its AST identity is not a stable witness.
-    if (!Loop && Calls.empty() && !V.Selection &&
-        (!V.hasUniquePath() || (T->isReferenceType() && region(T))))
-      V.Selection = D;
+    if (!Loop && Calls.empty()) {
+      // A copy preserves which alternatives were selected together, but
+      // two components of one handle need not select the same sequence.
+      if (V.Parts.empty() && !V.Selection &&
+          (!V.hasUniquePath() || (T->isReferenceType() && region(T))))
+        V.Selection.emplace(D, 0);
+      for (unsigned I = 0; I != V.Parts.size(); ++I) {
+        auto &Part = V.Parts[I];
+        if (!Part.Selection && !Part.hasUniquePath())
+          Part.Selection.emplace(D, I + 1);
+      }
+    }
     Slots[{D, nullptr}] = V;
   } else if (!supportedObject(T))
     error(D->getLocation(), "unsupported local object type");
@@ -4924,6 +4946,13 @@ void clang::checkPlaceSetInvariant(Sema &S, const CXXRecordDecl *Record) {
       S.Diag(A->getLocation(), diag::err_place_set)
           << "cannot mix owned regions and named dependencies";
   }
+  if (Record->hasAttr<LifetimeDependsOnAttr>() && handle(T))
+    for (auto *Field : Record->fields())
+      if (auto *A = Field->getAttr<LifetimePointsIntoAttr>())
+        if (!Field->getType()->isPointerType() ||
+            !dependency(T, A->getRegion()->getName()))
+          S.Diag(A->getLocation(), diag::err_place_set)
+              << "expected a pointer mapped to a dependency";
   if (auto *A = Record->getAttr<LifetimeSequenceAttr>())
     if (!sequencePart(T))
       S.Diag(A->getLocation(), diag::err_place_set)
@@ -5032,8 +5061,9 @@ void Sema::CheckPlaceSetFunctions() {
       if (!C.Infer)
         C.defaultResult(F);
       auto T = F->getReturnType();
-      bool Borrow = (Ctor && handle(Ctor->getFunctionObjectParameterType())) ||
-                    T->isReferenceType() || handle(T);
+      bool HasDependencies =
+          (Ctor && handle(Ctor->getFunctionObjectParameterType())) ||
+          T->isReferenceType() || handle(T);
       bool SelfRef = C.returnsSelf(F);
       if (llvm::any_of(F->parameters(), [&](const ParmVarDecl *P) {
             if ((C.Invoke && F->getParamDecl(C.Invoke->first.Param) == P) ||
@@ -5051,13 +5081,13 @@ void Sema::CheckPlaceSetFunctions() {
       }
       if (F->isDependentContext() || (C.namesHandleSlot(F) && !SelfRef) ||
           (handle(T) && !supportedHandle(T)) ||
-          (!T->isVoidType() && !T->isArithmeticType() && !Borrow &&
+          (!T->isVoidType() && !T->isArithmeticType() && !HasDependencies &&
            !(C.Infer && (C.Infer->ReturnsCallable ||
                          !C.Infer->ResultRegions.empty() || stateless(T)))) ||
           (T->isReferenceType() && !SelfRef && !(C.Infer && storedHandle(T)) &&
            !supportedElement(T.getNonReferenceType()) &&
            !invariant(record(T))) ||
-          (!C.Infer && Borrow != !C.From.empty())) {
+          (!C.Infer && HasDependencies != !C.From.empty())) {
         if (!Lazy)
           Diag(Loc, diag::err_place_set)
               << "unsupported result type or missing/misplaced 'from'";

@@ -18,9 +18,9 @@ void base() {
   auto view = std::views::transform(indices, index_into(values));
   auto i = view.begin();
   int& x = *i;
-  indices.clear(); // expected-note {{borrow invalidated here}}
+  indices.clear(); // expected-note {{dependency invalidated here}}
   ++x;
-  ++i; // expected-error {{use of invalidated borrow}}
+  ++i; // expected-error {{use of invalidated dependency}}
 }
 
 void target() {
@@ -28,17 +28,17 @@ void target() {
   auto view = std::views::transform(indices, [&](int n) -> int& { return values[n]; });
   auto i = view.begin();
   int& x = *i;
-  values.clear(); // expected-note {{borrow invalidated here}}
+  values.clear(); // expected-note {{dependency invalidated here}}
   ++i;
-  ++x; // expected-error {{use of invalidated borrow}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void parent() {
   V indices{0}, values{10};
   int& x = *std::views::transform(indices, index_into(values)).begin();
-  auto i = std::views::transform(indices, index_into(values)).begin(); // expected-note {{borrow invalidated here}}
+  auto i = std::views::transform(indices, index_into(values)).begin(); // expected-note {{dependency invalidated here}}
   ++x;
-  ++*i; // expected-error {{use of invalidated borrow}}
+  ++*i; // expected-error {{use of invalidated dependency}}
 }
 
 void fresh() {
@@ -47,11 +47,11 @@ void fresh() {
   auto vb = std::views::transform(indices, index_into(b));
   auto i = va.begin();
   int& old = *i;
-  a.clear(); // expected-note {{borrow invalidated here}}
+  a.clear(); // expected-note {{dependency invalidated here}}
   a.push_back(2);
   ++*i;
   ++*vb.begin();
-  ++old; // expected-error {{use of invalidated borrow}}
+  ++old; // expected-error {{use of invalidated dependency}}
 }
 
 using It = decltype(std::views::transform(std::declval<V&>(), index_into(std::declval<V&>())).begin());
@@ -75,8 +75,8 @@ void identity() {
   V v{10};
   auto view = std::views::transform(v, [](int& n) -> int& { return n; });
   auto& x = *view.begin();
-  v.clear(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  v.clear(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void unsafe() {

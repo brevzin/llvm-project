@@ -24,17 +24,17 @@ void instances() {
   auto a = clearer(v), b = clearer(w);
   static_assert(__is_same(decltype(a), decltype(b)));
   std::for_each(v.begin(), v.end(), b);
-  std::for_each(v.begin(), v.end(), a); // expected-error {{callback may invalidate a borrow used after invocation}}
+  std::for_each(v.begin(), v.end(), a); // expected-error {{callback may invalidate a dependency used after invocation}}
 }
 
 int continuation() {
   V v{1}, w{2};
   int& y = w[0];
-  std::for_each(v.begin(), v.end(), [&](int& x) { // expected-note {{borrow invalidated here}}
+  std::for_each(v.begin(), v.end(), [&](int& x) { // expected-note {{dependency invalidated here}}
     ++x;
     w.clear();
   });
-  return y; // expected-error {{use of invalidated borrow}}
+  return y; // expected-error {{use of invalidated dependency}}
 }
 
 void invalid_pair() {
@@ -51,21 +51,21 @@ void in_place() {
 
 void invalid_input() {
   V v{1}, w{2};
-  std::transform(v.begin(), v.end(), w.begin(), [&](int x) { // expected-error {{callback may invalidate a borrow used after invocation}}
+  std::transform(v.begin(), v.end(), w.begin(), [&](int x) { // expected-error {{callback may invalidate a dependency used after invocation}}
     v.clear();
     return x;
   });
 }
 void invalid_output() {
   V v{1}, w{2};
-  std::transform(v.begin(), v.end(), w.begin(), [&](int x) { // expected-error {{callback may invalidate a borrow used after invocation}}
+  std::transform(v.begin(), v.end(), w.begin(), [&](int x) { // expected-error {{callback may invalidate a dependency used after invocation}}
     w.clear();
     return x;
   });
 }
 void invalid_second_input() {
   V v{1}, w{2};
-  std::transform(v.begin(), v.end(), w.begin(), v.begin(), [&](int x, int y) { // expected-error {{callback may invalidate a borrow used after invocation}}
+  std::transform(v.begin(), v.end(), w.begin(), v.begin(), [&](int x, int y) { // expected-error {{callback may invalidate a dependency used after invocation}}
     w.clear();
     return x + y;
   });
@@ -76,12 +76,12 @@ int result() {
   v.clear();
   w.clear();
   ++*p;
-  dst.clear(); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  dst.clear(); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 } // namespace app
 
-// expected-note@* 4 {{borrow must survive the callback for this use}}
+// expected-note@* 4 {{dependency must survive the callback for this use}}
 #else
 // expected-no-diagnostics
 #endif

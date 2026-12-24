@@ -36,15 +36,15 @@ int passed_by_copy(bool b) {
 int passed_by_move(bool b) {
   V a{42};
   int& x = a[0];
-  auto r = value_or_empty(std::move(a), b); // expected-note {{borrow invalidated here}}
+  auto r = value_or_empty(std::move(a), b); // expected-note {{dependency invalidated here}}
   (void)r;
-  return x; // expected-error {{use of invalidated borrow}}
+  return x; // expected-error {{use of invalidated dependency}}
 }
 int cleanup() {
   V a{42};
   int& x = a[0];
-  consume(std::move(a)); // expected-note {{borrow invalidated here}}
-  return x; // expected-error {{use of invalidated borrow}}
+  consume(std::move(a)); // expected-note {{dependency invalidated here}}
+  return x; // expected-error {{use of invalidated dependency}}
 }
 int temporary() {
   auto r = value_or_empty(V{1, 2}, true);
@@ -67,22 +67,22 @@ int transfer() {
   auto c = take(b);
   b.clear();
   ++x;
-  c.clear(); // expected-note {{borrow invalidated here}}
-  return x; // expected-error {{use of invalidated borrow}}
+  c.clear(); // expected-note {{dependency invalidated here}}
+  return x; // expected-error {{use of invalidated dependency}}
 }
 int conditional_transfer(bool b) {
   V a{1};
   int& x = a[0];
   auto r = maybe_take(a, b);
   ++x;
-  r.clear(); // expected-note {{borrow invalidated here}}
-  return x; // expected-error {{use of invalidated borrow}}
+  r.clear(); // expected-note {{dependency invalidated here}}
+  return x; // expected-error {{use of invalidated dependency}}
 }
 int lose_result() {
   V a{1};
   int& x = a[0];
-  (void)identity(std::move(a)); // expected-note {{borrow invalidated here}}
-  return x; // expected-error {{use of invalidated borrow}}
+  (void)identity(std::move(a)); // expected-note {{dependency invalidated here}}
+  return x; // expected-error {{use of invalidated dependency}}
 }
 V replace(V v) {
   v.clear();
@@ -92,8 +92,8 @@ V replace(V v) {
 int old_generation() {
   V a{1};
   int& x = a[0];
-  auto r = replace(std::move(a)); // expected-note {{borrow invalidated here}}
-  return r[0] + x; // expected-error {{use of invalidated borrow}}
+  auto r = replace(std::move(a)); // expected-note {{dependency invalidated here}}
+  return r[0] + x; // expected-error {{use of invalidated dependency}}
 }
 V explicit_copy(const V& v) { return V(v); }
 V nonempty() { return {1, 2, 3}; }
@@ -123,13 +123,13 @@ char different_results() {
   std::string s = "red,blue";
   auto a = relay(s);
   auto b = split<std::string>(s, ',');
-  s.clear(); // expected-note {{borrow invalidated here}}
+  s.clear(); // expected-note {{dependency invalidated here}}
   char c = b[0][0];
-  return a[1][0] + c; // expected-error {{use of invalidated borrow}}
+  return a[1][0] + c; // expected-error {{use of invalidated dependency}}
 }
 char temporary_input() {
-  auto a = relay(std::string("red,blue")); // expected-note {{borrow invalidated here}}
-  return a[0][0]; // expected-error {{use of invalidated borrow}}
+  auto a = relay(std::string("red,blue")); // expected-note {{dependency invalidated here}}
+  return a[0][0]; // expected-error {{use of invalidated dependency}}
 }
 char literal() {
   auto a = relay("red,blue");
@@ -142,16 +142,16 @@ char copy_from_temporary_result() {
 }
 char reference_to_temporary_slot() {
   std::string s = "red,blue";
-  auto& part = relay(s)[0]; // expected-note {{borrow invalidated here}}
-  return part[0]; // expected-error {{use of invalidated borrow}}
+  auto& part = relay(s)[0]; // expected-note {{dependency invalidated here}}
+  return part[0]; // expected-error {{use of invalidated dependency}}
 }
 char reference_to_temporary_owner() {
-  auto& c = split<std::string>("red,blue", ',')[0][0]; // expected-note {{borrow invalidated here}}
-  return c; // expected-error {{use of invalidated borrow}}
+  auto& c = split<std::string>("red,blue", ',')[0][0]; // expected-note {{dependency invalidated here}}
+  return c; // expected-error {{use of invalidated dependency}}
 }
 Views escape() {
   std::string local = "red,blue";
-  return relay(local); // expected-error {{stored borrow escapes its source}}
+  return relay(local); // expected-error {{stored dependency escapes its source}}
 }
 
 Views pair(const std::string& a, const std::string& b) {
@@ -168,16 +168,16 @@ char moved_slots() {
   v.clear();
   a.clear();
   char c = slot[0] + other[1][0];
-  other.clear(); // expected-note {{borrow invalidated here}}
-  return slot[0] + c; // expected-error {{use of invalidated borrow}}
+  other.clear(); // expected-note {{dependency invalidated here}}
+  return slot[0] + c; // expected-error {{use of invalidated dependency}}
 }
 char swapped_targets() {
   std::string a = "one", b = "two";
   Views v = relay(a), w = relay(b);
   v.swap(w);
-  a.clear(); // expected-note {{borrow invalidated here}}
+  a.clear(); // expected-note {{dependency invalidated here}}
   char c = v[0][0];
-  return w[0][0] + c; // expected-error {{use of invalidated borrow}}
+  return w[0][0] + c; // expected-error {{use of invalidated dependency}}
 }
 } // namespace app
 #else

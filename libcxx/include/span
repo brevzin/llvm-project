@@ -229,7 +229,7 @@ template <class _Sentinel, class _It>
 concept __span_compatible_sentinel_for = sized_sentinel_for<_Sentinel, _It> && !is_convertible_v<_Sentinel, size_t>;
 
 template <typename _Tp, size_t _Extent>
-class _LIBCPP_LIFETIME_HANDLE(__is_integral(_Tp)) span {
+class _LIBCPP_LIFETIME_HANDLE(__is_integral(_Tp)) _LIBCPP_DEPENDS_ON(__elements__) span {
   _LIBCPP_REFLECT_CONSTANT_DEFAULT
 
 public:
@@ -413,11 +413,11 @@ public:
   }
 
 private:
-  pointer __data_;
+  _LIBCPP_POINTS_INTO(__elements__) pointer __data_;
 };
 
 template <typename _Tp>
-class _LIBCPP_LIFETIME_HANDLE(__is_integral(_Tp)) span<_Tp, dynamic_extent> {
+class _LIBCPP_LIFETIME_HANDLE(__is_integral(_Tp)) _LIBCPP_DEPENDS_ON(__elements__) span<_Tp, dynamic_extent> {
   _LIBCPP_REFLECT_CONSTANT_DEFAULT
 
 public:
@@ -589,7 +589,7 @@ public:
   }
 
 private:
-  pointer __data_;
+  _LIBCPP_POINTS_INTO(__elements__) pointer __data_;
   size_type __size_;
 };
 

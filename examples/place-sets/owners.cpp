@@ -56,8 +56,8 @@ int main() {
 int maybe_destroyed(bool b) {
     V a{42};
     int& x = a[0];
-    auto r = value_or_empty(std::move(a), b); // expected-note {{borrow invalidated here}}
-    return x; // expected-error {{use of invalidated borrow}}
+    auto r = value_or_empty(std::move(a), b); // expected-note {{dependency invalidated here}}
+    return x; // expected-error {{use of invalidated dependency}}
 }
 
 int still_alive(bool b) {
@@ -65,7 +65,7 @@ int still_alive(bool b) {
     int& x = a[0];
     auto r = take_if(a, b);
     ++x; // OK: either a or r owns the allocation.
-    r.clear(); // expected-note {{borrow invalidated here}}
-    return x; // expected-error {{use of invalidated borrow}}
+    r.clear(); // expected-note {{dependency invalidated here}}
+    return x; // expected-error {{use of invalidated dependency}}
 }
 #endif

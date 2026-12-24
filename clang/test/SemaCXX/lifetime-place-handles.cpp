@@ -58,11 +58,11 @@ using R = Recorder<long>;
 struct [[clang::lifetime_handle]] Broken {
   int *p;
   [[clang::returns_from(origin(x))]]
-  Broken(int *x, int *y) : p(y) {} // expected-error {{returned borrow is not covered}}
+  Broken(int *x, int *y) : p(y) {} // expected-error {{result dependency is not covered}}
 
   [[clang::returns_from(origin(this))]]
   int &read(int &other) const {
-    return other; // expected-error {{returned borrow is not covered}}
+    return other; // expected-error {{result dependency is not covered}}
   }
 
   [[clang::returns_from(this)]]
@@ -97,8 +97,8 @@ long stale_copy() {
   R r;
   auto i = r.head();
   auto old = i;
-  i = reset(r); // expected-note {{borrow invalidated here}}
-  return old.read(); // expected-error {{use of invalidated borrow}}
+  i = reset(r); // expected-note {{dependency invalidated here}}
+  return old.read(); // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked]]
@@ -106,8 +106,8 @@ long stale_reference() {
   R r;
   auto i = r.head();
   auto &x = i.read();
-  r.replace(i); // expected-note {{borrow invalidated here}}
-  return x; // expected-error {{use of invalidated borrow}}
+  r.replace(i); // expected-note {{dependency invalidated here}}
+  return x; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked]]
@@ -157,6 +157,6 @@ void disabled(Recorder<NonIntegral> &r) {
 
 [[clang::lifetime_checked]]
 long dead_temporary() {
-  auto i = R().head(); // expected-note {{borrow invalidated here}}
-  return i.read(); // expected-error {{use of invalidated borrow}}
+  auto i = R().head(); // expected-note {{dependency invalidated here}}
+  return i.read(); // expected-error {{use of invalidated dependency}}
 }

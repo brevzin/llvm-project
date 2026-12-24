@@ -26,8 +26,8 @@ void direct() {
   V v{1};
   auto out = std::back_inserter(v);
   auto& old = v.front();
-  *out = old; // expected-note {{borrow invalidated here}}
-  ++old; // expected-error {{use of invalidated borrow}}
+  *out = old; // expected-note {{dependency invalidated here}}
+  ++old; // expected-error {{use of invalidated dependency}}
 }
 
 void self() {
@@ -36,7 +36,7 @@ void self() {
 }
 
 void append(const V& src, V& dst) {
-  std::copy(src.begin(), src.end(), std::back_inserter(dst)); // expected-note {{borrow must still be valid for this use}}
+  std::copy(src.begin(), src.end(), std::back_inserter(dst)); // expected-note {{dependency must still be valid for this use}}
 }
 void indirect() {
   V a{1}, b{2};
@@ -46,8 +46,8 @@ void indirect() {
 int old_destination() {
   V a{1}, b{2};
   auto& old = b[0];
-  append(a, b); // expected-note {{borrow invalidated here}}
-  return old; // expected-error {{use of invalidated borrow}}
+  append(a, b); // expected-note {{dependency invalidated here}}
+  return old; // expected-error {{use of invalidated dependency}}
 }
 
 void collect(const Strings& src, Views& dst) {
@@ -58,8 +58,8 @@ char milestone() {
   strings.emplace_back("hello");
   Views views;
   std::copy(strings.begin(), strings.end(), std::back_inserter(views));
-  strings.clear(); // expected-note {{borrow invalidated here}}
-  return views[0][0]; // expected-error {{use of invalidated borrow}}
+  strings.clear(); // expected-note {{dependency invalidated here}}
+  return views[0][0]; // expected-error {{use of invalidated dependency}}
 }
 char source_scope() {
   Views views;
@@ -67,16 +67,16 @@ char source_scope() {
     Strings strings;
     strings.emplace_back("hello");
     collect(strings, views);
-  } // expected-note {{borrow invalidated here}}
-  return views.front()[0]; // expected-error {{use of invalidated borrow}}
+  } // expected-note {{dependency invalidated here}}
+  return views.front()[0]; // expected-error {{use of invalidated dependency}}
 }
 char relocate_source() {
   Strings strings;
   strings.emplace_back("hello");
   Views views;
   collect(strings, views);
-  strings.reserve(32); // expected-note {{borrow invalidated here}}
-  return views.front()[0]; // expected-error {{use of invalidated borrow}}
+  strings.reserve(32); // expected-note {{dependency invalidated here}}
+  return views.front()[0]; // expected-error {{use of invalidated dependency}}
 }
 char transfer_source() {
   Strings strings;
@@ -93,7 +93,7 @@ void escape(Views& views) {
   Strings strings;
   strings.emplace_back("hello");
   collect(strings, views);
-} // expected-error {{stored borrow escapes its source}}
+} // expected-error {{stored dependency escapes its source}}
 } // namespace app
 #else
 // expected-no-diagnostics

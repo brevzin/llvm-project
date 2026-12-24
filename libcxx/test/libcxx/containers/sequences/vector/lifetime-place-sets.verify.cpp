@@ -24,16 +24,16 @@ long behind_increment() {
   auto i  = a.begin();
   auto& r = ++i;
   i       = b.begin();
-  b.clear(); // expected-note {{borrow invalidated here}}
-  return *r; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  return *r; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked]]
 long stale() {
   V v{1, 2, 3};
   auto i = v.cbegin();
-  v.erase(v.begin()); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  v.erase(v.begin()); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked]]
@@ -51,8 +51,8 @@ void append(V& v) {
 long raw_borrow() {
   V v{1};
   auto p = v.data();
-  append(v); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  append(v); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 struct Element {
@@ -103,16 +103,16 @@ void nested_local() {
 [[clang::destroys(v.elements)]]
 long nested(std::vector<V>& v) {
   auto i = v.front().begin();
-  v.clear(); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  v.clear(); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked]]
 double non_integral() {
   std::vector<double> v{1.0};
   auto p = v.begin();
-  v.push_back(v.front()); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  v.push_back(v.front()); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 // The model is opt-in; the same instantiation remains usable in legacy code.
@@ -145,8 +145,8 @@ long bad() {
   V v{1, 2};
   auto& x = get(v, 1);
   double_all(v);
-  v.clear(); // expected-note {{borrow invalidated here}}
-  return x; // expected-error {{use of invalidated borrow}}
+  v.clear(); // expected-note {{dependency invalidated here}}
+  return x; // expected-error {{use of invalidated dependency}}
 }
 
 struct Cursors {
@@ -166,8 +166,8 @@ long copied_field() {
   Cursors c{a.begin(), b.begin()};
   auto old = c;
   c.i      = b.begin();
-  a.clear(); // expected-note {{borrow invalidated here}}
-  return *old.i; // expected-error {{use of invalidated borrow}}
+  a.clear(); // expected-note {{dependency invalidated here}}
+  return *old.i; // expected-error {{use of invalidated dependency}}
 }
 
 struct Wrapped {
@@ -189,15 +189,15 @@ long implicit_range_body() {
   long x = 0;
   long* p = &x;
   for (auto n : v)
-    [[maybe_unused]] long y = n, *q = (p = &y); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+    [[maybe_unused]] long y = n, *q = (p = &y); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 void bad_loop() {
   V v{1, 2};
-  for (long& x : v) { // expected-error {{use of invalidated borrow}}
+  for (long& x : v) { // expected-error {{use of invalidated dependency}}
     if (x == 1)
-      v.clear(); // expected-note {{borrow invalidated here}}
+      v.clear(); // expected-note {{dependency invalidated here}}
   }
 }
 } // namespace defaults

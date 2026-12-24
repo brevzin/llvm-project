@@ -23,8 +23,8 @@ void move_construct() {
   Box b(move(a));
   owner.reset();
   ++x;
-  b.reset(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  b.reset(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void scope() {
   Box a;
@@ -32,8 +32,8 @@ void scope() {
   {
     Box b(move(a));
     ++x;
-  } // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  } // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 int longer_lived_target() {
   Box b;
@@ -50,25 +50,25 @@ void replace() {
   Box a, b;
   auto &old = b.item();
   auto &x = a.item();
-  b.take(a); // expected-note {{borrow invalidated here}}
+  b.take(a); // expected-note {{dependency invalidated here}}
   a.reset();
   ++x;
-  ++old; // expected-error {{use of invalidated borrow}}
+  ++old; // expected-error {{use of invalidated dependency}}
 }
 void simultaneous() {
   Box a, b;
   int &x = a.item(), &y = b.item();
   a.swap(b);
-  a.reset(); // expected-note {{borrow invalidated here}}
+  a.reset(); // expected-note {{dependency invalidated here}}
   ++x;
-  ++y; // expected-error {{use of invalidated borrow}}
+  ++y; // expected-error {{use of invalidated dependency}}
 }
 void no_revival() {
   Box a, b;
   int &x = a.item();
-  a.reset(); // expected-note {{borrow invalidated here}}
+  a.reset(); // expected-note {{dependency invalidated here}}
   b.take(a);
-  ++x; // expected-error {{use of invalidated borrow}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void inline_storage() {
   Inline a, b;

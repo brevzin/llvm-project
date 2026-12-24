@@ -22,11 +22,11 @@ int main() {
 
 #ifdef BAD_LAZY
 char parent(std::string_view s) {
-    auto i = split(s).begin(); // expected-note {{borrow invalidated here}}
-    return (*i)[0]; // expected-error {{use of invalidated borrow}}
+    auto i = split(s).begin(); // expected-note {{dependency invalidated here}}
+    return (*i)[0]; // expected-error {{use of invalidated dependency}}
 }
 char source() {
-    auto token = *split(std::string("red,blue")).begin(); // expected-note {{borrow invalidated here}}
-    return token[0]; // expected-error {{use of invalidated borrow}}
+    auto token = *split(std::string("red,blue")).begin(); // expected-note {{dependency invalidated here}}
+    return token[0]; // expected-error {{use of invalidated dependency}}
 }
 #endif

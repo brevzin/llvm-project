@@ -62,9 +62,9 @@ void overloads() {
   int &x = b.front();
   slot.put(b, 42);
   ++x;
-  auto &fresh = slot.put(b, x); // expected-note {{borrow invalidated here}}
+  auto &fresh = slot.put(b, x); // expected-note {{dependency invalidated here}}
   ++fresh.saved;
-  ++x; // expected-error {{use of invalidated borrow}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void const_overload() {

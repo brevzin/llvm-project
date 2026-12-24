@@ -24,7 +24,7 @@ Sink scatter(Sink s, int *i, int *end);
 
 namespace [[clang::lifetime_checked]] app {
 void append(Buffer &src, Buffer &dst) { // inspect-remark {{invalidates(dst.data), survives(src.data, invalidates(dst.data))}}
-  scatter(Sink(dst), src.start(), src.finish()); // expected-note {{borrow must still be valid for this use}}
+  scatter(Sink(dst), src.start(), src.finish()); // expected-note {{dependency must still be valid for this use}}
 }
 void overlap() {
   Buffer src, dst;
@@ -35,7 +35,7 @@ void output_origin() {
   Buffer src, dst;
   auto out = scatter(Sink(dst), src.start(), src.finish());
   auto p = dst.start();
-  *out = 42; // expected-note {{borrow invalidated here}}
-  ++*p; // expected-error {{use of invalidated borrow}}
+  *out = 42; // expected-note {{dependency invalidated here}}
+  ++*p; // expected-error {{use of invalidated dependency}}
 }
 } // namespace app

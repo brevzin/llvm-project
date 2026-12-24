@@ -26,15 +26,18 @@ if `v` is a vector of `int`, no amount of writing through `i` should invalidate
 `j`. No special iterator-pair object, no change to `auto`, no runtime borrow
 counter, no claim that two mutable references don't alias.
 
-**Target guarantee:** checked, single-threaded code cannot use a borrow after
+**Target guarantee:** checked, single-threaded code cannot use a dependency after
 its object has died or its region generation has been invalidated. Assume valid
 entry arguments, correct trusted primitives and no unrelated UB. The guarantee
 covers implicit uses and calls out of the current function. It's OK to lose
-precision and reject a program. It isn't OK to lose track of a borrow and
+precision and reject a program. It isn't OK to lose track of a dependency and
 accept it. This is a temporal guarantee: it doesn't catch `*v.end()`.
 
-A **place** is a compile-time name for an object or part of one. A **place
-set** bounds the possible targets of a borrow. If `p = c ? &x : &y`, the set
+A **dependency** says what needs to stay valid for a particular use. It
+doesn't reserve the storage or grant exclusive access. Earlier sections and
+experiments also call these loans or borrows. A **place** is a compile-time
+name for an object or part of one. A **place set** bounds the possible
+sources of **one** dependency. If `p = c ? &x : &y`, the set
 is `{x, y}`. To use `*p` we need **both** alternatives to be live unless we
 can narrow the set. For a vector we need a name for all its elements without
 knowing how many exist. Call it `v.elements`. It can expire independently of
@@ -1212,7 +1215,7 @@ The last clause names a dependency that **persists after the call**, not a
 returned value. The argument's referent must survive relocation. A caller can
 append a temporary string, but on full-expression exit its characters expire
 and poison the stored loan. A `string_view` argument instead contributes
-`origin(sv)`, and a string literal can contribute static storage.
+`sv.characters`, and a string literal can contribute static storage.
 
 At each normal exit the checker verifies the newly stored loans against
 an explicit `lifetime_checked(..., stores(out.elements, s.characters))` or
@@ -1408,7 +1411,7 @@ copies the loan; a string copies the characters. Neither wrapper has a
 handwritten lifetime contract.
 
 ```cpp
-auto a = split(s, ',');      // stores(result.elements, origin(input))
+auto a = split(s, ',');      // stores(result.elements, input.characters)
 auto b = split_copy(s, ','); // none
 s.clear();
 use(b[0][0]); // OK
@@ -1529,7 +1532,7 @@ auto split(std::string_view s) {
 ```
 
 The [runnable example](../examples/place-sets/lazy.cpp) infers
-`from(origin(s))`. The pipeline itself borrows the characters. Its iterator
+`from(s.characters)`. The pipeline itself depends on the characters. Its iterator
 also needs a living parent. Each subrange produced by `split_view` is a
 pair of underlying positions, so the result depends only on the characters
 (the former `detached(this)` primitive was removed in Step 41).
@@ -1578,7 +1581,7 @@ struct Table {
 
 [table.cpp](../examples/place-sets/table.cpp) indexes one comma-separated
 row (no quoting or escaping). The unannotated indexing loop infers
-`stores(fields.elements, origin(row))`, just as if `fields` were an
+`stores(fields.elements, row.characters)`, just as if `fields` were an
 independent local. At the call, both the collection and the characters
 are fields of the same object.
 
@@ -1812,6 +1815,23 @@ The [rehash probe](place-sets-rehash.cpp) now contains a working third
 contract. Both node and order are needed to use the old iterator, but the
 reference already obtained from it needs only the node. This is a model of
 the desired rule, not yet a contract on `unordered_map`.
+
+### Step 42: show the dependency that failed
+
+The [counter example](../examples/place-sets/dependencies.cpp) needs no
+library. Its `get` definition infers `uses(this.value), from(this.value)`;
+`full` needs both inputs, the default. `none` in a remark means **no
+additional clauses**, not permission to access expired storage. Calling
+`full` after the limit expires diagnoses `use of invalidated dependency
+'limit'`. The checker checks an explicit `uses` bound against the body too.
+
+libc++ now names the `elements` dependency on `span` and `__wrap_iter` and
+`characters` on `string_view`. Generic algorithms don't need those names:
+`std::fill` infers `same_sequence(last, first)` from subtraction, and a
+`std::find` wrapper infers `same_sequence(first, last), from(first)`.
+The identity of a selection is tracked per component: copying an iterator
+selected by a conditional preserves the selected traversal; two independent
+choices between the same possible traversals do not establish a pair.
 
 ### Open question: virtual dispatch
 

@@ -25,14 +25,14 @@ int temporary_view() {
   return *i;
 }
 int temporary_backing() {
-  auto i = std::ranges::find(View{V{1, 2}}, 2); // expected-note {{borrow invalidated here}}
+  auto i = std::ranges::find(View{V{1, 2}}, 2); // expected-note {{dependency invalidated here}}
   static_assert(std::same_as<decltype(i), View::iterator>);
-  return *i; // expected-error {{use of invalidated borrow}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 int immediate() { return *std::ranges::find(View{V{1, 2}}, 2); }
 int begin_temporary() {
-  auto i = std::ranges::begin(View{V{1, 2}}); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  auto i = std::ranges::begin(View{V{1, 2}}); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 int mismatched() {
   V a{1}, b{2};
@@ -42,23 +42,23 @@ auto lookup(View view) { return std::ranges::find(view, 2); }
 int expired() {
   V v{1, 2};
   auto i = lookup(v);
-  v.clear(); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  v.clear(); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 int all_view() {
   V v{1, 2};
   auto all = std::views::all(View{v});
   auto i = std::ranges::find(all, 2);
-  v.clear(); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  v.clear(); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 int ref_view() {
   V v{1, 2};
   auto i = std::ranges::find(std::views::all(v), 2);
   if (i == v.end())
     return 0;
-  v.clear(); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  v.clear(); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 int ref_view_reuse() {
   V v{1, 2};
@@ -72,23 +72,23 @@ char literal() {
   return *i;
 }
 char temporary_string() {
-  auto i = std::ranges::find(std::string_view{std::string("abc")}, 'b'); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  auto i = std::ranges::find(std::string_view{std::string("abc")}, 'b'); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 int predicate() {
   V v{1, 2};
   auto i = std::ranges::find_if(v, [](int n) { return n == 2; });
-  v.clear(); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  v.clear(); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 int reentrant() {
   V v{1, 2};
-  return *std::ranges::find_if(v, [&](int x) { // expected-error {{callback may invalidate a borrow used after invocation}}
+  return *std::ranges::find_if(v, [&](int x) { // expected-error {{callback may invalidate a dependency used after invocation}}
     v.clear();
     return x == 2;
   });
 }
-// expected-note@* {{borrow must survive the callback for this use}}
+// expected-note@* {{dependency must survive the callback for this use}}
 } // namespace app
 #else
 // expected-no-diagnostics

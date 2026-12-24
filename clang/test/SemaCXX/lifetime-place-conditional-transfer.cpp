@@ -44,8 +44,8 @@ void branch(bool c) {
   int &x = a.item();
   relay(a, b, c);
   ++x;
-  a.reset(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  a.reset(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void same_owner(bool c) {
   Box a;
@@ -57,30 +57,30 @@ void reusing_source() {
   transfer_then_reuse(a, b);
   a.reset();
   ++x;
-  b.reset(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  b.reset(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void simultaneous() {
   Box a, b;
   int &x = a.item(), &y = b.item();
   round_trip(a, b);
-  b.reset(); // expected-note {{borrow invalidated here}}
+  b.reset(); // expected-note {{dependency invalidated here}}
   ++y;
-  ++x; // expected-error {{use of invalidated borrow}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void policy() {
   Box a, b;
   int &x = a.item();
   b.take_or_copy(a);
   ++x;
-  b.reset(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  b.reset(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void destructive_policy() {
   Box a, b;
   int &x = a.item();
-  b.take_or_rebuild(a); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  b.take_or_rebuild(a); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void loop(Box &a, Box &b, int n) { // inspect-remark {{storage(a.items -> a.items | b.items)}}
   while (n--)
@@ -91,8 +91,8 @@ void repeated_swaps(int n) {
   int &x = a.item();
   loop(a, b, n);
   ++x;
-  b.reset(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  b.reset(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void discard(Box &a) {
   Box tmp;
@@ -101,7 +101,7 @@ void discard(Box &a) {
 void local_destination() {
   Box a;
   int &x = a.item();
-  discard(a); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  discard(a); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 } // namespace app

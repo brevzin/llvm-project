@@ -14,18 +14,18 @@ void move_construct() {
   V b(std::move(a));
   a.push_back(1);
   ++x;
-  b.clear(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void move_assign() {
   V a{1}, b{2};
   int* p = a.data();
   int& old = b[0];
-  b = std::move(a); // expected-note {{borrow invalidated here}}
+  b = std::move(a); // expected-note {{dependency invalidated here}}
   a.clear();
   ++*p;
-  ++old; // expected-error {{use of invalidated borrow}}
+  ++old; // expected-error {{use of invalidated dependency}}
 }
 
 void through_two_moves() {
@@ -37,8 +37,8 @@ void through_two_moves() {
   }
   if (i != c.end())
     ++*i;
-  c.clear(); // expected-note {{borrow invalidated here}}
-  ++*i; // expected-error {{use of invalidated borrow}}
+  c.clear(); // expected-note {{dependency invalidated here}}
+  ++*i; // expected-error {{use of invalidated dependency}}
 }
 
 void old_sequence() {
@@ -56,9 +56,9 @@ void swap_both() {
   auto& y = b[0];
   a.swap(b);
   std::swap(a, b);
-  a.clear(); // expected-note {{borrow invalidated here}}
+  a.clear(); // expected-note {{dependency invalidated here}}
   ++y;
-  ++x; // expected-error {{use of invalidated borrow}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void maybe_move(V& a, V& b, bool c) {
@@ -71,8 +71,8 @@ void old_owner(bool c) {
   int& x = a[0];
   maybe_move(a, b, c);
   ++x;
-  a.clear(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  a.clear(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void new_owner(bool c) {
@@ -80,15 +80,15 @@ void new_owner(bool c) {
   int& x = a[0];
   maybe_move(a, b, c);
   ++x;
-  b.clear(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void previous_destination(bool c) {
   V a{1}, b{2};
   int& y = b[0];
-  maybe_move(a, b, c); // expected-note {{borrow invalidated here}}
-  ++y; // expected-error {{use of invalidated borrow}}
+  maybe_move(a, b, c); // expected-note {{dependency invalidated here}}
+  ++y; // expected-error {{use of invalidated dependency}}
 }
 
 void selected_destination(bool c) {
@@ -98,8 +98,8 @@ void selected_destination(bool c) {
   target = std::move(a);
   a.clear();
   ++x;
-  d.clear(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  d.clear(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void selected_source(bool c) {
@@ -108,16 +108,16 @@ void selected_source(bool c) {
   V& source = c ? a : b;
   d = std::move(source);
   ++x;
-  a.clear(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  a.clear(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void self_move() {
   V a{1};
   auto& ref = a;
   auto& x = a[0];
-  a = std::move(ref); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  a = std::move(ref); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 } // namespace app
 #else

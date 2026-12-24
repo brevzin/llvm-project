@@ -42,8 +42,8 @@ int disconnected() {
   {
     int y = 2;
     c = pipeline(Token(y));
-  } // expected-note {{borrow invalidated here}}
-  return c.next().read(); // expected-error {{use of invalidated borrow}}
+  } // expected-note {{dependency invalidated here}}
+  return c.next().read(); // expected-error {{use of invalidated dependency}}
 }
 int& read_token(int& x) { return pipeline(Token(x)).next().read(); }
 
@@ -73,8 +73,8 @@ void copy(int& x) {
     Reader b(x);
     auto j = b.start();
     i = j;
-  } // expected-note {{borrow invalidated here}}
-  i.advance(); // expected-error {{use of invalidated borrow}}
+  } // expected-note {{dependency invalidated here}}
+  i.advance(); // expected-error {{use of invalidated dependency}}
 }
 int& read(int& x) {
   auto i = Reader(x).start();
@@ -82,6 +82,6 @@ int& read(int& x) {
 }
 Cursor escape(int& x) {
   Reader r(x);
-  return r.start(); // expected-error {{returned borrow is not covered}}
+  return r.start(); // expected-error {{result dependency is not covered}}
 }
 } // namespace test

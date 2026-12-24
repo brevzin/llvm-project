@@ -7,11 +7,11 @@ struct [[clang::owns(elements, int, disjoint)]] Buffer {
 };
 
 namespace [[clang::lifetime_checked]] app {
-auto clearer(Buffer &b) { return [&b] { b.clear(); }; } // expected-note {{borrow invalidated here}}
+auto clearer(Buffer &b) { return [&b] { b.clear(); }; } // expected-note {{dependency invalidated here}}
 
 template <class F> void after(F fn, int &x) {
   fn();
-  ++x; // expected-note 2 {{borrow must survive the callback for this use}}
+  ++x; // expected-note 2 {{dependency must survive the callback for this use}}
 }
 
 template <class F> void before(F fn, int &x) {
@@ -27,21 +27,21 @@ void instances() {
   static_assert(__is_same(decltype(ca), decltype(cb)));
   auto copy = cb;
   after(copy, a.front());
-  after(ca, a.front()); // expected-error {{callback may invalidate a borrow used after invocation}}
+  after(ca, a.front()); // expected-error {{callback may invalidate a dependency used after invocation}}
 }
 
 void nested() {
   Buffer a, b;
   relay(clearer(b), a.front());
-  relay(clearer(a), a.front()); // expected-error {{callback may invalidate a borrow used after invocation}}
+  relay(clearer(a), a.front()); // expected-error {{callback may invalidate a dependency used after invocation}}
 }
 
 void continuation() {
   Buffer a, b;
   int &x = a.front(), &y = b.front();
-  before(clearer(a), x); // expected-note {{borrow invalidated here}}
+  before(clearer(a), x); // expected-note {{dependency invalidated here}}
   ++y;
-  ++x; // expected-error {{use of invalidated borrow}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void stored() {
@@ -49,15 +49,15 @@ void stored() {
   auto fn = clearer(b);
   int &x = b.front();
   fn();
-  ++x; // expected-error {{use of invalidated borrow}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void captures() {
   Buffer a, b;
   int &x = a.front();
-  before([&] { // expected-error {{callback may invalidate a borrow used after invocation}}
+  before([&] { // expected-error {{callback may invalidate a dependency used after invocation}}
     a.clear();
-    ++x; // expected-note {{borrow must survive the callback for this use}}
+    ++x; // expected-note {{dependency must survive the callback for this use}}
   }, b.front());
 }
 

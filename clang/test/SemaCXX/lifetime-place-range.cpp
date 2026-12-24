@@ -26,12 +26,12 @@ int live() {
 int stale() {
   Buffer b;
   auto p = lookup(b);
-  b.clear(); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 int temporary() {
-  auto p = start(Window{Buffer{}}); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  auto p = start(Window{Buffer{}}); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 int break_edge(bool cond) {
   int outer = 0;
@@ -39,18 +39,18 @@ int break_edge(bool cond) {
   while (cond) {
     int inner = 1;
     p = &inner;
-    break; // expected-note {{borrow invalidated here}}
+    break; // expected-note {{dependency invalidated here}}
   }
-  return *p; // expected-error {{use of invalidated borrow}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 int kill_before_break(bool cond) {
   Buffer b;
   int *p = lookup(b);
   while (cond) {
-    b.clear(); // expected-note {{borrow invalidated here}}
+    b.clear(); // expected-note {{dependency invalidated here}}
     if (cond) break;
     p = lookup(b);
   }
-  return *p; // expected-error {{use of invalidated borrow}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 } // namespace app

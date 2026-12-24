@@ -31,18 +31,18 @@ char owned() {
 }
 char expired_owner() {
   auto t = parse("red");
-  t.text.clear(); // expected-note {{borrow invalidated here}}
-  return t.fields[0][0]; // expected-error {{use of invalidated borrow}}
+  t.text.clear(); // expected-note {{dependency invalidated here}}
+  return t.fields[0][0]; // expected-error {{use of invalidated dependency}}
 }
 char expired_temporary() {
-  auto word = parse("red").fields[0]; // expected-note {{borrow invalidated here}}
-  return word[0]; // expected-error {{use of invalidated borrow}}
+  auto word = parse("red").fields[0]; // expected-note {{dependency invalidated here}}
+  return word[0]; // expected-error {{use of invalidated dependency}}
 }
 char immediate() { return parse("red").fields[0][0]; }
 Table<std::string> depends_on_nrvo() {
   Table<std::string> a{"abc", {}};
   a.fields.push_back(a.text);
-  return a; // expected-error {{stored borrow escapes its source}}
+  return a; // expected-error {{stored dependency escapes its source}}
 }
 Row mixed(std::string_view input) {
   Row t{{'x'}, {}};
@@ -51,9 +51,9 @@ Row mixed(std::string_view input) {
   return t;
 }
 char two_sources() {
-  auto t = mixed(std::string("external")); // expected-note {{borrow invalidated here}}
+  auto t = mixed(std::string("external")); // expected-note {{dependency invalidated here}}
   char good = t.fields[0][0];
-  return good + t.fields[1][0]; // expected-error {{use of invalidated borrow}}
+  return good + t.fields[1][0]; // expected-error {{use of invalidated dependency}}
 }
 void self_assign() {
   std::vector<char> v{'x'};
@@ -68,8 +68,8 @@ char copy() {
   a.fields.clear();
   b.text.clear();
   char good = slot[0];
-  a.text.clear(); // expected-note {{borrow invalidated here}}
-  return good + slot[0]; // expected-error {{use of invalidated borrow}}
+  a.text.clear(); // expected-note {{dependency invalidated here}}
+  return good + slot[0]; // expected-error {{use of invalidated dependency}}
 }
 
 char copy_string() {
@@ -77,9 +77,9 @@ char copy_string() {
   a.fields.push_back(a.text);
   a.fields.push_back("external");
   auto b = a;
-  a.text.clear(); // expected-note {{borrow invalidated here}}
+  a.text.clear(); // expected-note {{dependency invalidated here}}
   char good = b.text[0] + b.fields[1][0];
-  return good + b.fields[0][0]; // expected-error {{use of invalidated borrow}}
+  return good + b.fields[0][0]; // expected-error {{use of invalidated dependency}}
 }
 
 char repair() {
@@ -92,7 +92,7 @@ char repair() {
 }
 
 void unknown(const Views& src) {
-  auto dst = src; // expected-error {{cannot copy unknown borrowed elements}}
+  auto dst = src; // expected-error {{cannot copy unknown element dependencies}}
   dst.clear();
 }
 
@@ -111,17 +111,17 @@ char release() {
   Table<std::vector<char>> a{{'x'}, {}};
   a.fields.push_back(std::string_view(a.text.data(), a.text.size()));
   auto b = std::move(a);
-  b.text.clear(); // expected-note {{borrow invalidated here}}
-  return b.fields[0][0]; // expected-error {{use of invalidated borrow}}
+  b.text.clear(); // expected-note {{dependency invalidated here}}
+  return b.fields[0][0]; // expected-error {{use of invalidated dependency}}
 }
 
 char may_be_inline() {
   Table<std::string> a{"abc", {}};
   a.fields.push_back(a.text);
   a.fields.push_back("external");
-  auto b = std::move(a); // expected-note {{borrow invalidated here}}
+  auto b = std::move(a); // expected-note {{dependency invalidated here}}
   char ok = b.fields[1][0];
-  return ok + b.fields[0][0]; // expected-error {{use of invalidated borrow}}
+  return ok + b.fields[0][0]; // expected-error {{use of invalidated dependency}}
 }
 
 struct Reversed {
@@ -131,8 +131,8 @@ struct Reversed {
 char reversed() {
   Reversed a{{}, "abc"};
   a.fields.push_back(a.text);
-  auto b = std::move(a); // expected-note {{borrow invalidated here}}
-  return b.fields[0][0]; // expected-error {{use of invalidated borrow}}
+  auto b = std::move(a); // expected-note {{dependency invalidated here}}
+  return b.fields[0][0]; // expected-error {{use of invalidated dependency}}
 }
 } // namespace app
 #else

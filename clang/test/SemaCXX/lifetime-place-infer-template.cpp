@@ -32,7 +32,7 @@ void result() {
   auto p = copy_loop(a.data(), a.end(), b.data());
   a.reset();
   ++*p;
-  b.reset(); // expected-note {{borrow invalidated here}}
-  ++*p; // expected-error {{use of invalidated borrow}}
+  b.reset(); // expected-note {{dependency invalidated here}}
+  ++*p; // expected-error {{use of invalidated dependency}}
 }
 } // namespace checked

@@ -15,14 +15,14 @@ void f(Var& v, int& x) {
     if constexpr (requires { e.clear(); })
       e.clear();
   });
-  ++x; // expected-note {{borrow must survive the callback for this use}}
+  ++x; // expected-note {{dependency must survive the callback for this use}}
 }
 
 void conflict() {
   Var v;
   auto& w = v.emplace<1>();
   w.push_back(42);
-  f(v, w[0]); // expected-error {{callback may invalidate a borrow used after invocation}}
+  f(v, w[0]); // expected-error {{callback may invalidate a dependency used after invocation}}
 }
 
 void owner_first() {
@@ -61,8 +61,8 @@ void continuation() {
   auto& w = v.emplace<1>();
   w.push_back(42);
   int& x = w[0];
-  before(v, x); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  before(v, x); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 // A possible relocation in just one visitor arm is a caller obligation too.
@@ -71,7 +71,7 @@ void append(Var& v, int& x) {
     if constexpr (requires { e.emplace_back(1); })
       e.emplace_back(1);
   });
-  ++x; // expected-note {{borrow must survive the callback for this use}}
+  ++x; // expected-note {{dependency must survive the callback for this use}}
 }
 
 void append_conflict() {
@@ -79,7 +79,7 @@ void append_conflict() {
   auto& w = v.emplace<1>(1, 42);
   int n = 0;
   append(v, n);
-  append(v, w[0]); // expected-error {{callback may invalidate a borrow used after invocation}}
+  append(v, w[0]); // expected-error {{callback may invalidate a dependency used after invocation}}
 }
 
 void observe(const Var& v) { v.visit([](auto&) {}); }
@@ -102,9 +102,9 @@ void replace() {
   auto& w = v.emplace<1>();
   w.push_back(42);
   int& x = w[0];
-  auto& n = v.emplace<0>(); // expected-note {{borrow invalidated here}}
+  auto& n = v.emplace<0>(); // expected-note {{dependency invalidated here}}
   ++n;
-  ++x; // expected-error {{use of invalidated borrow}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void captured() {
@@ -149,9 +149,9 @@ void delegated_effects() {
   int& x = source[0];
   v.emplace<1>(source, 5);
   ++x;
-  auto& reset = v.emplace<1>(source, x); // expected-note {{borrow invalidated here}}
+  auto& reset = v.emplace<1>(source, x); // expected-note {{dependency invalidated here}}
   ++reset.saved;
-  ++x; // expected-error {{use of invalidated borrow}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 struct [[clang::owns(items, int)]] Unchecked {

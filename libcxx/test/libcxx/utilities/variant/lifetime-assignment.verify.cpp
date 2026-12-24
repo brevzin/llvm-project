@@ -13,19 +13,19 @@ namespace [[clang::lifetime_checked]] app {
 // assignment preserves the active target object, not necessarily its contents.
 void f1(Var& v, int& x) {
   v.emplace<0>();
-  ++x; // expected-note 2 {{borrow must still be valid for this use}}
+  ++x; // expected-note 2 {{dependency must still be valid for this use}}
 }
 void f2(Var& v, int& x) {
   v.emplace<1>();
-  ++x; // expected-note 2 {{borrow must still be valid for this use}}
+  ++x; // expected-note 2 {{dependency must still be valid for this use}}
 }
 void f3(Var& v, int& x) {
   v = 5;
-  ++x; // expected-note {{borrow must still be valid for this use}}
+  ++x; // expected-note {{dependency must still be valid for this use}}
 }
 void f4(Var& v, int& x) {
   v = std::vector<int>();
-  ++x; // expected-note 2 {{borrow must still be valid for this use}}
+  ++x; // expected-note 2 {{dependency must still be valid for this use}}
 }
 
 void independent() {
@@ -83,16 +83,16 @@ void vector_survives() {
   auto& w = v.emplace<1>(1, 42);
   int& old = w[0];
   int x = 0;
-  f4(v, x); // expected-note {{borrow invalidated here}}
+  f4(v, x); // expected-note {{dependency invalidated here}}
   w.push_back(x);
-  ++old; // expected-error {{use of invalidated borrow}}
+  ++old; // expected-error {{use of invalidated dependency}}
 }
 void vector_replaced() {
   Var v;
   auto& w = v.emplace<1>();
   int x = 0;
-  f2(v, x); // expected-note {{borrow invalidated here}}
-  w.push_back(x); // expected-error {{use of invalidated borrow}}
+  f2(v, x); // expected-note {{dependency invalidated here}}
+  w.push_back(x); // expected-error {{use of invalidated dependency}}
 }
 void assign_from_old_element() {
   Var v;
@@ -103,8 +103,8 @@ void returns_self() {
   Var v;
   auto& n = v.emplace<0>();
   auto& same = (v = 5);
-  same.emplace<1>(); // expected-note {{borrow invalidated here}}
-  ++n; // expected-error {{use of invalidated borrow}}
+  same.emplace<1>(); // expected-note {{dependency invalidated here}}
+  ++n; // expected-error {{use of invalidated dependency}}
 }
 void assign_copy(Var& v, const std::vector<int>& w) {
   v = w; // expected-error {{has no verified lifetime contract}}
@@ -113,8 +113,8 @@ void source_loan() {
   Var v;
   std::vector<int> src{1};
   int& x = src[0];
-  v = std::move(src); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  v = std::move(src); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 } // namespace app
 

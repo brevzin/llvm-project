@@ -26,7 +26,7 @@ struct [[clang::lifetime_checked(stores(fields.elements, text.elements))]] Row {
   void wrong(S input) {
     fields.clear();
     fields.push_back(input);
-  } // expected-error {{stored borrow violates the storage invariant}}
+  } // expected-error {{stored dependency violates the storage invariant}}
 };
 
 char move() {
@@ -39,27 +39,27 @@ char move() {
 void copy() {
   Row a;
   a.parse("abc");
-  auto b = a; // expected-error {{stored borrow violates the storage invariant}}
+  auto b = a; // expected-error {{stored dependency violates the storage invariant}}
   (void)b;
 }
 Row return_copy(const Row& r) {
-  return r; // expected-error {{stored borrow violates the storage invariant}}
+  return r; // expected-error {{stored dependency violates the storage invariant}}
 }
 char drop_index() {
   Row a;
   a.parse("abc");
   auto copy = a[0];
   auto& ref = a.slot();
-  a.unindex(); // expected-note {{borrow invalidated here}}
+  a.unindex(); // expected-note {{dependency invalidated here}}
   char good = copy[0];
-  return good + ref[0]; // expected-error {{use of invalidated borrow}}
+  return good + ref[0]; // expected-error {{use of invalidated dependency}}
 }
 char reparse() {
   Row a;
   a.parse("abc");
   auto s = a[0];
-  a.parse("def"); // expected-note {{borrow invalidated here}}
-  return s[0]; // expected-error {{use of invalidated borrow}}
+  a.parse("def"); // expected-note {{dependency invalidated here}}
+  return s[0]; // expected-error {{use of invalidated dependency}}
 }
 void alias() {
   Row a;
@@ -98,16 +98,16 @@ char rebuild() {
 char overwrite() {
   Rebuilt a("abc"), b("def");
   auto old = b.first();
-  b = a; // expected-note {{borrow invalidated here}}
-  return old[0]; // expected-error {{use of invalidated borrow}}
+  b = a; // expected-note {{dependency invalidated here}}
+  return old[0]; // expected-error {{use of invalidated dependency}}
 }
 struct [[clang::lifetime_checked(stores(fields.elements, text.elements))]] Broken {
   Text text;
   Fields fields;
-  Broken(const Broken& b) : text(b.text), fields(b.fields) {} // expected-error {{stored borrow violates the storage invariant}}
+  Broken(const Broken& b) : text(b.text), fields(b.fields) {} // expected-error {{stored dependency violates the storage invariant}}
   void operator=(S s) {
     fields.push_back(s);
-  } // expected-error {{stored borrow violates the storage invariant}}
+  } // expected-error {{stored dependency violates the storage invariant}}
 };
 } // namespace app
 #else

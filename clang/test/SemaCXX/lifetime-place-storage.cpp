@@ -28,17 +28,17 @@ int copied() {
   Views v{a.start(), b.start()};
   auto copy = v;
   v.left = b.start();
-  a.clear(); // expected-note {{borrow invalidated here}}
+  a.clear(); // expected-note {{dependency invalidated here}}
   *v.left = 42;
-  return *copy.left; // expected-error {{use of invalidated borrow}}
+  return *copy.left; // expected-error {{use of invalidated dependency}}
 }
 
 int reference_field() {
   Row a, b;
   Refs refs{*a.start(), *b.start()};
-  b.clear(); // expected-note {{borrow invalidated here}}
+  b.clear(); // expected-note {{dependency invalidated here}}
   refs.left = 1;
-  return refs.right; // expected-error {{use of invalidated borrow}}
+  return refs.right; // expected-error {{use of invalidated dependency}}
 }
 
 int branch(bool c) {
@@ -46,8 +46,8 @@ int branch(bool c) {
   Views v{a.start(), a.start()};
   int *&alias = v.right;
   if (c) alias = b.start();
-  b.clear(); // expected-note {{borrow invalidated here}}
-  return *v.right; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  return *v.right; // expected-error {{use of invalidated dependency}}
 }
 
 int scope() {
@@ -56,50 +56,50 @@ int scope() {
   {
     int y = 1;
     v.left = &y;
-  } // expected-note {{borrow invalidated here}}
-  return *v.left; // expected-error {{use of invalidated borrow}}
+  } // expected-note {{dependency invalidated here}}
+  return *v.left; // expected-error {{use of invalidated dependency}}
 }
 
 int implicit_then(bool c) {
   int x = 0, *p = &x;
-  if (c) int y = 1, *q = (p = &y); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  if (c) int y = 1, *q = (p = &y); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 int implicit_else(bool c) {
   int x = 0, *p = &x;
   if (c) return x;
-  else int y = 1, *q = (p = &y); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  else int y = 1, *q = (p = &y); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 int implicit_while(unsigned n) {
   int x = 0, *p = &x;
-  while (n--) int y = 1, *q = (p = &y); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  while (n--) int y = 1, *q = (p = &y); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 void implicit_for(unsigned n) {
   int x = 0, *p = &x;
-  for (; n--; ++*p) // expected-error {{use of invalidated borrow}}
-    int y = 1, *q = (p = &y); // expected-note {{borrow invalidated here}}
+  for (; n--; ++*p) // expected-error {{use of invalidated dependency}}
+    int y = 1, *q = (p = &y); // expected-note {{dependency invalidated here}}
 }
 
 int outer_kill() {
   Matrix m;
   auto &r = m.row(0);
   auto i = r.start();
-  m.reset(); // expected-note {{borrow invalidated here}}
-  return *i; // expected-error {{use of invalidated borrow}}
+  m.reset(); // expected-note {{dependency invalidated here}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 
 int inner_kill() {
   Matrix m;
   auto &r = m.row(0);
   auto i = r.start();
-  r.clear(); // expected-note {{borrow invalidated here}}
+  r.clear(); // expected-note {{dependency invalidated here}}
   r.start(); // the owner still exists
-  return *i; // expected-error {{use of invalidated borrow}}
+  return *i; // expected-error {{use of invalidated dependency}}
 }
 
 bool selected() {
@@ -116,6 +116,6 @@ bool unrelated() {
 }
 
 void store(Views& dst, int* x) {
-  dst.left = x; // expected-error {{unmodeled write through a borrow slot}}
+  dst.left = x; // expected-error {{unmodeled write through a handle slot}}
 }
 } // namespace app

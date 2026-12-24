@@ -31,7 +31,8 @@
 _LIBCPP_BEGIN_NAMESPACE_STD
 
 template <class _Iter>
-class _LIBCPP_LIFETIME_HANDLE(__is_pointer(_Iter) && __lifetime_position<_Iter>::input) __wrap_iter {
+class _LIBCPP_LIFETIME_HANDLE(__is_pointer(_Iter) && __lifetime_position<_Iter>::input)
+    _LIBCPP_DEPENDS_ON(__elements__) __wrap_iter {
 public:
   typedef typename iterator_traits<_Iter>::value_type value_type;
   typedef typename iterator_traits<_Iter>::difference_type difference_type;
@@ -43,7 +44,7 @@ public:
 #endif
 
 private:
-  _Iter __i_;
+  _LIBCPP_POINTS_INTO(__elements__) _Iter __i_;
 
 public:
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 __wrap_iter() _NOEXCEPT : __i_() {}
@@ -53,7 +54,7 @@ public:
                      _Or<is_same<reference, __iterator_reference<_OtherIter> >,
                          is_same<reference, __make_const_lvalue_ref<__iterator_reference<_OtherIter> > > > >::value,
                 int> = 0>
-  _LIBCPP_LIFETIME_CHECKED(__from__(__origin__(__u)))
+  _LIBCPP_LIFETIME_CHECKED(__from__(__elements__ = __u.__elements__))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 __wrap_iter(const __wrap_iter<_OtherIter>& __u) _NOEXCEPT
       : __i_(__u.__i_) {}
   _LIBCPP_LIFETIME_CHECKED()

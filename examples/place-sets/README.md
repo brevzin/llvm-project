@@ -18,6 +18,25 @@ For the runtime checks and expected diagnostics, run `bash examples/place-sets/c
 It also tests `count`, `uniq -c` and the examples below.
 **The negative cases are compile-only.**
 
+## Which dependency does this operation need?
+
+[dependencies.cpp](dependencies.cpp) is a header-free example. A `Counter`
+depends on two integers. After the temporary limit expires, updating the
+value is still fine. Asking whether the counter is full isn't. The checker
+infers the constructor mapping and the accessor requirements from the two
+pointer fields, with no function annotations.
+
+```sh
+build/bin/clang++ -std=c++26 -flifetime-checking -Rlifetime-contract \
+    -fsyntax-only examples/place-sets/dependencies.cpp
+build/bin/clang++ -std=c++26 -flifetime-checking -DBAD_DEPENDENCY \
+    -fsyntax-only examples/place-sets/dependencies.cpp
+```
+
+The second command should report `use of invalidated dependency 'limit'`.
+For the difference between using a dependency and returning one, see the
+[rehash model](../../ideas/place-sets-rehash.cpp).
+
 ## A new vector object needn't have new storage
 
 [owners.cpp](owners.cpp) compares Peter Dimov's `const&` and by-value
@@ -63,7 +82,7 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -fsyntax-only -D
 only `Part` and the compiler infers two different summaries:
 
 ```text
-split:      stores(result.elements, origin(input))
+split:      stores(result.elements, input.characters)
 split_copy: none
 ```
 
@@ -106,11 +125,11 @@ warnings=(-Wall -Wextra -Wdangling-gsl -Wlifetime-safety-all)
 
 | Deliberately invalid case | Warning flags above | Checked mode |
 |---|---|---|
-| Read a token after clearing the source | silent | invalidated borrow |
-| Read a token backed by a temporary string | silent | invalidated borrow |
-| Return tokens backed by a local string | silent | stored borrow escapes |
-| Use an iterator through a span over a temporary vector | silent | invalidated borrow |
-| Use an iterator through a view of a temporary string | silent | invalidated borrow |
+| Read a token after clearing the source | silent | invalidated dependency |
+| Read a token backed by a temporary string | silent | invalidated dependency |
+| Return tokens backed by a local string | silent | stored dependency escapes |
+| Use an iterator through a span over a temporary vector | silent | invalidated dependency |
+| Use an iterator through a view of a temporary string | silent | invalidated dependency |
 
 These five examples are hand-picked controls, **not** a detection-rate
 benchmark. The checker relies on audited library contracts, checks only a

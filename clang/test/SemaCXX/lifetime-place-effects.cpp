@@ -34,8 +34,8 @@ int stale() {
   Buffer a, b;
   auto p = a.start();
   redirect(p, b.start());
-  b.clear(); // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  b.clear(); // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 template<class I, class F>
@@ -52,22 +52,22 @@ void unrelated() {
 void conflict() {
   Buffer a;
   each(a.start(), a.finish(), [&](int) { // expected-error {{callback may invalidate the protected sequence}}
-    a.clear(); // expected-note {{borrow invalidated here}}
+    a.clear(); // expected-note {{dependency invalidated here}}
   });
 }
 
 int propagated() {
   Buffer a, b;
   auto j = b.start();
-  each(a.start(), a.finish(), [&](int) { b.clear(); }); // expected-note {{borrow invalidated here}}
-  return *j; // expected-error {{use of invalidated borrow}}
+  each(a.start(), a.finish(), [&](int) { b.clear(); }); // expected-note {{dependency invalidated here}}
+  return *j; // expected-error {{use of invalidated dependency}}
 }
 
 template<class F>
 [[clang::lifetime_checked(invokes(f, origin(p)))]]
 void unjustified(int *p, int *q, F f) {
-  f(*p); // expected-note {{borrow invalidated here}}
-  *q = 1; // expected-error {{use of invalidated borrow}}
+  f(*p); // expected-note {{dependency invalidated here}}
+  *q = 1; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::invalidates(v.items)]]
@@ -79,8 +79,8 @@ bool discard(Buffer &v) {
 int short_circuit(bool b) {
   Buffer v;
   auto p = v.start();
-  if (b && discard(v)) {} // expected-note {{borrow invalidated here}}
-  return *p; // expected-error {{use of invalidated borrow}}
+  if (b && discard(v)) {} // expected-note {{dependency invalidated here}}
+  return *p; // expected-error {{use of invalidated dependency}}
 }
 
 void instantiate() {

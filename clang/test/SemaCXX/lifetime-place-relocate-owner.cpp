@@ -28,28 +28,28 @@ namespace [[clang::lifetime_checked]] app {
 void not_all_transferred() {
   Table<Partial> t;
   int &x = t.row().child.backup.front();
-  t.move_rows(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  t.move_rows(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void move() {
   Table<Row> t;
   Row &r = t.row();
   int &x = r.front();
-  t.move_rows(); // expected-note {{borrow invalidated here}}
+  t.move_rows(); // expected-note {{dependency invalidated here}}
   ++x;
-  r.front(); // expected-error {{use of invalidated borrow}}
+  r.front(); // expected-error {{use of invalidated dependency}}
 }
 void copy() {
   Table<Row> t;
   int &x = t.row().front();
-  t.copy_rows(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  t.copy_rows(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 void destroy() {
   Table<Row> t;
   int &x = t.row().front();
   t.move_rows();
-  t.clear(); // expected-note {{borrow invalidated here}}
-  ++x; // expected-error {{use of invalidated borrow}}
+  t.clear(); // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 } // namespace app

@@ -44,17 +44,17 @@ struct [[clang::lifetime_checked(stores(links.items, page.data))]] Index {
     links.clear();
   }
   void stale() {
-    page.reset(); // expected-note {{borrow invalidated here}}
-  } // expected-error {{stored borrow violates the storage invariant}}
+    page.reset(); // expected-note {{dependency invalidated here}}
+  } // expected-error {{stored dependency violates the storage invariant}}
   void escape(Page &other, bool early) {
     links.add(other);
     if (early)
-      return; // expected-error {{stored borrow violates the storage invariant}}
+      return; // expected-error {{stored dependency violates the storage invariant}}
     links.clear();
   }
   void exposes() {
-    page.reset(); // expected-note {{borrow invalidated here}}
-    first(); // expected-error {{stored borrow violates the storage invariant}}
+    page.reset(); // expected-note {{dependency invalidated here}}
+    first(); // expected-error {{stored dependency violates the storage invariant}}
     links.clear();
   }
 };
@@ -64,21 +64,21 @@ Link read(const Index &i) { return i.first(); } // inspect-remark {{from(i.page.
 void copy() {
   Index i;
   i.add();
-  Index j = i; // expected-error {{stored borrow violates the storage invariant}}
+  Index j = i; // expected-error {{stored dependency violates the storage invariant}}
 }
 void unrelated(Index &i, Page &other) {
   i.links.add(other);
-} // expected-error {{stored borrow violates the storage invariant}}
+} // expected-error {{stored dependency violates the storage invariant}}
 void stale() {
   Index i;
   i.add();
   auto x = read(i);
-  i.clear(); // expected-note {{borrow invalidated here}}
-  ++x.get(); // expected-error {{use of invalidated borrow}}
+  i.clear(); // expected-note {{dependency invalidated here}}
+  ++x.get(); // expected-error {{use of invalidated dependency}}
 }
 void tamper(Page &p) {
   Index i;
   i.links.add(p);
-  read(i); // expected-error {{stored borrow violates the storage invariant}}
+  read(i); // expected-error {{stored dependency violates the storage invariant}}
 }
 } // namespace app

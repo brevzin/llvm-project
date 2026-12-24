@@ -43,13 +43,13 @@ void after(C &c, int &x) {
     if constexpr (requires { item.reset(); })
       item.reset();
   });
-  ++x; // expected-note {{borrow must survive the callback for this use}}
+  ++x; // expected-note {{dependency must survive the callback for this use}}
 }
 void forwarded(C &c, int &x) { after(c, x); }
 
 void conflict() {
   C c;
-  forwarded(c, buffer(c).front()); // expected-error {{callback may invalidate a borrow used after invocation}}
+  forwarded(c, buffer(c).front()); // expected-error {{callback may invalidate a dependency used after invocation}}
 }
 void siblings() {
   C c;
@@ -60,17 +60,17 @@ void siblings() {
 void fixed(C &c, int &x) {
   c.dispatch([](auto &item) {
     if constexpr (requires { item.reset(); })
-      item.reset(); // expected-note {{borrow invalidated here}}
+      item.reset(); // expected-note {{dependency invalidated here}}
   });
-  ++x; // expected-error {{use of invalidated borrow}}
+  ++x; // expected-error {{use of invalidated dependency}}
 }
 
 void replacement() {
   Choice<void, int, int> c;
   auto &first = c.select<int, 0>();
-  auto &second = c.select<int, 1>(); // expected-note {{borrow invalidated here}}
+  auto &second = c.select<int, 1>(); // expected-note {{dependency invalidated here}}
   ++second;
-  ++first; // expected-error {{use of invalidated borrow}}
+  ++first; // expected-error {{use of invalidated dependency}}
 }
 
 void wrong_type() {
@@ -105,17 +105,17 @@ using Pair = Product<int, int>;
 [[clang::lifetime_checked]] void separate_indices() {
   Pair p;
   int &a = p.get<0>(), &b = p.get<1>();
-  p.drop_second(); // expected-note {{borrow invalidated here}}
+  p.drop_second(); // expected-note {{dependency invalidated here}}
   ++a;
-  ++b; // expected-error {{use of invalidated borrow}}
+  ++b; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked]] void separate_packs() {
   Pair p;
   int &a = p.get<0>(), &copy = p.copy();
-  p.drop_all(); // expected-note {{borrow invalidated here}}
+  p.drop_all(); // expected-note {{dependency invalidated here}}
   ++copy;
-  ++a; // expected-error {{use of invalidated borrow}}
+  ++a; // expected-error {{use of invalidated dependency}}
 }
 
 [[clang::lifetime_checked]] void bad_index() {

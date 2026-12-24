@@ -10,7 +10,7 @@ struct [[clang::owns(items, int, disjoint)]] Buffer {
 namespace [[clang::lifetime_checked]] app {
 void after(Buffer &b, int &x) { // inspect-remark {{destroys(b.items), survives(x, destroys(b.items))}}
   b.clear();
-  ++x; // expected-note {{borrow must still be valid for this use}}
+  ++x; // expected-note {{dependency must still be valid for this use}}
 }
 void before(Buffer &b, int &x) { // inspect-remark {{destroys(b.items)}}
   ++x;
@@ -28,8 +28,8 @@ void calls() {
 void continuation() {
   Buffer a;
   int &old = a.front();
-  before(a, old); // expected-note {{borrow invalidated here}}
-  ++old; // expected-error {{use of invalidated borrow}}
+  before(a, old); // expected-note {{dependency invalidated here}}
+  ++old; // expected-error {{use of invalidated dependency}}
 }
 
 // No path uses x after the kill, despite the textual order.
@@ -45,7 +45,7 @@ void allowed() {
 // A back edge turns a last use into a use after invalidation.
 void loop(Buffer &b, int &x, int n) {
   while (n--) {
-    ++x; // expected-note {{borrow must still be valid for this use}}
+    ++x; // expected-note {{dependency must still be valid for this use}}
     b.clear();
   }
 }

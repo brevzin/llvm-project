@@ -44,7 +44,7 @@ public:
 #ifdef BAD_INVARIANT
     void append_foreign(std::string_view s) {
         fields.push_back(s);
-    } // expected-error {{stored borrow violates the storage invariant}}
+    } // expected-error {{stored dependency violates the storage invariant}}
 #endif
 };
 
@@ -63,7 +63,7 @@ char stale() {
     Table t;
     t.parse("red,blue");
     auto first = t[0];
-    t.clear(); // expected-note {{borrow invalidated here}}
-    return first[0]; // expected-error {{use of invalidated borrow}}
+    t.clear(); // expected-note {{dependency invalidated here}}
+    return first[0]; // expected-error {{use of invalidated dependency}}
 }
 #endif
