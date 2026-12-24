@@ -109,9 +109,9 @@ public:
   }
 #  endif
 
-  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __from__(__elements__ = this.__elements__, __parent__ = this))
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __returns_from__(__elements__ = this.__elements__, __parent__ = this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator<false> begin() { return __iterator<false>{*this, ranges::begin(__base_)}; }
-  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __from__(__elements__ = this.__elements__, __parent__ = this))
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __returns_from__(__elements__ = this.__elements__, __parent__ = this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator<true> begin() const
     requires range<const _View> && __regular_invocable_with_range_ref<const _Fn&, const _View>
   {
@@ -237,7 +237,7 @@ public:
     return std::invoke(*__parent_->__func_, *__current_);
   }
 
-  _LIBCPP_LIFETIME_TRUSTED(__bound__(this.__elements__), __from__(this))
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this.__elements__), __returns_from__(this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator& operator++() {
     ++__current_;
     return *this;

@@ -8011,8 +8011,6 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
         S.Diag(AL.getLoc(), diag::err_place_set) << "empty lifetime clause";
         break;
       }
-      if (Name == "returns_from")
-        Name = "from";
       Clause = (Name + " ( " + Contract + ") ").str();
       Contract = Clause;
     }

@@ -3,7 +3,7 @@
 // RUN: %clang_cc1 -std=c++26 -fsyntax-only -Rlifetime-contract -verify=expected,inspect -verify-ignore-unexpected=remark %s
 
 struct [[clang::owns(items, int, disjoint)]] Buffer {
-  [[clang::lifetime_checked(trusted, from(this.items))]] int &front();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int &front();
   [[clang::lifetime_checked(trusted, destroys(this.items))]] void clear();
 };
 
@@ -65,14 +65,21 @@ void fresh() {
   refresh(b, b);
 }
 
-int &first(int &x, int &) { return x; } // inspect-remark {{from(x)}}
+int &first(int &x, int &) { return x; } // inspect-remark {{returns_from(x)}}
+int &either(bool c, int &x, int &y) { return c ? x : y; } // inspect-remark {{returns_from(x, y)}}
+[[clang::returns_from(x, y)]]
+int &either_explicit(bool c, int &x, int &y) { return c ? x : y; }
 int &reference(int &x) {
   int y = 0;
   return first(x, y);
 }
+int &either_escape(bool c, int &x) {
+  int y = 0;
+  return either_explicit(c, x, y); // expected-error {{result dependency is not covered}}
+}
 struct Owner {
   Buffer a, b;
-  int &read() { return a.front(); } // inspect-remark {{from(this.a.items)}}
+  int &read() { return a.front(); } // inspect-remark {{returns_from(this.a.items)}}
   void reset() { b.clear(); } // inspect-remark {{destroys(this.b.items)}}
 };
 int sibling(Owner &o) {

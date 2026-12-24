@@ -11,8 +11,8 @@ struct [[clang::owns(data, int, disjoint)]] Page {
 };
 struct [[clang::lifetime_handle]] Link {
   int *p;
-  [[clang::lifetime_checked(trusted, from(p.data))]] Link(Page &p);
-  [[clang::lifetime_checked(trusted, from(origin(this)))]] int &get();
+  [[clang::lifetime_checked(trusted, returns_from(p.data))]] Link(Page &p);
+  [[clang::lifetime_checked(trusted, returns_from(origin(this)))]] int &get();
 };
 struct [[clang::owns(items, Link, disjoint)]] Chain {
   [[clang::lifetime_checked(trusted, empty(this.items))]] Chain();
@@ -20,10 +20,10 @@ struct [[clang::owns(items, Link, disjoint)]] Chain {
   [[clang::lifetime_checked(trusted, transfers(c.items, this.items))]] Chain(Chain &&c);
   template<class T> using Move = T &&;
   template<class... Args>
-  [[clang::lifetime_checked(trusted, appends(this.items, args...),
-                            relocates(this.items, Move), from(this.items))]]
+  [[clang::lifetime_checked(trusted, constructs(this.items, args...),
+                            relocates(this.items, Move), returns_from(this.items))]]
   Link &add(Args &&...args);
-  [[clang::lifetime_checked(trusted, from(this.items))]] const Link &first() const;
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] const Link &first() const;
   [[clang::lifetime_checked(trusted, clears(this.items))]] void clear();
 };
 
@@ -37,7 +37,7 @@ struct [[clang::lifetime_checked(stores(links.unknown, page.data))]] Invalid { /
 struct [[clang::lifetime_checked(stores(links.items, page.data))]] Index {
   Chain links;
   Page page;
-  Link first() const { return links.first(); } // inspect-remark {{inferred lifetime contract for 'first': from(this.page.data)}}
+  Link first() const { return links.first(); } // inspect-remark {{inferred lifetime contract for 'first': returns_from(this.page.data)}}
   void add() { links.add(page); } // inspect-remark {{invalidates(this.links.items), stores(this.links.items, this.page.data)}}
   void clear() {
     page.reset(); // temporarily invalid; restored before returning
@@ -60,7 +60,7 @@ struct [[clang::lifetime_checked(stores(links.items, page.data))]] Index {
 };
 
 namespace [[clang::lifetime_checked]] app {
-Link read(const Index &i) { return i.first(); } // inspect-remark {{from(i.page.data)}}
+Link read(const Index &i) { return i.first(); } // inspect-remark {{returns_from(i.page.data)}}
 void copy() {
   Index i;
   i.add();

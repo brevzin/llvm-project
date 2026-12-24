@@ -4,7 +4,7 @@
 
 struct [[clang::owns(items, int, disjoint)]] Box {
   [[clang::lifetime_checked(trusted)]] Box();
-  [[clang::lifetime_checked(trusted, from(this.items))]] int &item();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int &item();
   [[clang::lifetime_checked(trusted, destroys(this.items))]] void reset();
   [[clang::lifetime_checked(trusted, transfers(src.items, this.items))]] void take(Box &src);
   [[clang::lifetime_checked(trusted, exchanges(src.items, this.items))]] void swap(Box &src);

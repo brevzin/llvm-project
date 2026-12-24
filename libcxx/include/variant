@@ -1264,7 +1264,7 @@ public:
   _LIBCPP_LIFETIME_TRUSTED(__one_of__((__assigns__(this.__alternatives__[_Ip], __arg)),
                                      (__destroys__(__others__(this.__alternatives__[_Ip])),
                                       __constructs__(this.__alternatives__[_Ip], __arg))),
-                           __from__(this))
+                           __returns_from__(this))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 variant&
   operator=(_Arg&& __arg) noexcept(is_nothrow_assignable_v<_Tp&, _Arg> && is_nothrow_constructible_v<_Tp, _Arg>) {
     __impl_.template __assign<_Ip>(std::forward<_Arg>(__arg));
@@ -1278,7 +1278,7 @@ public:
              enable_if_t<is_constructible_v<_Tp, _Args...>, int> = 0>
   _LIBCPP_LIFETIME_TRUSTED(__destroys__(this.__alternatives__...),
                            __constructs__(this.__alternatives__[_Ip], __args...),
-                           __from__(this.__alternatives__[_Ip]))
+                           __returns_from__(this.__alternatives__[_Ip]))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 _Tp& emplace(_Args&&... __args) {
     return __impl_.template __emplace<_Ip>(std::forward<_Args>(__args)...);
   }

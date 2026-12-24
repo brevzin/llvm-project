@@ -54,7 +54,7 @@ public:
                      _Or<is_same<reference, __iterator_reference<_OtherIter> >,
                          is_same<reference, __make_const_lvalue_ref<__iterator_reference<_OtherIter> > > > >::value,
                 int> = 0>
-  _LIBCPP_LIFETIME_CHECKED(__from__(__elements__ = __u.__elements__))
+  _LIBCPP_LIFETIME_CHECKED(__returns_from__(__elements__ = __u.__elements__))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 __wrap_iter(const __wrap_iter<_OtherIter>& __u) _NOEXCEPT
       : __i_(__u.__i_) {}
   _LIBCPP_LIFETIME_CHECKED()
@@ -64,7 +64,7 @@ public:
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 pointer operator->() const _NOEXCEPT {
     return std::__to_address(__i_);
   }
-  _LIBCPP_LIFETIME_CHECKED(__from__(this))
+  _LIBCPP_LIFETIME_CHECKED(__returns_from__(this))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX14 __wrap_iter& operator++() _NOEXCEPT {
     ++__i_;
     return *this;

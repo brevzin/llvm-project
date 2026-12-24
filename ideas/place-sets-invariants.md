@@ -21,7 +21,7 @@ would violate this particular promise.
 
 The important new failure isn't a dangling read. Both objects can be alive
 at the copy. Accepting the wrong copy and later summarizing the getter as
-`from(this.contents.elements)` would let the caller destroy the **actual**
+`returns_from(this.contents.elements)` would let the caller destroy the **actual**
 source without a diagnostic. That is why an invariant needs proof at both
 ends of a call.
 
@@ -83,9 +83,9 @@ whether an old iterator may still be used. Simply treating the map as its
 iterator's parent also fails: the map object survives rehash.
 
 The [compile-only probe](place-sets-rehash.cpp) tries two independently
-invalidatable regions using today's contracts. `from(this.nodes, this.order)`
+invalidatable regions using today's contracts. `returns_from(this.nodes, this.order)`
 rejects using the old cursor, but also rejects using the old reference because
-`from(origin(this))` passes along both possible sources. `from(this.nodes)`
+`returns_from(origin(this))` passes along both possible sources. `returns_from(this.nodes)`
 keeps the reference alive, but also admits the stale cursor. These are
 failures of the proposed contracts, not measurements on `unordered_map`.
 

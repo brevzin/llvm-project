@@ -52,8 +52,7 @@ Row mixed(std::string_view input) {
 }
 char two_sources() {
   auto t = mixed(std::string("external")); // expected-note {{dependency invalidated here}}
-  char good = t.fields[0][0];
-  return good + t.fields[1][0]; // expected-error {{use of invalidated dependency}}
+  return t.fields[1][0]; // expected-error {{use of invalidated dependency}}
 }
 void self_assign() {
   std::vector<char> v{'x'};
@@ -78,7 +77,7 @@ char copy_string() {
   a.fields.push_back("external");
   auto b = a;
   a.text.clear(); // expected-note {{dependency invalidated here}}
-  char good = b.text[0] + b.fields[1][0];
+  char good = b.text[0];
   return good + b.fields[0][0]; // expected-error {{use of invalidated dependency}}
 }
 
@@ -86,7 +85,8 @@ char repair() {
   Table<std::string> a{"abc", {}};
   a.fields.push_back(a.text);
   auto b = a;
-  b.fields[0] = b.text;
+  b.fields.clear();
+  b.fields.push_back(b.text);
   a.text.clear();
   return b.fields[0][0];
 }
@@ -95,22 +95,22 @@ Views clone(const Views& src) { return src; }
 Views relay(const Views& src) { return clone(src); }
 void assign(Views& dst, const Views& src) { dst = src; }
 
-char ordered_copy() {
+char copied_views() {
   std::string a = "a", b = "b";
   Views src{a, b};
   auto dst = relay(src);
   src.clear();
-  b.clear(); // expected-note {{dependency invalidated here}}
   char good = dst[0][0];
+  b.clear(); // expected-note {{dependency invalidated here}}
   return good + dst[1][0]; // expected-error {{use of invalidated dependency}}
 }
-char ordered_assignment() {
+char assigned_views() {
   std::string a = "a", b = "b", c = "c";
   Views dst{c}, src{a, b};
   assign(dst, src);
   c.clear();
-  a.clear(); // expected-note {{dependency invalidated here}}
   char good = dst[1][0];
+  a.clear(); // expected-note {{dependency invalidated here}}
   return good + dst[0][0]; // expected-error {{use of invalidated dependency}}
 }
 void empty_copy() {
@@ -183,8 +183,7 @@ char may_be_inline() {
   a.fields.push_back(a.text);
   a.fields.push_back("external");
   auto b = std::move(a); // expected-note {{dependency invalidated here}}
-  char ok = b.fields[1][0];
-  return ok + b.fields[0][0]; // expected-error {{use of invalidated dependency}}
+  return b.fields[0][0]; // expected-error {{use of invalidated dependency}}
 }
 
 struct Reversed {

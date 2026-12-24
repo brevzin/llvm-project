@@ -5,18 +5,18 @@
 struct [[clang::owns(state, int, disjoint)]] Entry {
   [[clang::lifetime_checked(trusted, destroys(other.state))]] Entry(Entry &other);
   [[clang::lifetime_checked(trusted)]] Entry(const Entry &);
-  [[clang::lifetime_checked(trusted, from(this))]] Entry& operator=(const Entry &);
+  [[clang::lifetime_checked(trusted, returns_from(this))]] Entry& operator=(const Entry &);
 };
 
 // Copying has an effect, but not one that depends on the source's constness.
 struct [[clang::owns(state, int, disjoint)]] Shared {
   [[clang::lifetime_checked(trusted, destroys(other.state))]] Shared(const Shared &other);
-  [[clang::lifetime_checked(trusted, destroys(other.state), from(this))]] Shared& operator=(const Shared &other);
+  [[clang::lifetime_checked(trusted, destroys(other.state), returns_from(this))]] Shared& operator=(const Shared &other);
 };
 struct [[clang::owns(state, int, disjoint)]] Assigned {
   [[clang::lifetime_checked(trusted)]] Assigned(const Assigned &);
-  [[clang::lifetime_checked(trusted, from(this))]] Assigned& operator=(const Assigned &);
-  [[clang::lifetime_checked(trusted, from(this))]] Assigned& operator=(Assigned &);
+  [[clang::lifetime_checked(trusted, returns_from(this))]] Assigned& operator=(const Assigned &);
+  [[clang::lifetime_checked(trusted, returns_from(this))]] Assigned& operator=(Assigned &);
 };
 // An unconstrained constructor is a better match for a mutable source.
 struct Greedy {
@@ -27,7 +27,7 @@ struct Greedy {
 template<class T>
 struct [[clang::owns(data, T, disjoint)]] Batch {
   [[clang::lifetime_checked(trusted, copies(src.data))]] Batch(const Batch &src);
-  [[clang::lifetime_checked(trusted, copies(src.data), from(this))]]
+  [[clang::lifetime_checked(trusted, copies(src.data), returns_from(this))]]
   Batch &operator=(const Batch &src);
 };
 

@@ -3,7 +3,7 @@
 // RUN: %clang_cc1 -std=c++26 -fsyntax-only -Rlifetime-contract -verify=expected,inspect -verify-ignore-unexpected=remark %s
 
 template <class I> [[clang::lifetime_checked(infer)]]
-I copy_loop(I first, I last, I out) { // inspect-remark {{same_sequence(first, last), from(out)}}
+I copy_loop(I first, I last, I out) { // inspect-remark {{same_sequence(first, last), returns_from(out)}}
   for (; first != last; ++first, (void)++out)
     *out = *first;
   return out;
@@ -18,8 +18,8 @@ struct Legacy {
 void unchecked(Legacy a, Legacy b, Legacy c) { copy_loop(a, b, c); }
 
 struct [[clang::lifetime_region(items)]] Buffer {
-  [[clang::lifetime_checked(trusted, from(this.items))]] int *data();
-  [[clang::lifetime_checked(trusted, from(this.items))]] int *end();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int *data();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int *end();
   [[clang::lifetime_checked(trusted, invalidates(this.items))]] void reset();
 };
 namespace [[clang::lifetime_checked]] checked {

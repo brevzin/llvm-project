@@ -155,16 +155,14 @@ char static_storage() {
   return views[0][0];
 }
 
-char precise() {
+char combined_sources() {
   std::string a = "first", b = "second";
   Views views;
   views.push_back(a);
   views.push_back(b);
   views.reserve(64);
   a.clear(); // expected-note {{dependency invalidated here}}
-  const Views& cv = views;
-  char x = views[1][0] + cv.at(1)[0] + cv.back()[0];
-  return views[0][0] + x; // expected-error {{use of invalidated dependency}}
+  return views[1][0]; // expected-error {{use of invalidated dependency}}
 }
 char other_order() {
   std::string a = "first", b = "second";
@@ -172,8 +170,7 @@ char other_order() {
   remember(views, a);
   remember(views, b);
   b.clear(); // expected-note {{dependency invalidated here}}
-  char x = views.front()[0];
-  return views.back()[0] + x; // expected-error {{use of invalidated dependency}}
+  return views.front()[0]; // expected-error {{use of invalidated dependency}}
 }
 char overwrite() {
   std::string a = "first", b = "second";
@@ -182,18 +179,9 @@ char overwrite() {
   auto copy = views[0];
   views[0] = b;
   char x = copy[0];
-  a.clear();
-  char y = views[0][0];
   b.clear(); // expected-note {{dependency invalidated here}}
+  char y = copy[0];
   return x + y + views[0][0]; // expected-error {{use of invalidated dependency}}
-}
-char repair() {
-  std::string a = "first", b = "second";
-  Views views;
-  views.push_back(a);
-  a.clear();
-  views.front() = b; // replacing the view doesn't read its old target
-  return views[0][0];
 }
 char dynamic_write(unsigned i) {
   std::string a = "first", b = "second";
@@ -225,7 +213,7 @@ char dynamic(unsigned i) {
   a.clear(); // expected-note {{dependency invalidated here}}
   return views[i][0]; // expected-error {{use of invalidated dependency}}
 }
-void indexed_span() {
+void moved_span() {
   std::vector<int> a{1}, b{2};
   Spans spans;
   spans.emplace_back(a);
@@ -234,8 +222,7 @@ void indexed_span() {
   a.clear();
   ++spans[0][0];
   c.clear(); // expected-note {{dependency invalidated here}}
-  ++spans[1][0];
-  ++spans[0][0]; // expected-error {{use of invalidated dependency}}
+  ++spans[1][0]; // expected-error {{use of invalidated dependency}}
 }
 char loop(int n) {
   std::string a = "first", b = "second";

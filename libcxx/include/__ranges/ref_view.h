@@ -50,7 +50,7 @@ class _LIBCPP_LIFETIME_HANDLE(true) ref_view : public view_interface<ref_view<_R
 public:
   template <class _Tp>
     requires __different_from<_Tp, ref_view> && convertible_to<_Tp, _Range&> && requires { __fun(std::declval<_Tp>()); }
-  _LIBCPP_LIFETIME_WHEN(__is_same(_Tp, _Range&)) _LIBCPP_LIFETIME_TRUSTED(__from__(__t))
+  _LIBCPP_LIFETIME_WHEN(__is_same(_Tp, _Range&)) _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__t))
   _LIBCPP_HIDE_FROM_ABI constexpr ref_view(_Tp&& __t)
       : __range_(std::addressof(static_cast<_Range&>(std::forward<_Tp>(__t)))) {}
 

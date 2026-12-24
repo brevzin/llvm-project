@@ -6,7 +6,7 @@
 // RUN: FileCheck %s < %t
 
 struct [[clang::lifetime_region(data)]] V {
-  [[clang::lifetime_checked(trusted, from(this.data))]] int *get();
+  [[clang::lifetime_checked(trusted, returns_from(this.data))]] int *get();
   [[clang::lifetime_checked(trusted, invalidates(this.data))]] void clear();
 };
 

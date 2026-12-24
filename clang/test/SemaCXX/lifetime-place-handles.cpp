@@ -12,7 +12,7 @@ struct [[clang::lifetime_handle(__is_integral(T))]] Cursor {
   T *p;
 
   // A reference to a field of the cursor cannot use its pointee's lifetime.
-  [[clang::lifetime_checked(trusted, from(this))]]
+  [[clang::lifetime_checked(trusted, returns_from(this))]]
   int &cursor_field();
 
   [[clang::lifetime_checked]]
@@ -35,11 +35,11 @@ struct [[clang::lifetime_region(tape, __is_integral(T))]] Recorder {
   [[clang::lifetime_checked(trusted)]]
   ~Recorder() { delete[] data; }
 
-  [[clang::lifetime_checked(trusted, from(this.tape))]]
+  [[clang::lifetime_checked(trusted, returns_from(this.tape))]]
   Cursor<T> head() { return {data}; }
 
   [[clang::lifetime_checked(trusted, same_sequence(pos, this.tape),
-                            invalidates(this.tape), from(this.tape))]]
+                            invalidates(this.tape), returns_from(this.tape))]]
   Cursor<T> replace(Cursor<T> pos);
 
   void clear() {} // No contract, regardless of its spelling.
@@ -78,7 +78,7 @@ struct [[clang::lifetime_handle]] Ambiguous {
   }
 };
 
-[[clang::lifetime_checked(invalidates(r.tape), from(r.tape))]]
+[[clang::lifetime_checked(invalidates(r.tape), returns_from(r.tape))]]
 Cursor<long> reset(R &r) {
   return r.replace(r.head());
 }

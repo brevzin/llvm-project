@@ -6,8 +6,8 @@
 // may discard b as a source. The broad contract is always usable.
 struct B;
 [[clang::lifetime_checked(external)]] int &field(B &b, int &x);
-[[clang::lifetime_checked(external, from(x))]] int &pass(B &b, int &x);
-[[clang::lifetime_checked(external, from(b.any, x.any))]] int &forward(B &b, int &x);
+[[clang::lifetime_checked(external, returns_from(x))]] int &pass(B &b, int &x);
+[[clang::lifetime_checked(external, returns_from(b.any, x.any))]] int &forward(B &b, int &x);
 #ifdef COMPLETE
 struct B { int i; };
 int &field(B &b, int &x) { return b.i; }
@@ -71,7 +71,7 @@ int nested_same(Nested &p) { return nested(p) - &p.value.a; }
 
 struct [[clang::owns(items, int)]] Row { int n; };
 struct [[clang::owns(rows, Row)]] Table {
-  [[clang::lifetime_checked(trusted, from(this.rows))]] Row& row(int);
+  [[clang::lifetime_checked(trusted, returns_from(this.rows))]] Row& row(int);
 };
 int same_row(Table &t) {
   Row &r = t.row(0);
@@ -93,7 +93,7 @@ int independent(Pair &p) {
 }
 
 struct [[clang::owns(items, int)]] Buffer {
-  [[clang::lifetime_checked(trusted, from(this.items))]] int *get();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int *get();
   [[clang::lifetime_checked(trusted, destroys(this.items))]] void clear();
 };
 struct Both {

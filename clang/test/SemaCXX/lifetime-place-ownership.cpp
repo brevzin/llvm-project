@@ -65,11 +65,11 @@ void not_an_owner(int &n) {
 
 using Row = Allocation<int>;
 struct [[clang::owns(items, int)]] InlineRow {
-  [[clang::lifetime_checked(trusted, from(this.items))]] int *begin();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int *begin();
 };
 template<class R>
 struct [[clang::owns(rows, R, disjoint)]] Matrix {
-  [[clang::lifetime_checked(trusted, from(this.rows))]] R &row();
+  [[clang::lifetime_checked(trusted, returns_from(this.rows))]] R &row();
   [[clang::lifetime_checked(trusted, invalidates(this.rows))]] void relocate();
   [[clang::lifetime_checked(trusted, destroys(this.rows))]] void clear();
 };

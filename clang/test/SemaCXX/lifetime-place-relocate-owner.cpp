@@ -4,7 +4,7 @@
 struct [[clang::owns(items, int, disjoint)]] Row {
   [[clang::lifetime_checked(trusted, transfers(src.items, this.items))]] Row(Row &&src);
   [[clang::lifetime_checked(trusted)]] Row(const Row &src);
-  [[clang::lifetime_checked(trusted, from(this.items))]] int &front();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int &front();
 };
 
 // Only one of these constructors hands over the old allocation. Both can
@@ -12,7 +12,7 @@ struct [[clang::owns(items, int, disjoint)]] Row {
 template <class T> struct [[clang::owns(rows, T, disjoint)]] Table {
   template <class U> using Move = U &&;
   template <class U> using Copy = const U &;
-  [[clang::lifetime_checked(trusted, from(this.rows))]] T &row();
+  [[clang::lifetime_checked(trusted, returns_from(this.rows))]] T &row();
   [[clang::lifetime_checked(trusted, relocates(this.rows, Move))]] void move_rows();
   [[clang::lifetime_checked(trusted, relocates(this.rows, Copy))]] void copy_rows();
   [[clang::lifetime_checked(trusted, destroys(this.rows))]] void clear();

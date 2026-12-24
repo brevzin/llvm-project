@@ -40,7 +40,7 @@ struct __find {
   template <class _Iter, class _Sent, class _Tp, class _Proj>
   _LIBCPP_LIFETIME_WHEN(__lifetime_position<_Iter>::scalar && __is_same(_Iter, _Sent) &&
                         __is_arithmetic(_Tp) && __is_same(_Proj, identity))
-  _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__first, __last), __from__(__first))
+  _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__first, __last), __returns_from__(__first))
   _LIBCPP_HIDE_FROM_ABI static constexpr _Iter
   __find_unwrap(_Iter __first, _Sent __last, const _Tp& __value, _Proj& __proj) {
     if constexpr (forward_iterator<_Iter>) {

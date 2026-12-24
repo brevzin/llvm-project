@@ -85,7 +85,7 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
 - [checked-table.cpp](checked-table.cpp) puts one storage invariant on the
   class and rebuilds the index in its copy constructor and assignment operator.
   The copies can outlive the original. Try `-Rlifetime-contract`: `operator[]`
-  returns `fields[i]` but infers `from(this.contents.elements)`.
+  returns `fields[i]` but infers `returns_from(this.contents.elements)`.
 
 To see the failing cases, run these separately; all three should fail:
 

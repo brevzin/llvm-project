@@ -198,8 +198,8 @@ void erased(std::function<void()>& fn) {
 // and imports stand in for an upcast mapping which the fork does NOT check.
 namespace slot {
 struct [[clang::owns(base, int), clang::owns(extension, int)]] Interface {
-    [[clang::lifetime_checked(trusted, from(this.base))]] int& base_value();
-    [[clang::lifetime_checked(trusted, from(this.extension))]] int& hidden_value();
+    [[clang::lifetime_checked(trusted, returns_from(this.base))]] int& base_value();
+    [[clang::lifetime_checked(trusted, returns_from(this.extension))]] int& hidden_value();
     // Closed stand-in: the declared bound does not cover unknown overrides.
     [[clang::lifetime_checked(trusted, destroys(this.extension))]] virtual void touch() final {}
 };

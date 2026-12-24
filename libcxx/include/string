@@ -734,7 +734,7 @@ struct __padding<0> {};
 #  define _LIBCPP_STRING_OPERATION                                                                                     \
     _LIBCPP_LIFETIME_WHEN(__is_same(_CharT, char) && __is_same(_Traits, char_traits<char>) &&                         \
                           __is_same(_Allocator, allocator<char>))
-#  define _LIBCPP_STRING_BORROW _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_TRUSTED(__from__(this.__characters__))
+#  define _LIBCPP_STRING_BORROW _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this.__characters__))
 
 template <class _CharT, class _Traits, class _Allocator>
 class _LIBCPP_OWNS(__characters__, _CharT) basic_string {
@@ -1178,7 +1178,7 @@ public:
     return __self_view(typename __self_view::__assume_valid(), data(), size());
   }
 
-  _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_TRUSTED(__copies__(__str.__characters__), __from__(this))
+  _LIBCPP_STRING_OPERATION _LIBCPP_LIFETIME_TRUSTED(__copies__(__str.__characters__), __returns_from__(this))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 basic_string& operator=(const basic_string& __str);
 
   template <class _Tp,
@@ -1192,7 +1192,7 @@ public:
 
 #  ifndef _LIBCPP_CXX03_LANG
   _LIBCPP_STRING_OPERATION
-  _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__characters__, __str.__characters__), __from__(this))
+  _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__characters__, __str.__characters__), __returns_from__(this))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 basic_string&
   operator=(basic_string&& __str) noexcept(__noexcept_move_assign_container<_Allocator, __alloc_traits>::value) {
     __move_assign(__str, integral_constant<bool, __alloc_traits::propagate_on_container_move_assignment::value>());

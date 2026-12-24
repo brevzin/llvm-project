@@ -10,7 +10,7 @@ struct [[clang::owns(items, int...)]] NonPack {}; // pack-error {{pack expansion
 
 struct [[clang::owns(values, int, disjoint)]] Buffer {
   [[clang::lifetime_checked(trusted, destroys(this.values))]] void reset();
-  [[clang::lifetime_checked(trusted, from(this.values))]] int &front();
+  [[clang::lifetime_checked(trusted, returns_from(this.values))]] int &front();
 };
 
 // The dispatch primitive promises to invoke just the active arm. Force
@@ -25,13 +25,13 @@ template <class Tag, class... Ts> struct [[clang::owns(arms, Ts...)]] Choice {
   }
   template <class T, unsigned I>
   [[clang::lifetime_checked(trusted, destroys(this.arms...),
-                            constructs(this.arms[I]), from(this.arms[I]))]]
+                            constructs(this.arms[I]), returns_from(this.arms[I]))]]
   T &select();
 };
 
 using C = Choice<void, Buffer, int>;
-[[clang::lifetime_checked(trusted, from(c.arms[0]))]] Buffer &buffer(C &c);
-[[clang::lifetime_checked(trusted, from(c.arms[1]))]] int &integer(C &c);
+[[clang::lifetime_checked(trusted, returns_from(c.arms[0]))]] Buffer &buffer(C &c);
+[[clang::lifetime_checked(trusted, returns_from(c.arms[1]))]] int &integer(C &c);
 
 template <class F>
 [[clang::lifetime_checked(trusted, invokes_one(fn, c.arms...))]]
@@ -94,9 +94,9 @@ template <class... Ts>
 struct [[clang::owns(items, Ts...), clang::owns(copies, Cell<Ts>..., disjoint)]] Product {
   static_assert((__is_trivially_destructible(Cell<Ts>) && ...));
 
-  template <int I> [[clang::lifetime_checked(trusted, from(this.items[I]))]]
+  template <int I> [[clang::lifetime_checked(trusted, returns_from(this.items[I]))]]
   int &get();
-  [[clang::lifetime_checked(trusted, from(this.copies[0].value))]] int &copy();
+  [[clang::lifetime_checked(trusted, returns_from(this.copies[0].value))]] int &copy();
   [[clang::lifetime_checked(trusted, destroys(this.items[1]))]] void drop_second();
   [[clang::lifetime_checked(trusted, destroys(this.items...))]] void drop_all();
 };

@@ -7,7 +7,7 @@ inline constexpr tag_t tag{};
 
 struct [[clang::depends_on(target)]] Ref {
   [[clang::points_into(target)]] const int *p;
-  [[clang::lifetime_checked(trusted, from(x))]] Ref(const int &x);
+  [[clang::lifetime_checked(trusted, returns_from(x))]] Ref(const int &x);
   [[clang::returns_from(this.target)]] const int &get() const { return *p; }
 };
 
@@ -17,9 +17,9 @@ struct [[clang::owns(items, T, disjoint)]] Bag {
   template<class R>
   [[clang::lifetime_checked(trusted, copies(range))]] Bag(tag_t, R &&range);
 
-  [[clang::lifetime_checked(trusted, from_at(this.items, i))]] T &operator[](unsigned i);
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] T &operator[](unsigned i);
   [[clang::lifetime_checked(trusted, clears(this.items))]] void clear();
-  [[clang::lifetime_checked(trusted, destroys(this.items), from(this.items))]] T &replace();
+  [[clang::lifetime_checked(trusted, destroys(this.items), returns_from(this.items))]] T &replace();
   T *begin();
   const T *begin() const;
 };
@@ -27,7 +27,7 @@ struct [[clang::owns(items, T, disjoint)]] Bag {
 // Three views of the same integers: by reference, by value, and as handles.
 struct [[clang::lifetime_handle]] Window {
   int *p;
-  [[clang::lifetime_checked(trusted, from(b.items))]] Window(Bag<int> &b);
+  [[clang::lifetime_checked(trusted, returns_from(b.items))]] Window(Bag<int> &b);
   [[clang::lifetime_checked]] int *begin() const { return p; }
 };
 struct [[clang::depends_on(items)]] Values {
@@ -35,19 +35,19 @@ struct [[clang::depends_on(items)]] Values {
     [[clang::points_into(items)]] int *p;
     [[clang::lifetime_checked]] int operator*() const { return *p; }
   };
-  [[clang::lifetime_checked(trusted, from(b.items))]] Values(Bag<int> &b);
-  [[clang::lifetime_checked(trusted, from(this.items))]] iterator begin();
+  [[clang::lifetime_checked(trusted, returns_from(b.items))]] Values(Bag<int> &b);
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] iterator begin();
 };
 struct [[clang::depends_on(items)]] Refs {
   struct [[clang::depends_on(items)]] iterator {
-    [[clang::lifetime_checked(trusted, from(this.items))]] Ref operator*() const;
+    [[clang::lifetime_checked(trusted, returns_from(this.items))]] Ref operator*() const;
   };
-  [[clang::lifetime_checked(trusted, from(b.items))]] Refs(Bag<int> &b);
-  [[clang::lifetime_checked(trusted, from(this.items))]] iterator begin();
+  [[clang::lifetime_checked(trusted, returns_from(b.items))]] Refs(Bag<int> &b);
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] iterator begin();
 };
 
 struct [[clang::depends_on(items)]] Unchecked {
-  [[clang::lifetime_checked(trusted, from(b.items))]] Unchecked(Bag<int> &b);
+  [[clang::lifetime_checked(trusted, returns_from(b.items))]] Unchecked(Bag<int> &b);
   int *begin();
 };
 // Reading an element replaces the storage that the next one would be in.
@@ -56,17 +56,17 @@ struct [[clang::lifetime_handle]] Draining {
     Bag<int> *p;
     [[clang::lifetime_checked(effects_of)]] int &operator*() { return p->replace(); }
   };
-  [[clang::lifetime_checked(trusted, from(b))]] Draining(Bag<int> &b);
-  [[clang::lifetime_checked(trusted, from(origin(this)))]] iterator begin();
+  [[clang::lifetime_checked(trusted, returns_from(b))]] Draining(Bag<int> &b);
+  [[clang::lifetime_checked(trusted, returns_from(origin(this)))]] iterator begin();
 };
 
 // Each element refers to a member of the iterator, itself a temporary.
 struct [[clang::depends_on(items)]] Stash {
   struct [[clang::depends_on(items)]] cursor {
-    [[clang::lifetime_checked(trusted, from(target = this))]] Ref operator*() const;
+    [[clang::lifetime_checked(trusted, returns_from(target = this))]] Ref operator*() const;
   };
-  [[clang::lifetime_checked(trusted, from(b.items))]] Stash(Bag<int> &b);
-  [[clang::lifetime_checked(trusted, from(this.items))]] cursor begin();
+  [[clang::lifetime_checked(trusted, returns_from(b.items))]] Stash(Bag<int> &b);
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] cursor begin();
 };
 
 // Projections run when an element is read, on whatever the range yields.
@@ -78,7 +78,7 @@ struct [[clang::depends_on(items)]] Mapped {
     F *f;
     int *p;
   };
-  [[clang::lifetime_checked(trusted, bound(this), from(items = this.items, parent = this))]] iterator begin();
+  [[clang::lifetime_checked(trusted, bound(this), returns_from(items = this.items, parent = this))]] iterator begin();
 };
 template<class F>
 [[clang::lifetime_checked(trusted, maps(b, f))]] Mapped<F> map(Bag<int> &b, F &&f);
@@ -86,7 +86,7 @@ template<class F>
 // A handle can instead refer to the owner. Its elements belong to that owner.
 struct [[clang::lifetime_handle]] Whole {
   Bag<int> *p;
-  [[clang::lifetime_checked(trusted, from(b))]] Whole(Bag<int> &b);
+  [[clang::lifetime_checked(trusted, returns_from(b))]] Whole(Bag<int> &b);
 };
 template<class F>
 [[clang::lifetime_checked(trusted, maps(w, f))]] Mapped<F> map(Whole w, F &&f);
@@ -214,8 +214,8 @@ void projected_effect(Bag<int> &b, Bag<int> &other) {
 
 // A different descriptor type is converted from each entry's own source.
 struct [[clang::depends_on(target)]] Other {
-  [[clang::lifetime_checked(trusted, from(origin(r)))]] Other(const Ref &r);
-  [[clang::lifetime_checked(trusted, from(this.target))]] const int &get() const;
+  [[clang::lifetime_checked(trusted, returns_from(origin(r)))]] Other(const Ref &r);
+  [[clang::lifetime_checked(trusted, returns_from(this.target))]] const int &get() const;
 };
 int converted(bool some) {
   Bag<int> a;

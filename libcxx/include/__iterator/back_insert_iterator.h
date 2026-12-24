@@ -44,7 +44,7 @@ public:
   typedef void reference;
   typedef _Container container_type;
 
-  _LIBCPP_LIFETIME_TRUSTED(__from__(__x))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__x))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 explicit back_insert_iterator(_Container& __x)
       : container(std::addressof(__x)) {}
   _LIBCPP_LIFETIME_CHECKED(__effects_of__)
@@ -61,11 +61,11 @@ public:
     return *this;
   }
 #endif // _LIBCPP_CXX03_LANG
-  _LIBCPP_LIFETIME_CHECKED(__from__(this))
+  _LIBCPP_LIFETIME_CHECKED(__returns_from__(this))
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 back_insert_iterator& operator*() {
     return *this;
   }
-  _LIBCPP_LIFETIME_CHECKED(__from__(this))
+  _LIBCPP_LIFETIME_CHECKED(__returns_from__(this))
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 back_insert_iterator& operator++() { return *this; }
   _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 back_insert_iterator operator++(int) { return *this; }
 

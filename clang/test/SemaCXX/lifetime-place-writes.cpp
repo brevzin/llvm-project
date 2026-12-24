@@ -3,15 +3,15 @@
 // RUN: %clang_cc1 -std=c++26 -fsyntax-only -Rlifetime-contract -verify=expected,inspect -verify-ignore-unexpected=remark %s
 
 struct [[clang::owns(data, int, disjoint)]] Buffer {
-  [[clang::lifetime_checked(trusted, from(this.data))]] int *start();
-  [[clang::lifetime_checked(trusted, from(this.data))]] int *finish();
+  [[clang::lifetime_checked(trusted, returns_from(this.data))]] int *start();
+  [[clang::lifetime_checked(trusted, returns_from(this.data))]] int *finish();
   [[clang::lifetime_checked(trusted, invalidates(this.data))]] void add(const int &x);
 };
 
 struct [[clang::lifetime_handle]] Sink {
   Buffer *p;
-  [[clang::lifetime_checked(trusted, from(b))]] Sink(Buffer &b);
-  [[clang::lifetime_checked(from(this))]] Sink &operator*() { return *this; }
+  [[clang::lifetime_checked(trusted, returns_from(b))]] Sink(Buffer &b);
+  [[clang::lifetime_checked(returns_from(this))]] Sink &operator*() { return *this; }
   [[clang::lifetime_checked(effects_of)]] Sink &operator=(const int &x) {
     p->add(x);
     return *this;
@@ -19,7 +19,7 @@ struct [[clang::lifetime_handle]] Sink {
 };
 
 // The assignment, not scatter, determines the output effect.
-[[clang::lifetime_checked(trusted, same_sequence(i, end), writes(s, i), from(origin(s)))]]
+[[clang::lifetime_checked(trusted, same_sequence(i, end), writes(s, i), returns_from(origin(s)))]]
 Sink scatter(Sink s, int *i, int *end);
 
 namespace [[clang::lifetime_checked]] app {

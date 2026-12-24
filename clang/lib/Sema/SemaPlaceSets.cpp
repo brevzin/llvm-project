@@ -412,12 +412,11 @@ struct Path {
 // For a visible specialization, append the closure's reference captures to
 // its formal inputs. The *places* filling those inputs vary from call to call.
 // A selected descriptor's payload is an implicit input, not storage owned
-// by the descriptor. No index denotes the union of all possible elements.
+// A symbolic read of stored handles from an incoming collection. All denotes a
+// whole-container copy snapshot (which may be empty).
 struct StoredRead {
   Path Collection;
-  std::optional<unsigned> Index;
-  static constexpr unsigned Last = ~0u;
-  static constexpr unsigned All = Last - 1;
+  bool All = false;
 };
 
 struct Inference {
@@ -472,8 +471,6 @@ struct Effects {
   struct Store {
     Path Target;
     SmallVector<Path, 2> Sources;
-    bool Append;
-    bool Whole = false;
   };
   SmallVector<Store, 0> Stores;
   SmallVector<Path, 2> Kills;
@@ -517,7 +514,6 @@ struct Contract : Effects {
     unsigned Output, Input;
   };
   std::optional<Write> Writes;
-  enum Position { Any, First, Last, Argument } Index = Any;
   const LifetimeOwnsAttr *InitiallyEmpty = nullptr;
   struct Copy {
     const LifetimeOwnsAttr *Region;
@@ -525,7 +521,6 @@ struct Contract : Effects {
     enum { Elements, List, Range } From;
   };
   std::optional<Copy> Copies;
-  bool Appends = false;
   std::optional<unsigned> BoundPart;
   enum Adapter { None, Observe, Map, Yield, Partial, Compose } Adapt = None;
   unsigned Callable = 0;
@@ -857,7 +852,7 @@ struct Contract : Effects {
       if (!take(")"))
         return false;
       if (!Ctor) {
-        if (!take(",") || !take("from") || !take("(") || !take("this") ||
+        if (!take(",") || !take("returns_from") || !take("(") || !take("this") ||
             !take(")"))
           return false;
         From.push_back({0});
@@ -939,28 +934,6 @@ struct Contract : Effects {
       C.Callable = Callback.Param;
       return F->getParamDecl(C.Base.Param)->getType()->isLValueReferenceType();
     }
-    // A pure element accessor can also name the target of a trivial view
-    // assignment. It must not carry other effects or preconditions.
-    if (Trusted && take("from_at")) {
-      Path P;
-      if (!Offset || !take("(") || word() != "this" || !path(P) ||
-          P.Projections.size() != 1 || !typedRegion(P.Projections) ||
-          !P.Any.isNull() || !take(","))
-        return false;
-      StringRef Selector = word();
-      if (F->getNumParams() == 1 &&
-          F->getParamDecl(0)->getType()->isIntegerType() &&
-          Selector == Source->getParamDecl(0)->getName())
-        Index = Argument;
-      else if (!F->getNumParams() && regionName(Selector) == "first")
-        Index = First;
-      else if (!F->getNumParams() && regionName(Selector) == "last")
-        Index = Last;
-      else
-        return false;
-      From.push_back(P);
-      return take(Selector) && take(")") && Text.empty();
-    }
     auto operation = [&](Effects &Arm, StringRef Op) {
       if (Arm.Storage)
         return false;
@@ -991,12 +964,7 @@ struct Contract : Effects {
         Move.Source.Destroys = Move.Target.Destroys = true;
         return true;
       }
-      if (Op == "constructs" || Op == "appends" || Op == "assigns") {
-        if (Op == "appends") {
-          if (&Arm != this || !Offset)
-            return false;
-          Appends = true;
-        }
+      if (Op == "constructs" || Op == "assigns") {
         Path P;
         if (!Trusted || Relocated || Arm.Construct || Arm.Assign ||
             (!Offset && !isa<CXXConstructorDecl>(F)) || word() != "this" ||
@@ -1116,7 +1084,7 @@ struct Contract : Effects {
           Path Source;
           if (!Views || !take(",") || !path(Source))
             return false;
-          Stores.push_back({Sink, {Source}, false});
+          Stores.push_back({Sink, {Source}});
         } else {
           if (Views)
             Clears.push_back(Sink);
@@ -1155,7 +1123,7 @@ struct Contract : Effects {
             return false;
           Uses.push_back(P);
         } while (take(","));
-      } else if (Op == "from") {
+      } else if (Op == "returns_from") {
         QualType Out = outputType(F);
         auto Names = dependencies(Out);
         do {
@@ -1274,7 +1242,6 @@ struct Contract : Effects {
                           [I](const Path &P) { return P.ResultPart == I; }))
           return false;
     return Text.empty() && (!ForwardPack || Construct) &&
-           (!Appends || Relocated) &&
            (!Construct || !storedHandle(Construct->getElement()) ||
             Relocated) &&
            (Outcomes.empty() ||
@@ -1513,91 +1480,34 @@ struct Value {
 using Slot =
     std::pair<const VarDecl *,
               llvm::PointerUnion<const FieldDecl *, const LifetimeOwnsAttr *>>;
-// Keep an exact sequence of newly appended loans while all paths agree on
-// its length. An unknown entry prefix is different from unknown ordering:
-// the former contains loans we haven't seen, the latter can use their union.
+// Track the union of stored handle dependencies in an owned region.
 struct Contents {
-  static constexpr unsigned Limit = 16;
   bool UnknownPrefix = true;
-  bool Indexed = true;
-  // A single symbolic input represents the entire ordered collection.
-  // Only an unchanged copy can restore the caller's positional precision.
-  bool Whole = false;
   // An invariant gives a known *source* for the entire incoming prefix,
   // not an empty prefix. Reading it must not infer a clear or a writeback.
   enum { None, Unchanged, MayRemain } Entry = None;
-  std::vector<Value> Items;
+  Value Payload;
   // A read can be the first mention of a pre-existing loan. Keep earlier
   // potential kills with the unknown prefix, including across back edges.
   SmallVector<Path, 0> PriorKills;
 
   bool operator==(const Contents &C) const {
-    return UnknownPrefix == C.UnknownPrefix && Indexed == C.Indexed &&
-           Whole == C.Whole && Entry == C.Entry && Items == C.Items &&
-           PriorKills == C.PriorKills;
+    return UnknownPrefix == C.UnknownPrefix && Entry == C.Entry &&
+           Payload == C.Payload && PriorKills == C.PriorKills;
   }
-  Value all() const {
-    Value Result;
-    for (const auto &Item : Items)
-      Result.merge(Item);
-    return Result;
-  }
-  void forgetOrder() {
-    Whole = false;
-    if (Indexed) {
-      Items = {all()};
-      Indexed = false;
-    }
-  }
-  void add(const Value &V, bool Append) {
+  void add(const Value &V) {
     if (Entry == Unchanged)
       Entry = MayRemain;
-    if (Append && Indexed && Items.size() < Limit) {
-      Items.push_back(V);
-      return;
-    }
-    forgetOrder();
-    Items.front().merge(V);
+    Payload.merge(V);
   }
   void merge(const Contents &Other) {
-    bool SameCopy = Whole && Other.Whole &&
-                    Items.front().Sources == Other.Items.front().Sources;
     for (const auto &P : Other.PriorKills)
       if (!llvm::is_contained(PriorKills, P))
         PriorKills.push_back(P);
-    if (Indexed && Other.Indexed && UnknownPrefix == Other.UnknownPrefix &&
-        Items.size() == Other.Items.size()) {
-      for (unsigned I = 0; I < Items.size(); ++I)
-        Items[I].merge(Other.Items[I]);
-    } else {
-      UnknownPrefix |= Other.UnknownPrefix;
-      forgetOrder();
-      Items.front().merge(Other.all());
-    }
-    Whole = SameCopy;
+    UnknownPrefix |= Other.UnknownPrefix;
+    Payload.merge(Other.Payload);
     if (Entry != Other.Entry)
       Entry = MayRemain;
-  }
-  static std::optional<unsigned>
-  selector(Contract::Position Index, const CallExpr *Call, ASTContext &Ctx) {
-    if (Index == Contract::First)
-      return 0;
-    if (Index == Contract::Last)
-      return StoredRead::Last;
-    if (Index == Contract::Argument && Call && Call->getNumArgs()) {
-      auto I =
-          Call->getArg(Call->getNumArgs() - 1)->getIntegerConstantExpr(Ctx);
-      if (I && I->getLimitedValue() < Limit)
-        return I->getLimitedValue();
-    }
-    return std::nullopt;
-  }
-  std::optional<unsigned> position(std::optional<unsigned> Index) const {
-    if (!Indexed || !Index || Items.empty())
-      return std::nullopt;
-    if (*Index == StoredRead::Last)
-      return Items.size() - 1;
-    return *Index < Items.size() ? Index : std::nullopt;
   }
 };
 
@@ -1624,8 +1534,7 @@ struct State {
         visit(Part);
     }
     for (auto &[Key, Data] : Collections)
-      for (auto &Item : Data.Items)
-        visit(Item);
+      visit(Data.Payload);
   }
 };
 static void join(State &Into, const State &Other);
@@ -1931,7 +1840,7 @@ class Checker {
     return true;
   }
   // May-alias is enough to invalidate, but not enough to justify a contract.
-  // In particular, from(v) must not conceal a dependency on v.elements.
+  // In particular, returns_from(v) must not conceal a dependency on v.elements.
   bool covered(Place P, ArrayRef<Path> Allowed, bool NeedsDestroy = false,
                unsigned ResultPart = 0) const {
     for (const Path &X : Allowed) {
@@ -1991,8 +1900,7 @@ class Checker {
                  ArrayRef<QualType> Refs, ArrayRef<Value> Forwarded,
                  SourceLocation Loc);
   Contents *contents(const Value &Storage, SourceLocation Loc);
-  Value readStored(const Value &Storage, std::optional<unsigned> Index,
-                   SourceLocation Loc);
+  Value readStored(const Value &Storage, bool All, SourceLocation Loc);
   Value makeHandle(QualType T, const Value *Site, ArrayRef<QualType> Refs,
                    ArrayRef<Value> Args, SourceLocation Loc);
   Contents snapshot(const Value &Storage, const Contents &Data,
@@ -2494,16 +2402,7 @@ void Checker::reportContract() const {
   };
   auto read = [&](const StoredRead &R) {
     plain(R.Collection);
-    OS << '[';
-    if (!R.Index)
-      OS << '*';
-    else if (*R.Index == StoredRead::Last)
-      OS << "last";
-    else if (*R.Index == StoredRead::All)
-      OS << "all";
-    else
-      OS << *R.Index;
-    OS << ']';
+    OS << (R.All ? "[all]" : "[*]");
   };
   auto path = [&](const Path &P) {
     unsigned Base = Function->getNumParams() + hasReceiver(Function) +
@@ -2607,10 +2506,18 @@ void Checker::reportContract() const {
            });
   };
   if (Whole())
-    clause("from", Path{Spec.From.front().Param});
-  else
-    for (const Path &P : Spec.From)
-      clause("from", P);
+    clause("returns_from", Path{Spec.From.front().Param});
+  else if (!Spec.From.empty()) {
+    if (!Text.empty())
+      OS << ", ";
+    OS << "returns_from(";
+    for (unsigned I = 0; I < Spec.From.size(); ++I) {
+      if (I)
+        OS << ", ";
+      path(Spec.From[I]);
+    }
+    OS << ')';
+  }
   S.Diag(Function->getLocation(), diag::remark_place_set_contract)
       << Function << (Text.empty() ? "none" : Text);
 }
@@ -2852,7 +2759,7 @@ Value Checker::eval(const Expr *E, const Value *Init) {
       if (Failed || V.Sources.empty())
         return unsupported(Element);
       V.Anchors.clear();
-      Memory.Collections.at(Key).add(V, true);
+      Memory.Collections.at(Key).add(V);
     }
     return Value(Place{nullptr, M});
   }
@@ -3290,7 +3197,7 @@ void Checker::trackContents(CollectionRoot Root, QualType T,
       Spec.Infer->Invariants.emplace_back(Sink.Target, *Sink.RequiredSource);
       auto &Data = Memory.Collections.at(Sink.Key);
       Data.UnknownPrefix = false;
-      Data.add(bind(*Sink.RequiredSource, Inputs), false);
+      Data.add(bind(*Sink.RequiredSource, Inputs));
       Data.Entry = Contents::Unchanged;
     }
     return;
@@ -3320,7 +3227,8 @@ void Checker::checkInvariant(const Value &Storage, const Value &Source,
     error(Loc, "cannot establish storage invariant");
     return;
   }
-  for (const auto &Item : Data->Items) {
+  if (!Data->Payload.Sources.empty() || Data->Payload.Dead.isValid()) {
+    const Value &Item = Data->Payload;
     if (Item.Dead.isValid() || Item.Sources != Source.Sources ||
         !Item.Anchors.empty() || Item.Pinned) {
       error(Loc, "stored dependency violates the storage invariant");
@@ -3355,7 +3263,8 @@ void Checker::checkStores(SourceLocation Loc, bool Returning) {
       error(Loc, "entry contents may survive the declared clear");
       return;
     }
-    for (const auto &Item : Data.Items) {
+    if (!Data.Payload.Sources.empty() || Data.Payload.Dead.isValid()) {
+      const Value &Item = Data.Payload;
       if (Item.Pinned) {
         error(Loc, "cannot store a parent-dependent handle across calls");
         return;
@@ -3392,14 +3301,9 @@ void Checker::finishStores(SourceLocation Loc) {
     if (!Data.UnknownPrefix && Data.Entry == Contents::None &&
         Sink.Target.Param != Path::Result)
       Spec.Clears.push_back(Sink.Target);
-    for (const auto &Item : Data.Items) {
-      if (Item.Sources.empty())
-        continue;
-      // Two sink parameters could alias; the per-sink order would not
-      // reconstruct the order in which writes reached their common owner.
-      Contract::Store Effect{
-          Sink.Target, {}, Data.Indexed && Sinks.size() == 1, Data.Whole};
-      for (const auto &P : Item.Sources) {
+    if (!Data.Payload.Sources.empty()) {
+      Contract::Store Effect{Sink.Target, {}};
+      for (const auto &P : Data.Payload.Sources) {
         if (P.sameRoot(Place{}))
           Effect.Sources.push_back({Path::Result, false, P.Path});
         else
@@ -3433,20 +3337,16 @@ Contents *Checker::contents(const Value &Storage, SourceLocation Loc) {
 
 // Resolve the payload, not the address of the descriptor. A visible helper
 // reading an untouched input can defer this lookup to each of its callers.
-Value Checker::readStored(const Value &Storage, std::optional<unsigned> Index,
-                          SourceLocation Loc) {
+Value Checker::readStored(const Value &Storage, bool All, SourceLocation Loc) {
   auto *Data = contents(Storage, Loc);
   if (!Data)
     return {};
   Value Loan;
   if (!Data->UnknownPrefix) {
-    if (auto I = Data->position(Index))
-      Loan = Data->Items[*I];
-    else
-      Loan = Data->all();
+    Loan = Data->Payload;
   } else {
     const Place &P = Storage.Sources.front();
-    if (!Spec.Infer || !P.external() || !Data->Items.empty()) {
+    if (!Spec.Infer || !P.external() || !Data->Payload.Sources.empty()) {
       error(Loc, "cannot read unknown incoming element dependencies");
       return {};
     }
@@ -3454,14 +3354,14 @@ Value Checker::readStored(const Value &Storage, std::optional<unsigned> Index,
     auto &Reads = Spec.Infer->Reads;
     unsigned I = 0;
     while (I < Reads.size() &&
-           !(Reads[I].Collection == Collection && Reads[I].Index == Index))
+           !(Reads[I].Collection == Collection && Reads[I].All == All))
       ++I;
     Place Payload;
     Payload.Incoming = true;
     Payload.StoredInput = I + 1;
-    Payload.Any = !Index.has_value() || Index == StoredRead::All;
+    Payload.Any = true;
     if (I == Reads.size()) {
-      Reads.push_back({Collection, Index});
+      Reads.push_back({Collection, All});
       Inputs.emplace_back(Payload);
     }
     for (const auto &K : Data->PriorKills) {
@@ -3536,12 +3436,11 @@ Contents Checker::snapshot(const Value &Storage, const Contents &Data,
                            SourceLocation Loc) {
   if (Data.UnknownPrefix) {
     Contents Result{false};
-    Result.add(readStored(Storage, StoredRead::All, Loc), false);
-    Result.Whole = true;
+    Result.add(readStored(Storage, true, Loc));
     return Result;
   }
-  for (const auto &Item : Data.Items)
-    use(Item, Loc);
+  if (!Data.Payload.Sources.empty() || Data.Payload.Dead.isValid())
+    use(Data.Payload, Loc);
   Contents Result = Data;
   Result.Entry = Contents::None;
   return Result;
@@ -3738,7 +3637,7 @@ void Checker::copyRange(const Contract::Copy &Copy, const FunctionDecl *F,
   }
   if (Owned && storedHandle(From)) {
     auto *Data = contents(Slots.at(Position), Loc);
-    if (!Data || (!Data->UnknownPrefix && Data->Items.empty()))
+    if (!Data || (!Data->UnknownPrefix && Data->Payload.Sources.empty()))
       return; // An empty source constructs nothing.
   }
   Value Site(Place{nullptr, Read});
@@ -3757,7 +3656,7 @@ void Checker::copyRange(const Contract::Copy &Copy, const FunctionDecl *F,
     if (!Owned)
       Element = eval(Read, &Site);
     else if (storedHandle(From))
-      Element = readStored(Element, std::nullopt, Loc);
+      Element = readStored(Element, false, Loc);
     if (Failed)
       return;
     if (Before != Mutations) {
@@ -3796,7 +3695,7 @@ void Checker::copyRange(const Contract::Copy &Copy, const FunctionDecl *F,
         return;
       }
       if (auto *To = contents(Target, Loc))
-        To->add(Item, false);
+        To->add(Item);
     } else if (!T->isArithmeticType() || !From->isArithmeticType())
       construct(Copy.Region, Base, Ref, Element, Loc);
     // The iterator is still needed to advance.
@@ -3909,13 +3808,24 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
   return (T->isArithmeticType() || T->isVoidType()) && C.From.empty();
 }
 
-// Writing a descriptor does not read its old (possibly stale) target. A
-// dynamic index may overwrite any entry, so no old dependency can be dropped.
+static bool isPureElementAccessor(const Contract &C) {
+  return C.Trusted && C.From.size() == 1 && C.Kills.empty() &&
+         C.Separate.empty() && C.Same.empty() && !C.Construct && !C.Assign &&
+         !C.Relocated && !C.Copies && C.Clears.empty() && C.Stores.empty() &&
+         C.Outcomes.empty() && !C.Writes && !C.Invoke && !C.Rebind &&
+         !C.InitiallyEmpty && !C.Adapt && C.Uses.empty() &&
+         C.From.front().Param == 0 && !C.From.front().Origin &&
+         C.From.front().Projections.size() == 1 &&
+         typedRegion(C.From.front().Projections) && C.From.front().Any.isNull();
+}
+
+// Writing a descriptor does not read its old (possibly stale) target, and
+// merges the new dependency into the collection's stored set.
 Value Checker::replaceElement(const CallExpr *E, ArrayRef<Value> Args,
                               Value Replacement) {
   const auto *F = E->getDirectCallee();
   Contract C;
-  if (!trustedContract(F, C) || C.Index == Contract::Any ||
+  if (!trustedContract(F, C) || !isPureElementAccessor(C) ||
       cast<CXXMethodDecl>(F)->isVirtual() ||
       Args.size() != F->getNumParams() + 1 || Replacement.Sources.empty())
     return unsupported(E);
@@ -3924,15 +3834,11 @@ Value Checker::replaceElement(const CallExpr *E, ArrayRef<Value> Args,
   if (!Data)
     return {};
   const Place &Location = Storage.Sources.front();
-  if (Location.external() || Data->UnknownPrefix || Data->Items.empty())
+  if (Location.external() || Data->UnknownPrefix ||
+      (Data->Payload.Sources.empty() && !Data->Payload.Dead.isValid()))
     return unsupported(E);
   Replacement.Anchors.clear();
-  Data->Whole = false;
-  if (auto I = Data->position(Contents::selector(C.Index, E, S.Context)))
-    Data->Items[*I] = Replacement;
-  else
-    for (auto &Item : Data->Items)
-      Item.merge(Replacement);
+  Data->add(Replacement);
   ++Mutations;
   // Saved slot references are snapshots. Do not keep using their old
   // origins after a write; detached copies and element loans are unaffected.
@@ -4067,18 +3973,6 @@ void Checker::applyEffects(const Effects &E, const FunctionDecl *F,
     if (K.Sources.empty()) {
       error(Loc, "cannot establish invalidation target");
       return;
-    }
-    // An opaque invalidation might change the length (e.g. a conditional
-    // clear). Only a definite append preserves known positions. A definite
-    // clear resets the collection after applying the kills.
-    if (auto *A = typedRegion(P.Projections);
-        A && storedHandle(A->getElement()) &&
-        !llvm::any_of(E.Stores, [&](const auto &Store) {
-          return Store.Append && Store.Target.Param == P.Param &&
-                 Store.Target.Projections == P.Projections;
-        })) {
-      if (auto *Data = contents(K, Loc))
-        Data->forgetOrder();
     }
     kill(K, P, Loc, E.Construct || E.Assign ? Forwarded : ArrayRef<Value>());
     if (Failed)
@@ -4352,7 +4246,7 @@ Value Checker::readProjected(const Value &Range, QualType Element,
     Input.Sources = Range.Sources;
     // A stored descriptor lends its own dependency, not that of its slot.
     if (storedHandle(From) && Lent && storedHandle(Lent->getElement())) {
-      Input = readStored(Input, std::nullopt, Loc);
+      Input = readStored(Input, false, Loc);
       Input.Anchors.append(Range.Sources.begin(), Range.Sources.end());
     }
   }
@@ -4611,7 +4505,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   std::map<unsigned, Contents> Snapshots;
   auto emptySnapshot = [&](unsigned I) {
     auto It = Snapshots.find(I);
-    return It != Snapshots.end() && It->second.Items.empty();
+    return It != Snapshots.end() && It->second.Payload.Sources.empty();
   };
   if (C.Infer) {
     for (const auto &[Target, Source] : C.Infer->Invariants) {
@@ -4632,15 +4526,15 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       Actuals.append(Env.begin(), Env.end());
       for (const auto &R : C.Infer->Reads) {
         Value Storage = bind(R.Collection, Args);
-        if (R.Index == StoredRead::All) {
+        if (R.All) {
           auto *Data = contents(Storage, Loc);
           if (!Data)
             return {};
           auto &Copy = Snapshots[Actuals.size()];
           Copy = snapshot(Storage, *Data, Loc);
-          Actuals.push_back(Copy.all());
+          Actuals.push_back(Copy.Payload);
         } else
-          Actuals.push_back(readStored(Storage, R.Index, Loc));
+          Actuals.push_back(readStored(Storage, false, Loc));
         if (Failed)
           return {};
       }
@@ -4706,7 +4600,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     if (Failed)
       return {};
     if (auto *Data = contents(Storage, Loc))
-      Data->add(Inserted, C.Appends);
+      Data->add(Inserted);
   } else if (C.Outcomes.empty()) {
     applyEffects(C, F, Args, Loc, Init);
     if (C.Relocated && !Failed)
@@ -4748,32 +4642,21 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     auto *Data = contents(Storage, Loc);
     if (!Data)
       return {};
-    if (Store.Whole && !Data->UnknownPrefix && Data->Items.empty()) {
-      // If a different output has already written this same destination,
-      // merge instead of overwriting its possible dependencies.
-      auto I = Snapshots.find(Store.Sources.front().Param);
-      if (I == Snapshots.end()) {
-        error(Loc, "cannot establish copied element dependencies");
+    Value Loan;
+    for (const auto &From : Store.Sources) {
+      if (emptySnapshot(From.Param))
+        continue;
+      Value V = From.Param == Path::Result ? Init->project(From.Projections)
+                                           : bind(From, Args);
+      if (V.Sources.empty()) {
+        error(Loc, "cannot establish stored dependency");
         return {};
       }
-      *Data = I->second;
-    } else {
-      Value Loan;
-      for (const auto &From : Store.Sources) {
-        if (emptySnapshot(From.Param))
-          continue;
-        Value V = From.Param == Path::Result ? Init->project(From.Projections)
-                                             : bind(From, Args);
-        if (V.Sources.empty()) {
-          error(Loc, "cannot establish stored dependency");
-          return {};
-        }
-        Loan.merge(V);
-      }
-      if (!Loan.empty()) {
-        Loan.Anchors.clear();
-        Data->add(Loan, Store.Append);
-      }
+      Loan.merge(V);
+    }
+    if (!Loan.empty()) {
+      Loan.Anchors.clear();
+      Data->add(Loan);
     }
     if (!ToResult)
       ++Mutations;
@@ -4828,11 +4711,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     // the descriptor's anchor from the (possibly typed) payload region.
     if (!C.Infer && F->getReturnType()->isReferenceType() &&
         storedHandle(F->getReturnType()) && typedRegion(P.Projections)) {
-      Value Loan =
-          C.Construct
-              ? Inserted
-              : readStored(V, Contents::selector(C.Index, Call, S.Context),
-                           Loc);
+      Value Loan = C.Construct ? Inserted : readStored(V, false, Loc);
       if (C.Construct)
         use(Loan, Loc);
       Loan.Anchors.append(V.Sources.begin(), V.Sources.end());
@@ -5253,7 +5132,7 @@ void Checker::declare(const VarDecl *D) {
   if (T->isReferenceType() && handle(T)) {
     Slot Target = D->hasInit() ? slot(D->getInit()) : Slot{};
     if (!Target.first && D->hasInit()) {
-      // Check the call before using the from(this) guarantee above. A
+      // Check the call before using the returns_from(this) guarantee above. A
       // reference bound to ++i must follow later assignments to i.
       const Expr *Init = D->getInit()->IgnoreParenImpCasts();
       if (auto *Clean = dyn_cast<ExprWithCleanups>(Init))

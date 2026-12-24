@@ -2,7 +2,7 @@
 // RUN: %clang_cc1 -std=c++26 -fsyntax-only -verify %s
 
 struct [[clang::owns(elements, int, disjoint)]] Buffer {
-  [[clang::lifetime_checked(trusted, from(this.elements))]] int &front();
+  [[clang::lifetime_checked(trusted, returns_from(this.elements))]] int &front();
   [[clang::lifetime_checked(trusted, destroys(this.elements))]] void clear();
 };
 

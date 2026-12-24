@@ -227,7 +227,7 @@ __find(_SegmentedIterator __first, _SegmentedIterator __last, const _Tp& __value
 // public API
 template <class _InputIterator, class _Tp>
 _LIBCPP_LIFETIME_WHEN(__lifetime_position<_InputIterator>::scalar && __is_arithmetic(_Tp))
-_LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__first, __last), __from__(__first))
+_LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__first, __last), __returns_from__(__first))
 [[__nodiscard__]] inline _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 _InputIterator
 find(_InputIterator __first, _InputIterator __last, const _Tp& __value) {
   __identity __proj;

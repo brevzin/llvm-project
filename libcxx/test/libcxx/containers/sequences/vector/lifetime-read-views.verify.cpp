@@ -44,14 +44,13 @@ char read_late() {
   s.clear(); // expected-note {{dependency invalidated here}}
   return initial(v); // expected-error {{use of invalidated dependency}}
 }
-char precise() {
+char combined() {
   std::string a = "one", b = "two";
   Views v;
   v.push_back(a);
   v.push_back(b);
   a.clear(); // expected-note {{dependency invalidated here}}
-  char c = second(v)[0] + last(v)[0];
-  return relay(v)[0] + c; // expected-error {{use of invalidated dependency}}
+  return second(v)[0]; // expected-error {{use of invalidated dependency}}
 }
 char dynamic(unsigned i) {
   std::string a = "one", b = "two";

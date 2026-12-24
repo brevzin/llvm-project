@@ -323,7 +323,7 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI basic_string_view& operator=(const basic_string_view&) _NOEXCEPT = default;
 
-  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(__s)))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__origin__(__s)))
   _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI basic_string_view(const _CharT* __s, size_type __len) _NOEXCEPT
       _LIBCPP_DIAGNOSE_NULLPTR_IF(__len != 0 && __s == nullptr, " if len is not zero")
       : __data_(__s), __size_(__len) {
@@ -357,12 +357,12 @@ public:
              (!requires(remove_cvref_t<_Range>& __d) { __d.operator std::basic_string_view<_CharT, _Traits>(); }))
   _LIBCPP_LIFETIME_WHEN(__is_same(remove_cvref_t<_Range>,
                                   ranges::subrange<const_iterator, const_iterator, ranges::subrange_kind::sized>))
-  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(__r)))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__origin__(__r)))
   constexpr explicit _LIBCPP_HIDE_FROM_ABI basic_string_view(_Range&& __r)
       : __data_(ranges::data(__r)), __size_(ranges::size(__r)) {}
 #  endif // _LIBCPP_STD_VER >= 23
 
-  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(__s)))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__origin__(__s)))
   _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI basic_string_view(const _CharT* _LIBCPP_DIAGNOSE_NULLPTR __s)
       : __data_(__s), __size_(std::__char_traits_length_checked<_Traits>(__s)) {}
 
@@ -371,10 +371,10 @@ public:
 #  endif
 
   // [string.view.iterators], iterators
-  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__origin__(this)))
   [[__nodiscard__]] _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI const_iterator begin() const _NOEXCEPT { return cbegin(); }
 
-  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__origin__(this)))
   [[__nodiscard__]] _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI const_iterator end() const _NOEXCEPT { return cend(); }
 
   [[__nodiscard__]] _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI const_iterator cbegin() const _NOEXCEPT {
@@ -424,7 +424,7 @@ public:
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR bool empty() const _NOEXCEPT { return __size_ == 0; }
 
   // [string.view.access], element access
-  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__origin__(this)))
   [[__nodiscard__]] _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI const_reference
   operator[](size_type __pos) const _NOEXCEPT {
     return _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(__pos < size(), "string_view[] index out of bounds"), __data_[__pos];
@@ -442,7 +442,7 @@ public:
     return _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(!empty(), "string_view::back(): string is empty"), __data_[__size_ - 1];
   }
 
-  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__origin__(this)))
   [[__nodiscard__]] _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI const_pointer data() const _NOEXCEPT { return __data_; }
 
   // [string.view.modifiers], modifiers:
@@ -478,7 +478,7 @@ public:
     return __rlen;
   }
 
-  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(this)))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__origin__(this)))
   [[__nodiscard__]] _LIBCPP_CONSTEXPR _LIBCPP_HIDE_FROM_ABI basic_string_view
   substr(size_type __pos = 0, size_type __n = npos) const {
     // Use the `__assume_valid` form of the constructor to avoid an unnecessary check. Any substring of a view is a

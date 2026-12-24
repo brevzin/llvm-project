@@ -80,16 +80,16 @@ public:
     [[clang::lifetime_checked(trusted, copies(range))]]
     vector(std::from_range_t, R&& range);
 
-    [[clang::lifetime_checked(trusted, copies(src.elements), from(this))]]
+    [[clang::lifetime_checked(trusted, copies(src.elements), returns_from(this))]]
     vector& operator=(const vector& src);
 
-    [[clang::lifetime_checked(trusted, copies(init), from(this))]]
+    [[clang::lifetime_checked(trusted, copies(init), returns_from(this))]]
     vector& operator=(std::initializer_list<T> init);
 
     [[clang::lifetime_checked(trusted, transfers(src.elements, this.elements))]]
     vector(vector&& src) noexcept;
 
-    [[clang::lifetime_checked(trusted, transfers(src.elements, this.elements), from(this))]]
+    [[clang::lifetime_checked(trusted, transfers(src.elements, this.elements), returns_from(this))]]
     vector& operator=(vector&& src) noexcept;
 
     [[clang::lifetime_checked(trusted)]]
@@ -116,17 +116,17 @@ public:
     [[clang::lifetime_checked]]
     bool empty() const { return first == last; }
 
-    [[clang::lifetime_checked(trusted, from_at(this.elements, i))]]
+    [[clang::lifetime_checked(trusted, returns_from(this.elements))]]
     T& operator[](size_type i);
-    [[clang::lifetime_checked(trusted, from_at(this.elements, i))]]
+    [[clang::lifetime_checked(trusted, returns_from(this.elements))]]
     const T& operator[](size_type i) const;
-    [[clang::lifetime_checked(trusted, from_at(this.elements, first))]]
+    [[clang::lifetime_checked(trusted, returns_from(this.elements))]]
     T& front();
-    [[clang::lifetime_checked(trusted, from_at(this.elements, first))]]
+    [[clang::lifetime_checked(trusted, returns_from(this.elements))]]
     const T& front() const;
-    [[clang::lifetime_checked(trusted, from_at(this.elements, last))]]
+    [[clang::lifetime_checked(trusted, returns_from(this.elements))]]
     T& back();
-    [[clang::lifetime_checked(trusted, from_at(this.elements, last))]]
+    [[clang::lifetime_checked(trusted, returns_from(this.elements))]]
     const T& back() const;
 
     [[clang::lifetime_checked(trusted, clears(this.elements))]]
@@ -137,9 +137,9 @@ public:
 
     template<class... Args>
     [[clang::lifetime_checked(trusted,
-        appends(this.elements, args...),
+        constructs(this.elements, args...),
         relocates(this.elements, relocation_source),
-        from(this.elements))]]
+        returns_from(this.elements))]]
     T& emplace_back(Args&&... args);
 
     [[clang::lifetime_checked(effects_of)]]

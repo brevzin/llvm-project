@@ -2,7 +2,7 @@
 // RUN: %clang_cc1 -std=c++26 -fsyntax-only -verify %s
 
 struct [[clang::owns(items, int, disjoint)]] Buffer {
-  [[clang::lifetime_checked(trusted, from(this.items))]] int &front();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int &front();
   [[clang::lifetime_checked(trusted, destroys(this.items))]] void clear();
 };
 
@@ -11,7 +11,7 @@ struct [[clang::owns(items, int, disjoint)]] Buffer {
 template <class T> struct [[clang::owns(value, T)]] Slot {
   template <class... Args>
   [[clang::lifetime_checked(trusted, destroys(this.value),
-                            constructs(this.value, args...), from(this.value))]]
+                            constructs(this.value, args...), returns_from(this.value))]]
   T &put(Args &&...args);
 };
 
@@ -52,7 +52,7 @@ struct ClearHeap {
   [[clang::lifetime_checked(trusted, invalidates(h.slots))]] ClearHeap(Heap &h);
 };
 struct [[clang::lifetime_region(slots)]] Heap {
-  [[clang::lifetime_checked(trusted, from(this.slots))]] Slot<ClearHeap> &slot();
+  [[clang::lifetime_checked(trusted, returns_from(this.slots))]] Slot<ClearHeap> &slot();
 };
 
 namespace [[clang::lifetime_checked]] app {

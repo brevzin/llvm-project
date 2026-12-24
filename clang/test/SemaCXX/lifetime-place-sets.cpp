@@ -6,14 +6,14 @@
 #endif
 
 struct [[clang::lifetime_region(elements)]] V {
-  [[clang::lifetime_checked(trusted, from(v.elements))]]
+  [[clang::lifetime_checked(trusted, returns_from(v.elements))]]
   int *begin(this V &v);
-  [[clang::lifetime_checked(trusted, from(v.elements))]]
+  [[clang::lifetime_checked(trusted, returns_from(v.elements))]]
   int *end(this V &v);
   [[clang::lifetime_checked(trusted, invalidates(v.elements))]]
   void clear(this V &v);
   [[clang::lifetime_checked(trusted, same_sequence(i, v.elements),
-                            invalidates(v.elements), from(v.elements))]]
+                            invalidates(v.elements), returns_from(v.elements))]]
   int *erase(this V &v, int *i);
 };
 
@@ -74,12 +74,12 @@ void wrong(V &a, V &b) {
   b.clear(); // expected-error {{invalidation is not covered}}
 }
 
-[[clang::lifetime_checked(from(x))]]
+[[clang::lifetime_checked(returns_from(x))]]
 int &wrong_source(int &x, int &y) {
   return y; // expected-error {{result dependency is not covered}}
 }
 
-[[clang::lifetime_checked(from(x, y))]]
+[[clang::lifetime_checked(returns_from(x, y))]]
 int const &choose(bool c, int const &x, int const &y) { return c ? x : y; }
 
 [[clang::lifetime_checked]]
@@ -205,9 +205,9 @@ int hidden_retarget() {
 }
 
 struct [[clang::lifetime_region(keys), clang::lifetime_region(values)]] Table {
-  [[clang::lifetime_checked(trusted, from(t.keys))]]
+  [[clang::lifetime_checked(trusted, returns_from(t.keys))]]
   int const &key(this Table const &t);
-  [[clang::lifetime_checked(trusted, from(t.values))]]
+  [[clang::lifetime_checked(trusted, returns_from(t.values))]]
   int const &value(this Table const &t);
   [[clang::lifetime_checked(trusted, invalidates(t.values))]]
   void refresh(this Table const &t);
@@ -248,12 +248,12 @@ void hidden_call() {
   int x __attribute__((cleanup(cleanup))) = 0; // expected-error {{unsupported storage}}
 }
 
-[[clang::lifetime_checked(from(y))]]
+[[clang::lifetime_checked(returns_from(y))]]
 int &bad_conditional(bool c, int &x, int &y) {
   return c ? (x = 1) : y; // expected-error {{result dependency is not covered}}
 }
 
-[[clang::lifetime_checked(from(v))]]
+[[clang::lifetime_checked(returns_from(v))]]
 int *wrong_domain(V &v) {
   return v.begin(); // expected-error {{result dependency is not covered}}
 }

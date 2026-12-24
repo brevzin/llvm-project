@@ -6,10 +6,10 @@ struct [[clang::owns(items, int, disjoint)]] Box {
   [[clang::lifetime_checked(trusted, transfers(src.items, this.items))]] Box(Box &&src);
   [[clang::lifetime_checked(trusted, transfers(src.items, this.items))]] void take(Box &src);
   [[clang::lifetime_checked(trusted, exchanges(other.items, this.items))]] void swap(Box &other);
-  [[clang::lifetime_checked(trusted, from(this.items))]] int &item();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int &item();
   [[clang::lifetime_checked(trusted, destroys(this.items))]] void reset();
 };
-[[clang::lifetime_checked(trusted, from(b))]] Box &&move(Box &b);
+[[clang::lifetime_checked(trusted, returns_from(b))]] Box &&move(Box &b);
 
 struct [[clang::owns(items, int)]] Inline {
   [[clang::lifetime_checked(trusted, transfers(src.items, this.items))]] void take(Inline &src);

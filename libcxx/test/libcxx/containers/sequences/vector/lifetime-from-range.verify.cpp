@@ -21,7 +21,7 @@ struct [[clang::owns(payload, int, disjoint)]] Element {
   [[clang::lifetime_checked(trusted)]] Element();
   [[clang::lifetime_checked(trusted, destroys(x.payload))]] Element(Element& x);
   [[clang::lifetime_checked(trusted)]] Element(const Element&);
-  [[clang::lifetime_checked(trusted, from(this.payload))]] int& read();
+  [[clang::lifetime_checked(trusted, returns_from(this.payload))]] int& read();
 };
 struct Unchecked {
   Unchecked(int);
@@ -90,15 +90,15 @@ Views escape() {
   return Views(std::from_range, words); // expected-error {{stored dependency escapes its source}}
 }
 
-// Copy the descriptors, along with what is known about each one.
+// Copy the descriptors, along with their stored dependencies.
 Views copy(const Views& v) { return Views(std::from_range, v); }
 char descriptors() {
   std::string a = "a", b = "b";
   Views v{a, b};
   auto w = copy(v);
   v.clear();
-  b.clear(); // expected-note {{dependency invalidated here}}
   char c = w[0][0];
+  b.clear(); // expected-note {{dependency invalidated here}}
   return c + w[1][0]; // expected-error {{use of invalidated dependency}}
 }
 char stale_descriptor() {

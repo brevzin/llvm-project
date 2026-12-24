@@ -25,18 +25,18 @@ struct [[clang::depends_on(nodes, order), clang::sequence(order)]] Cursor {
 };
 
 struct [[clang::owns(nodes, int, disjoint), clang::owns(order, int, disjoint)]] Map {
-  [[clang::lifetime_checked(trusted, from(order = this.order, nodes = this.nodes))]] Cursor begin();
+  [[clang::lifetime_checked(trusted, returns_from(order = this.order, nodes = this.nodes))]] Cursor begin();
   [[clang::lifetime_checked(trusted, invalidates(this.order))]] void rehash();
   [[clang::lifetime_checked(trusted, destroys(this.order, this.nodes))]] void clear();
 };
 
 struct [[clang::depends_on(data)]] View {
-  [[clang::lifetime_checked(trusted, from(x))]] View(int &x);
-  [[clang::lifetime_checked(trusted, from(nodes = this.data, order = this))]] Cursor begin();
+  [[clang::lifetime_checked(trusted, returns_from(x))]] View(int &x);
+  [[clang::lifetime_checked(trusted, returns_from(nodes = this.data, order = this))]] Cursor begin();
 };
 
 // Same data, different traversals, or vice versa.
-[[clang::lifetime_checked(trusted, from(nodes = data.nodes, order = links.order))]]
+[[clang::lifetime_checked(trusted, returns_from(nodes = data.nodes, order = links.order))]]
 Cursor mix(Map &data, Map &links);
 
 namespace [[clang::lifetime_checked]] app {
@@ -44,7 +44,7 @@ struct [[clang::depends_on(a, b)]] Pair {
   [[clang::points_into(b)]] int *right;
   [[clang::points_into(a)]] int *left;
   Pair(int &x, int &y) : right(&y), left(&x) {}
-  int &get() const { return *left; } // inspect-remark {{uses(this.a), from(this.a)}}
+  int &get() const { return *left; } // inspect-remark {{uses(this.a), returns_from(this.a)}}
 };
 int &live(int &x) {
   int y = 0;
@@ -61,11 +61,11 @@ template<class I>
 [[clang::same_sequence(first, last), clang::returns_from(first)]]
 I select(I first, I last) { return first; }
 
-Cursor relay(Cursor i) { return i; } // inspect-remark {{inferred lifetime contract for 'relay': from(i)}}
-Cursor generic(Cursor i, Cursor j) { return select(i, j); } // inspect-remark {{same_sequence(i, j), from(i)}}
-int &peek(const Cursor &i) { return i.peek(); } // inspect-remark {{uses(i.nodes), from(i.nodes)}}
+Cursor relay(Cursor i) { return i; } // inspect-remark {{inferred lifetime contract for 'relay': returns_from(i)}}
+Cursor generic(Cursor i, Cursor j) { return select(i, j); } // inspect-remark {{same_sequence(i, j), returns_from(i)}}
+int &peek(const Cursor &i) { return i.peek(); } // inspect-remark {{uses(i.nodes), returns_from(i.nodes)}}
 
-Cursor from_view(View &v) { return v.begin(); } // inspect-remark {{from(nodes = v.data), from(order = v)}}
+Cursor from_view(View &v) { return v.begin(); } // inspect-remark {{returns_from(nodes = v.data, order = v)}}
 void parent(int &x) {
   View v(x);
   auto i = v.begin();

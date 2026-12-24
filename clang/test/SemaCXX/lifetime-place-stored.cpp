@@ -9,8 +9,8 @@ struct [[clang::owns(values, int, disjoint)]] Source {
 };
 struct [[clang::lifetime_handle]] View {
   int *p;
-  [[clang::lifetime_checked(trusted, from(s.values))]] View(Source &s);
-  [[clang::lifetime_checked(trusted, from(origin(this)))]] int &get();
+  [[clang::lifetime_checked(trusted, returns_from(s.values))]] View(Source &s);
+  [[clang::lifetime_checked(trusted, returns_from(origin(this)))]] int &get();
 };
 struct [[clang::owns(entries, View, disjoint)]] List {
   [[clang::lifetime_checked(trusted, empty(this.entries))]] List();
@@ -18,18 +18,18 @@ struct [[clang::owns(entries, View, disjoint)]] List {
   [[clang::lifetime_checked(trusted, transfers(src.entries, this.entries))]] List(List &&src);
   template <class T> using Move = T &&;
   template <class... Args>
-  [[clang::lifetime_checked(trusted, appends(this.entries, args...),
-                            relocates(this.entries, Move), from(this.entries))]]
+  [[clang::lifetime_checked(trusted, constructs(this.entries, args...),
+                            relocates(this.entries, Move), returns_from(this.entries))]]
   View &append(Args &&...args);
-  [[clang::lifetime_checked(trusted, from(this.entries))]] View &read();
-  [[clang::lifetime_checked(trusted, from_at(this.entries, i))]] View &at(unsigned i);
+  [[clang::lifetime_checked(trusted, returns_from(this.entries))]] View &read();
+  [[clang::lifetime_checked(trusted, returns_from(this.entries))]] View &at(unsigned i);
   [[clang::lifetime_checked(trusted, clears(this.entries))]] void clear();
 };
 
 struct Bundle { List left, right; };
 struct Index { Source data; List links; };
 template<class T>
-[[clang::lifetime_checked(trusted, from(t))]] T&& take(T& t);
+[[clang::lifetime_checked(trusted, returns_from(t))]] T&& take(T& t);
 
 namespace [[clang::lifetime_checked]] app {
 Index create() { // inspect-remark {{stores(result.links.entries, result.data.values)}}
@@ -55,8 +55,8 @@ void snapshot() {
   x.append(b);
   List y = clone(x);
   x.clear();
-  a.reset(); // expected-note {{dependency invalidated here}}
   ++y.at(1).get();
+  a.reset(); // expected-note {{dependency invalidated here}}
   ++y.at(0).get(); // expected-error {{use of invalidated dependency}}
 }
 void copy_bundle() {
@@ -161,43 +161,21 @@ void not_always(List &out, bool c) {
   if (c) out.clear();
 } // expected-error {{entry contents may survive the declared clear}}
 
-void indexed() {
+void combined_sources() {
   Source a, b;
   List list;
   list.append(a);
   list.append(b);
   a.reset(); // expected-note {{dependency invalidated here}}
-  ++list.at(1).get();
-  ++list.at(0).get(); // expected-error {{use of invalidated dependency}}
+  ++list.at(1).get(); // expected-error {{use of invalidated dependency}}
 }
 void via_helpers() {
   Source a, b;
   List list;
   remember(list, a);
   reordered(b, list);
-  a.reset();
-  ++list.at(1).get();
-}
-void same_length(bool flag) {
-  Source a, b;
-  List list;
-  if (flag)
-    list.append(a);
-  else
-    list.append(b);
-  list.append(b);
   a.reset(); // expected-note {{dependency invalidated here}}
-  ++list.at(1).get();
-  ++list.at(0).get(); // expected-error {{use of invalidated dependency}}
-}
-void different_lengths(bool flag) {
-  Source a, b;
-  List list;
-  if (flag)
-    list.append(a);
-  list.append(b);
-  a.reset(); // expected-note {{dependency invalidated here}}
-  ++list.at(0).get(); // expected-error {{use of invalidated dependency}}
+  ++list.at(1).get(); // expected-error {{use of invalidated dependency}}
 }
 void replaced_descriptor() {
   Source a, b;
@@ -209,8 +187,8 @@ void replaced_descriptor() {
   ++list.at(0).get();
   ++slot.get(); // expected-error {{use of invalidated dependency}}
 }
-View first(List &list) { return list.at(0); } // inspect-remark {{reads(list.entries[0]), from(origin(list.entries[0]))}}
-View &first_ref(List &list) { return list.at(0); } // inspect-remark {{slot(list.entries), from(origin(list.entries[0]))}}
+View first(List &list) { return list.at(0); } // inspect-remark {{reads(list.entries[*]), returns_from(origin(list.entries[*]))}}
+View &first_ref(List &list) { return list.at(0); } // inspect-remark {{slot(list.entries), returns_from(origin(list.entries[*]))}}
 void slots(List &list) {
   auto copy = first(list);
   auto &slot = first_ref(list);

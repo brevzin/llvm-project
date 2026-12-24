@@ -8,7 +8,7 @@ struct [[clang::owns(entries, T, disjoint)]] Table {
 
   template <class... Args>
   [[clang::lifetime_checked(trusted, constructs(this.entries, args...),
-                            relocates(this.entries, source), from(this.entries))]]
+                            relocates(this.entries, source), returns_from(this.entries))]]
   T &append(Args &&...args);
 };
 

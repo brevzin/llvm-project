@@ -4,20 +4,20 @@
 // build/bin/clang -cc1 -std=c++26 -flifetime-checking -verify -fsyntax-only ideas/place-sets-rehash.cpp
 
 struct [[clang::lifetime_handle]] Cursor {
-    [[clang::lifetime_checked(trusted, from(origin(this)))]] int& read();
-    [[clang::lifetime_checked(trusted, from(this))]] Cursor& next();
+    [[clang::lifetime_checked(trusted, returns_from(origin(this)))]] int& read();
+    [[clang::lifetime_checked(trusted, returns_from(this))]] Cursor& next();
 };
 
 struct [[clang::depends_on(nodes, order), clang::sequence(order)]] Position {
-    [[clang::lifetime_checked(trusted, from(this.nodes))]] int& read();
-    [[clang::lifetime_checked(trusted, from(this))]] Position& next();
+    [[clang::lifetime_checked(trusted, returns_from(this.nodes))]] int& read();
+    [[clang::lifetime_checked(trusted, returns_from(this))]] Position& next();
 };
 
 struct [[clang::owns(nodes, int, disjoint), clang::owns(order, int, disjoint)]] Chain {
-    [[clang::lifetime_checked(trusted, from(nodes = this.nodes, order = this.order))]]
+    [[clang::lifetime_checked(trusted, returns_from(nodes = this.nodes, order = this.order))]]
     Position begin();
-    [[clang::lifetime_checked(trusted, from(this.nodes, this.order))]] Cursor both();
-    [[clang::lifetime_checked(trusted, from(this.nodes))]] Cursor nodes_only();
+    [[clang::lifetime_checked(trusted, returns_from(this.nodes, this.order))]] Cursor both();
+    [[clang::lifetime_checked(trusted, returns_from(this.nodes))]] Cursor nodes_only();
     [[clang::lifetime_checked(trusted, invalidates(this.order))]] void reorder();
 };
 

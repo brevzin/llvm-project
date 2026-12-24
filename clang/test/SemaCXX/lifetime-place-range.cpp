@@ -7,8 +7,8 @@ struct [[clang::owns(items, int, disjoint)]] Buffer {
 };
 struct [[clang::lifetime_handle]] Window {
   int *p;
-  [[clang::lifetime_checked(trusted, from(b.items))]] Window(const Buffer &b);
-  [[clang::lifetime_checked(trusted, from(origin(this)))]] int *begin() const;
+  [[clang::lifetime_checked(trusted, returns_from(b.items))]] Window(const Buffer &b);
+  [[clang::lifetime_checked(trusted, returns_from(origin(this)))]] int *begin() const;
 };
 struct Start {
   template <class R> [[clang::lifetime_checked(infer)]]
@@ -17,7 +17,7 @@ struct Start {
 inline constexpr Start start{};
 
 namespace [[clang::lifetime_checked]] app {
-int *lookup(Window view) { return start(view); } // inspect-remark {{from(origin(view))}}
+int *lookup(Window view) { return start(view); } // inspect-remark {{returns_from(origin(view))}}
 int live() {
   Buffer b;
   auto p = start(Window{b});

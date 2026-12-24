@@ -15,14 +15,14 @@ struct [[clang::owns(payload, int, disjoint)]] Element {
   [[clang::lifetime_checked(trusted)]] Element();
   [[clang::lifetime_checked(trusted, destroys(x.payload))]] Element(Element& x);
   [[clang::lifetime_checked(trusted)]] Element(const Element&);
-  [[clang::lifetime_checked(trusted, from(this))]] Element& operator=(const Element&);
-  [[clang::lifetime_checked(trusted, from(this.payload))]] int& read();
+  [[clang::lifetime_checked(trusted, returns_from(this))]] Element& operator=(const Element&);
+  [[clang::lifetime_checked(trusted, returns_from(this.payload))]] int& read();
 };
 
 struct [[clang::owns(payload, int, disjoint)]] Shared {
   [[clang::lifetime_checked(trusted)]] Shared();
   [[clang::lifetime_checked(trusted, destroys(x.payload))]] Shared(const Shared& x);
-  [[clang::lifetime_checked(trusted, from(this.payload))]] int& read();
+  [[clang::lifetime_checked(trusted, returns_from(this.payload))]] int& read();
 };
 
 struct Unknown {
@@ -32,10 +32,10 @@ struct Unknown {
 struct [[clang::owns(payload, int, disjoint)]] Assigned {
   [[clang::lifetime_checked(trusted)]] Assigned();
   [[clang::lifetime_checked(trusted)]] Assigned(const Assigned&);
-  [[clang::lifetime_checked(trusted, destroys(src.payload), from(this))]]
+  [[clang::lifetime_checked(trusted, destroys(src.payload), returns_from(this))]]
   Assigned& operator=(Assigned& src);
-  [[clang::lifetime_checked(trusted, from(this))]] Assigned& operator=(const Assigned&);
-  [[clang::lifetime_checked(trusted, from(this.payload))]] int& read();
+  [[clang::lifetime_checked(trusted, returns_from(this))]] Assigned& operator=(const Assigned&);
+  [[clang::lifetime_checked(trusted, returns_from(this.payload))]] int& read();
 };
 struct UncheckedAssignment {
   UncheckedAssignment& operator=(const UncheckedAssignment&);
@@ -64,8 +64,8 @@ char views() {
   Views v{a, b, "literal"};
   auto w = v;
   v.clear();
-  a.clear(); // expected-note {{dependency invalidated here}}
   char good = w[1][0] + w[2][0];
+  a.clear(); // expected-note {{dependency invalidated here}}
   return good + w[0][0]; // expected-error {{use of invalidated dependency}}
 }
 Views make(const std::string& s) { return {s, "literal"}; }
@@ -147,16 +147,16 @@ char assigned_views() {
   Views src{a, b}, dst{"old"};
   dst = src;
   src.clear();
-  a.clear(); // expected-note {{dependency invalidated here}}
   char good = dst[1][0];
+  a.clear(); // expected-note {{dependency invalidated here}}
   return good + dst[0][0]; // expected-error {{use of invalidated dependency}}
 }
 char reorder() {
   std::string a = "first", b = "second";
   Views v{a, b};
   v = {v[1], v[0]}; // Snapshot both descriptors before invalidating slots.
-  a.clear(); // expected-note {{dependency invalidated here}}
   char good = v[0][0];
+  a.clear(); // expected-note {{dependency invalidated here}}
   return good + v[1][0]; // expected-error {{use of invalidated dependency}}
 }
 char reset() {

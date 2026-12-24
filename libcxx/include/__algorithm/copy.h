@@ -127,7 +127,7 @@ template <class _InputIterator, class _OutputIterator>
 _LIBCPP_LIFETIME_WHEN((__lifetime_position<_InputIterator>::scalar && __lifetime_position<_OutputIterator>::scalar) ||
                       (__lifetime_position<_InputIterator>::input && __lifetime_position<_OutputIterator>::append))
 _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__first, __last), __writes__(__result, __first),
-                         __from__(__origin__(__result)))
+                         __returns_from__(__origin__(__result)))
 _LIBCPP_HIDE_FROM_ABI _LIBCPP_CONSTEXPR_SINCE_CXX20 _OutputIterator
 copy(_InputIterator __first, _InputIterator __last, _OutputIterator __result) {
   return std::__copy(__first, __last, __result).__out_;

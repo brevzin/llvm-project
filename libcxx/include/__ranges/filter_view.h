@@ -102,7 +102,7 @@ public:
 
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr _Pred const& pred() const { return *__pred_; }
 
-  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __from__(__elements__ = this.__elements__, __parent__ = this))
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __returns_from__(__elements__ = this.__elements__, __parent__ = this))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr __iterator begin() {
     // Note: this duplicates a check in `optional` but provides a better error message.
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(
@@ -170,7 +170,7 @@ public:
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_View> const& base() const& noexcept { return __current_; }
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_View> base() && { return std::move(__current_); }
 
-  _LIBCPP_LIFETIME_TRUSTED(__bound__(this.__elements__), __uses__(this.__elements__), __from__(this.__elements__))
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this.__elements__), __uses__(this.__elements__), __returns_from__(this.__elements__))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr range_reference_t<_View> operator*() const { return *__current_; }
   _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_View> operator->() const
     requires __has_arrow<iterator_t<_View>> && copyable<iterator_t<_View>>
@@ -178,7 +178,7 @@ public:
     return __current_;
   }
 
-  _LIBCPP_LIFETIME_TRUSTED(__bound__(this.__elements__), __from__(this))
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this.__elements__), __returns_from__(this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator& operator++() {
     __current_ =
         ranges::find_if(std::move(++__current_), ranges::end(__parent_->__base_), std::ref(*__parent_->__pred_));

@@ -2,12 +2,12 @@
 // RUN: %clang_cc1 -std=c++20 -fsyntax-only -verify %s
 
 struct [[clang::depends_on(data, parent)]] Cursor {
-  [[clang::lifetime_checked(trusted, from(this))]] Cursor& advance();
-  [[clang::lifetime_checked(trusted, uses(this.data), from(this.data))]] int& read();
+  [[clang::lifetime_checked(trusted, returns_from(this))]] Cursor& advance();
+  [[clang::lifetime_checked(trusted, uses(this.data), returns_from(this.data))]] int& read();
 };
 struct [[clang::depends_on(data)]] Reader {
-  [[clang::lifetime_checked(trusted, from(x))]] Reader(int& x);
-  [[clang::lifetime_checked(trusted, from(data = this.data, parent = this))]] Cursor start();
+  [[clang::lifetime_checked(trusted, returns_from(x))]] Reader(int& x);
+  [[clang::lifetime_checked(trusted, returns_from(data = this.data, parent = this))]] Cursor start();
 };
 
 struct [[clang::owns(codes, int, disjoint)]] Packet {};
@@ -18,8 +18,8 @@ template<class F>
 [[clang::lifetime_checked(trusted, maps(p, f))]] Query lookup(Packet& p, F&& f);
 
 struct [[clang::lifetime_handle]] Token {
-  [[clang::lifetime_checked(trusted, from(x))]] Token(int& x);
-  [[clang::lifetime_checked(trusted, from(origin(this)))]] int& read();
+  [[clang::lifetime_checked(trusted, returns_from(x))]] Token(int& x);
+  [[clang::lifetime_checked(trusted, returns_from(origin(this)))]] int& read();
 };
 struct [[clang::lifetime_handle]] Channel {
   using Argument = Token;

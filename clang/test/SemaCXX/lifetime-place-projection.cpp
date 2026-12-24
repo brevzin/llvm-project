@@ -2,7 +2,7 @@
 // RUN: %clang_cc1 -std=c++26 -fsyntax-only -verify %s
 
 struct [[clang::owns(items, int, disjoint)]] Buffer {
-  [[clang::lifetime_checked(trusted, from(this.items))]] int &front();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int &front();
   [[clang::lifetime_checked(trusted, destroys(this.items))]] void clear();
   [[clang::lifetime_checked(effects_of)]] void reset() { clear(); }
   [[clang::lifetime_checked(effects_of)]] int &first() { return front(); }
@@ -75,7 +75,7 @@ void recursive() {
 void two(Buffer &b) { b.clear(); b.clear(); }
 [[clang::lifetime_checked(effects_of)]] // expected-error {{expected a single forwarded call}}
 void extra(Buffer &b, int &i) { act(b, ++i); }
-[[clang::lifetime_checked(trusted, destroys(b.items), from(b))]]
+[[clang::lifetime_checked(trusted, destroys(b.items), returns_from(b))]]
 Buffer &change(Buffer &b);
 [[clang::lifetime_checked(effects_of)]] // expected-error {{expected a single forwarded call}}
 void hidden(Buffer &b) { change(b).clear(); }

@@ -432,7 +432,7 @@ is unavailable.
 
 ### Project a resolved call, not an arbitrary effectful expression
 
-[Step 15](place-sets.md#step-15-project-the-actual-call) implements the
+[The design notes](place-sets.md#boundary-modes-and-delegation-primitives) implement the
 one-call case as `lifetime_checked(effects_of)`: the expression comes from
 the wrapper's body rather than a second spelling in the attribute.
 
@@ -515,7 +515,7 @@ sound to accept both the unconstrained override and the unconstrained client.
 
 **We can already test the caller half.** In `slot` in the [probes](place-sets-effects.cpp)
 I gave a trusted final virtual method the bound `destroys(this.extension)` and two
-accessors the contracts `from(this.base)` and `from(this.extension)`. Nothing
+accessors the contracts `returns_from(this.base)` and `returns_from(this.extension)`. Nothing
 in this test proves that a real upcast supplies those places. Given that mapping,
 the existing checker gets all five judgments:
 
@@ -656,7 +656,7 @@ if (last.p) use(*last.p);  // bad on a nonempty input
 
 Protecting the range across invocations isn't sufficient. The output contains
 a borrow **generated during** an invocation, not necessarily present in the
-input `f`. Returning only `from(origin(f))` would be wrong. A first checked
+input `f`. Returning only `returns_from(origin(f))` would be wrong. A first checked
 algorithm could forbid retaining the element; a better one would track a
 writeback into `f.p`, model the empty range, and transfer dependencies to the
 returned object. A projection returning a proxy by value has a different
@@ -698,7 +698,7 @@ comparators before introducing an ordering language.
 ### `vector<T>::clear`, `emplace_back` and allocator hooks
 
 `clear` is a particularly revealing higher-order algorithm: no callback is
-written in its parameter list. [Step 8](place-sets.md#step-8-typed-ownership-and-destruction)
+written in its parameter list. [Typed ownership and destruction](place-sets.md#destruction-relocation-moves-and-storage-flow)
 accepts only destruction confined to the ownership tree. This is a capability
 restriction on an operation, not on the existence of `vector<T>`.
 

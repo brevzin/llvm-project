@@ -3,8 +3,8 @@
 
 // The constructor and assignment can affect completely different places.
 struct [[clang::owns(a, int), clang::owns(b, int)]] Source {
-  [[clang::lifetime_checked(trusted, from(this.a))]] int &first();
-  [[clang::lifetime_checked(trusted, from(this.b))]] int &second();
+  [[clang::lifetime_checked(trusted, returns_from(this.a))]] int &first();
+  [[clang::lifetime_checked(trusted, returns_from(this.b))]] int &second();
   [[clang::lifetime_checked(trusted, destroys(this.a))]] void clear_first();
   [[clang::lifetime_checked(trusted, destroys(this.b))]] void clear_second();
 };
@@ -23,13 +23,13 @@ template <class... Ts> struct [[clang::owns(parts, Ts...)]] Storage {
   [[clang::lifetime_checked(trusted,
       one_of((assigns(this.parts[I], s)),
              (destroys(others(this.parts[I])), constructs(this.parts[I], s))),
-      from(this))]]
+      returns_from(this))]]
   Storage &set(Source &s);
 };
 using S = Storage<int, Item, int>;
-[[clang::lifetime_checked(trusted, from(s.parts[0]))]] int &first(S &s);
-[[clang::lifetime_checked(trusted, from(s.parts[1]))]] Item &middle(S &s);
-[[clang::lifetime_checked(trusted, from(s.parts[2]))]] int &last(S &s);
+[[clang::lifetime_checked(trusted, returns_from(s.parts[0]))]] int &first(S &s);
+[[clang::lifetime_checked(trusted, returns_from(s.parts[1]))]] Item &middle(S &s);
+[[clang::lifetime_checked(trusted, returns_from(s.parts[2]))]] int &last(S &s);
 [[clang::lifetime_checked(trusted)]] void observe(Item &);
 
 struct Cell;

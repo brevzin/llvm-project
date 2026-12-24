@@ -99,7 +99,7 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI constexpr _View base() && { return std::move(__base_); }
 
-  _LIBCPP_LIFETIME_TRUSTED(__from__(__characters__ = this.__characters__, __parent__ = this))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__characters__ = this.__characters__, __parent__ = this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator begin() {
     if (!__cached_begin_.__has_value()) {
       __cached_begin_.__emplace(__find_next(ranges::begin(__base_)));
@@ -149,10 +149,10 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_View> base() const { return __cur_; }
 
-  _LIBCPP_LIFETIME_TRUSTED(__uses__(this.__characters__), __from__(this.__characters__))
+  _LIBCPP_LIFETIME_TRUSTED(__uses__(this.__characters__), __returns_from__(this.__characters__))
   _LIBCPP_HIDE_FROM_ABI constexpr value_type operator*() const { return {__cur_, __next_.begin()}; }
 
-  _LIBCPP_LIFETIME_TRUSTED(__from__(this))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator& operator++() {
     __cur_ = __next_.begin();
     if (__cur_ != ranges::end(__parent_->__base_)) {
@@ -208,7 +208,7 @@ struct __fn {
   // clang-format off
   template <class _Range, class _Pattern>
   _LIBCPP_LIFETIME_WHEN(__is_same(remove_cvref_t<_Range>, string_view) && __is_same(remove_cvref_t<_Pattern>, char))
-  _LIBCPP_LIFETIME_TRUSTED(__from__(__origin__(__range)))
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__origin__(__range)))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI
   constexpr auto operator()(_Range&& __range, _Pattern&& __pattern) const
     noexcept(noexcept(split_view(std::forward<_Range>(__range), std::forward<_Pattern>(__pattern))))

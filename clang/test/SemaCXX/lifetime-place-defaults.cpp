@@ -43,7 +43,7 @@ int unrelated() {
 int& lie(int& x, int& y) { return y; } // common-error {{result dependency is not covered}}
 
 struct [[clang::lifetime_region(items)]] Buffer {
-  [[clang::lifetime_checked(trusted, from(this.items))]] int& get();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int& get();
   [[clang::lifetime_checked(trusted, invalidates(this.items))]] void clear();
 };
 

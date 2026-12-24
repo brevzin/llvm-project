@@ -2,8 +2,8 @@
 // RUN: %clang_cc1 -std=c++26 -fsyntax-only -verify %s
 
 struct [[clang::lifetime_region(items)]] Buffer {
-  [[clang::lifetime_checked(trusted, from(this.items))]] int *start();
-  [[clang::lifetime_checked(trusted, from(this.items))]] int *finish();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int *start();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int *finish();
   [[clang::lifetime_checked(trusted, invalidates(this.items))]] void clear();
 };
 

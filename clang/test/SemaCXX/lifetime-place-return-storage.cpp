@@ -8,12 +8,12 @@ struct [[clang::owns(items, int, disjoint)]] Box {
   Box(double);
   [[clang::lifetime_checked(trusted, copies(src.items))]] Box(const Box &src);
   [[clang::lifetime_checked(trusted, transfers(src.items, this.items))]] Box(Box &&src);
-  [[clang::lifetime_checked(trusted, from(this.items))]] int &item();
+  [[clang::lifetime_checked(trusted, returns_from(this.items))]] int &item();
   [[clang::lifetime_checked(trusted, destroys(this.items))]] void reset();
 };
 
 template<class T>
-[[clang::lifetime_checked(trusted, from(t))]] T&& move(T& t);
+[[clang::lifetime_checked(trusted, returns_from(t))]] T&& move(T& t);
 
 namespace [[clang::lifetime_checked]] app {
 Box copy(const Box &v, bool b) { // inspect-remark {{inferred lifetime contract for 'copy': none}}

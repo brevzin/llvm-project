@@ -166,7 +166,6 @@ char moved_slots() {
   auto& slot = v[1];
   Views other = std::move(v);
   v.clear();
-  a.clear();
   char c = slot[0] + other[1][0];
   other.clear(); // expected-note {{dependency invalidated here}}
   return slot[0] + c; // expected-error {{use of invalidated dependency}}
