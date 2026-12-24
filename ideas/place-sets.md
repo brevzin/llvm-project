@@ -3,7 +3,8 @@
 # Place sets for C++: what would we have to check?
 
 This fork now has an **opt-in prototype**, not a verified safe dialect.
-[Run the experiment](#experiment-in-this-fork) · [Comparison with P1179R1](place-sets-vs-p1179.md) ·
+[Contract vocabulary](#contract-vocabulary) · [Run the experiment](#experiment-in-this-fork) ·
+[Comparison with P1179R1](place-sets-vs-p1179.md) ·
 [Pre-implementation reviews](place-sets-review.md) ·
 [Step 10: effect polymorphism investigation](place-sets-effects.md).
 The design below is the target; the experiment section describes the much
@@ -60,6 +61,87 @@ Rust's [Polonius](https://github.com/rust-lang/polonius) also tracks sets of
 loans. The departure from Rust's ordinary `&mut` is about which operations
 conflict. Two mutable handles may coexist and access the same
 `int`. Neither handle by itself has the power to resize its enclosing vector.
+
+## Contract vocabulary
+
+| Category | Question | Vocabulary |
+|---|---|---|
+| Representation | What does a value own or depend on? | `owns`, `depends_on`, `points_into`, `sequence` |
+| Preconditions | What must the caller establish? | `uses`, `disjoint`, `same_sequence`, `survives` |
+| Effects | What may the operation invalidate? | `invalidates`, `destroys` |
+| Postconditions | What relationships hold on normal return? | `returns_from`, `transfers`, `clears`, `stores` |
+
+### Representation
+
+* **`owns(elements, T, disjoint)`** names a region of `T` objects owned by
+  this object. The optional `disjoint` says the storage is separate from the
+  owner. It doesn't say that moving the owner transfers the storage.
+* **`depends_on(nodes, order)`** names two independent dependencies carried
+  by a value. Each has its own possible sources and validity. The names
+  aren't C++ template arguments, and neither dependency grants exclusivity.
+* **`points_into(nodes)`** on a pointer field connects the representation
+  to the named region or dependency. The checker can then infer what a
+  method uses by checking which fields it reads.
+* **`sequence(order)`** selects the dependency that identifies the traversal
+  for generic iterator-pair operations. A single dependency needs no selector.
+
+An **origin** is the place set supplying one dependency. `origin(h)` selects
+it when `h` has a single dependency. With several, name the one you mean:
+`it.nodes` or `it.order`. In `from(elements = this.elements, parent = this)`,
+`this.elements` names what the receiver depends on; `this` names the receiver
+object itself.
+
+### Preconditions
+
+* **`uses(this.elements)`** requires the named dependency to be live for this
+  operation. An explicit interface requires all dependencies of an input by
+  default. A narrower declaration is checked against the body.
+* **`disjoint(x, v.elements)`** requires that `x` and the vector's element
+  storage cannot overlap. It doesn't rule out other mutable aliases.
+* **`same_sequence(first, last)`** requires both positions to belong to the
+  same sequence. It doesn't prove ordering, reachability, or bounds.
+* **`survives(x, invalidates(v.elements))`** requires `x` to remain valid
+  across that particular effect. The checker infers this when the body uses
+  `x` after possible invalidation. It is inspection notation, not a writable
+  attribute.
+
+### Effects
+
+* **`invalidates(r)`** permits retiring the current generation of `r`.
+  Independently allocated descendants can survive relocation, as when
+  growing a `vector<vector<int>>` transfers the inner buffers.
+* **`destroys(r)`** permits retiring the elements and their owned descendants.
+  Clearing the outer vector can destroy the inner buffers too. Neither effect
+  promises that the operation actually happened on every path.
+
+### Postconditions
+
+* **`returns_from(p)`** bounds the sources of the returned dependency.
+  `from(p)` is the spelling inside `lifetime_checked` and in inferred
+  summaries. For a same-type handle result, `from(first)` preserves all of
+  `first`'s dependencies, not necessarily its position.
+* **`transfers(src.elements, this.elements)`** moves responsibility for
+  existing storage to a new owner. Live dependencies follow the allocation;
+  expired ones don't revive. Inferred `storage(...)` summaries can describe
+  several possible destinations.
+* **`clears(r)`** guarantees that every entry present on arrival has been
+  removed on every normal exit. New entries may have been added since.
+* **`stores(out.elements, s.characters)`** says that entries written by the
+  call may still depend on `s`'s characters. On a **class**, `stores` instead
+  restricts the sources of *all* entries at checked boundaries. See the
+  [invariant review](place-sets-invariants.md).
+
+### Why both `uses` and `from`?
+
+| Operation | Must be live to dereference | Returned reference depends on |
+|---|---|---|
+| This libc++'s filter iterator | `elements` | `elements` |
+| [Rehash model](place-sets-rehash.cpp) | `nodes` and `order` | `nodes` |
+
+Reordering invalidates the iterator, so you can't dereference it again.
+But a reference obtained **before** reordering remains valid. `uses` answers
+whether you can perform the operation now; `from` answers what must stay
+alive afterward. A visible definition can infer both.
 
 ## What comes from where?
 
