@@ -1,0 +1,178 @@
+// Copyright Jump Trading LLC
+// Interface sketch, not a replacement for std::vector. Compile only:
+// build/bin/clang++ -std=c++26 -stdlib=libc++ -fsyntax-only -flifetime-checking -Rlifetime-contract examples/place-sets/vector.cpp
+// Add -DBAD_VECTOR -Xclang -verify (without -Rlifetime-contract) for negative cases.
+#include <algorithm>
+#include <cstddef>
+#include <initializer_list>
+#include <iterator>
+#include <type_traits>
+#include <utility>
+
+namespace blog {
+
+// The actual libc++ policy is shared with its relocation implementation.
+template<class T>
+using relocation_source =
+#ifdef __cpp_exceptions
+    std::conditional_t<!std::is_nothrow_move_constructible_v<T> &&
+                       std::is_copy_constructible_v<T>, const T&, T&&>;
+#else
+    T&&;
+#endif
+
+template<class T>
+struct [[clang::depends_on(elements)]] iter {
+    using value_type = std::remove_const_t<T>;
+    using difference_type = std::ptrdiff_t;
+    using iterator_category = std::forward_iterator_tag;
+    using pointer = T*;
+    using reference = T&;
+
+    [[clang::points_into(elements)]] T* p = nullptr;
+    iter() = default;
+
+    [[clang::returns_from(elements = origin(q))]]
+    explicit iter(T* q) : p(q) {}
+
+    [[clang::returns_from(this.elements)]]
+    T& operator*() const { return *p; }
+
+    [[clang::returns_from(this)]]
+    iter& operator++() { ++p; return *this; }
+
+    [[clang::returns_from(this)]]
+    iter operator++(int) { auto old = *this; ++*this; return old; }
+
+    [[clang::same_sequence(a, b)]]
+    friend bool operator==(iter a, iter b) { return a.p == b.p; }
+};
+
+// Default allocator; no vector<bool> specialization. The checked iterator
+// bodies target arithmetic elements. Storage management is trusted.
+template<class T>
+class [[clang::owns(elements, T, disjoint)]] vector {
+    [[clang::points_into(elements)]] T* first;
+    [[clang::points_into(elements)]] T* last;
+    [[clang::points_into(elements)]] T* cap;
+
+public:
+    using iterator = iter<T>;
+    using const_iterator = iter<const T>;
+    using size_type = std::size_t;
+    using reference = T&;
+
+    [[clang::lifetime_checked(trusted, empty(this.elements))]]
+    vector();
+
+    [[clang::lifetime_checked(trusted, copies(init))]]
+    vector(std::initializer_list<T> init);
+
+    [[clang::lifetime_checked(trusted, copies(src.elements, reference))]]
+    vector(const vector& src);
+
+    [[clang::lifetime_checked(trusted, transfers(src.elements, this.elements))]]
+    vector(vector&& src) noexcept;
+
+    [[clang::lifetime_checked(trusted, transfers(src.elements, this.elements), from(this))]]
+    vector& operator=(vector&& src) noexcept;
+
+    [[clang::lifetime_checked(trusted)]]
+    ~vector();
+
+    [[clang::returns_from(this.elements)]]
+    iterator begin() { return iterator(first); }
+    [[clang::returns_from(this.elements)]]
+    iterator end() { return iterator(last); }
+    [[clang::returns_from(this.elements)]]
+    const_iterator begin() const { return const_iterator(first); }
+    [[clang::returns_from(this.elements)]]
+    const_iterator end() const { return const_iterator(last); }
+
+    [[clang::returns_from(this.elements)]]
+    T* data() { return first; }
+    [[clang::returns_from(this.elements)]]
+    const T* data() const { return first; }
+
+    [[clang::lifetime_checked]]
+    size_type size() const { return static_cast<size_type>(last - first); }
+    [[clang::lifetime_checked]]
+    size_type capacity() const { return static_cast<size_type>(cap - first); }
+    [[clang::lifetime_checked]]
+    bool empty() const { return first == last; }
+
+    [[clang::lifetime_checked(trusted, from_at(this.elements, i))]]
+    T& operator[](size_type i);
+    [[clang::lifetime_checked(trusted, from_at(this.elements, i))]]
+    const T& operator[](size_type i) const;
+    [[clang::lifetime_checked(trusted, from_at(this.elements, first))]]
+    T& front();
+    [[clang::lifetime_checked(trusted, from_at(this.elements, first))]]
+    const T& front() const;
+    [[clang::lifetime_checked(trusted, from_at(this.elements, last))]]
+    T& back();
+    [[clang::lifetime_checked(trusted, from_at(this.elements, last))]]
+    const T& back() const;
+
+    [[clang::lifetime_checked(trusted, clears(this.elements))]]
+    void clear();
+
+    [[clang::lifetime_checked(trusted, relocates(this.elements, relocation_source))]]
+    void reserve(size_type n);
+
+    template<class... Args>
+    [[clang::lifetime_checked(trusted,
+        appends(this.elements, args...),
+        relocates(this.elements, relocation_source),
+        from(this.elements))]]
+    T& emplace_back(Args&&... args);
+
+    [[clang::lifetime_checked(effects_of)]]
+    void push_back(const T& x) { emplace_back(x); }
+    [[clang::lifetime_checked(effects_of)]]
+    void push_back(T&& x) { emplace_back(std::move(x)); }
+
+    [[clang::lifetime_checked(trusted, exchanges(other.elements, this.elements))]]
+    void swap(vector& other);
+};
+
+using V = vector<int>;
+void zero(V::iterator first, V::iterator last) {
+    std::fill(first, last, 0);
+}
+
+static_assert(std::forward_iterator<V::iterator>);
+
+void example() {
+    V v{1, 2, 3};
+    zero(v.begin(), v.end());
+    v.push_back(v[0]);
+    v.push_back(42);
+    int& x = v.emplace_back(v[0]);
+    V w = std::move(v);
+    v.clear();
+    ++x;
+}
+
+void nested() {
+    vector<V> rows;
+    auto& row = rows.emplace_back();
+    row.push_back(42);
+    int& x = row[0];
+    rows.reserve(rows.capacity() + 1);
+    ++x; // The inner vector transferred its storage.
+}
+
+#ifdef BAD_VECTOR
+void wrong_pair() {
+    V a{1}, b{2};
+    zero(a.begin(), b.end()); // expected-error {{cannot prove arguments belong to the same sequence}}
+}
+void stale() {
+    V v{1};
+    auto i = v.begin();
+    v.clear(); // expected-note {{dependency invalidated here}}
+    ++*i; // expected-error {{use of invalidated dependency}}
+}
+#endif
+} // namespace blog

@@ -1915,6 +1915,22 @@ The identity of a selection is tracked per component: copying an iterator
 selected by a conditional preserves the selected traversal; two independent
 choices between the same possible traversals do not establish a pair.
 
+### Step 43: copy the elements, not just the container
+
+`copies(init)` on an initializer-list constructor means that the language
+first builds the backing array, then each element is constructed from a
+`const T&` into that array. The array expires; a copied view keeps its own
+source, not the address of its array slot. For instance `vector<string_view>
+v{a, b}` retains two independent dependencies on the characters of `a` and `b`.
+
+For a same-type copy, `copies(src.elements)` defaults to `const T&`. This
+libc++ uses `copies(src.elements, reference)` because it reads `*src.__begin_`:
+constness of the vector qualifies the pointer, **not its pointee**. A runtime
+probe with both overloads confirmed `T(const T&)` for lists and `T(T&)` for
+vector copies. The latter can have lifetime effects on the source. Checking
+those operations replaces the arithmetic/string-view whitelist. It does not
+make unchecked element constructors safe, or admit custom allocator hooks.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

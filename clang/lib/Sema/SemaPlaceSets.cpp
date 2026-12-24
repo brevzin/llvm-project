@@ -515,7 +515,12 @@ struct Contract : Effects {
   std::optional<Write> Writes;
   enum Position { Any, First, Last, Argument } Index = Any;
   const LifetimeOwnsAttr *InitiallyEmpty = nullptr;
-  const LifetimeOwnsAttr *Copies = nullptr;
+  struct Copy {
+    const LifetimeOwnsAttr *Region;
+    QualType Ref;
+    bool List;
+  };
+  std::optional<Copy> Copies;
   bool Appends = false;
   std::optional<unsigned> BoundPart;
   enum Adapter { None, Observe, Map, Yield, Partial, Compose } Adapt = None;
@@ -811,15 +816,40 @@ struct Contract : Effects {
     }
     if (Trusted && take("copies")) {
       auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
-      Path Src;
-      if (!Ctor || !Ctor->isCopyConstructor() || F->getNumParams() != 1 ||
-          !take("(") || !path(Src) || !take(")") || !Text.empty() ||
-          Src.Projections.size() != 1 || !Src.Any.isNull())
+      if (!Ctor || F->getNumParams() != 1 || !take("("))
         return false;
-      Copies = typedRegion(Src.Projections);
-      return Copies && Copies == singleRegion(Ctor->getParent()) &&
-             (Copies->getElement()->isArithmeticType() ||
-              storedHandle(Copies->getElement()));
+      auto *A = singleRegion(Ctor->getParent());
+      if (!A)
+        return false;
+      ASTContext &Ctx = F->getASTContext();
+      QualType T = A->getElement();
+      QualType Ref = Ctx.getLValueReferenceType(T.withConst());
+      bool List = !F->getParamDecl(0)->getType()->isReferenceType();
+      if (List) {
+        if (!take(Source->getParamDecl(0)->getName()))
+          return false;
+      } else {
+        Path Src;
+        if (!Ctor->isCopyConstructor() || !path(Src) ||
+            Src.Projections.size() != 1 || typedRegion(Src.Projections) != A ||
+            !Src.Any.isNull())
+          return false;
+        // A const owner need not expose const elements to its implementation.
+        if (take(",")) {
+          auto Found = Ctor->getParent()->lookup(&Ctx.Idents.get(word()));
+          if (!Found.isSingleResult() || !take(word()))
+            return false;
+          auto *Alias = dyn_cast<TypedefNameDecl>(Found.front());
+          if (!Alias)
+            return false;
+          Ref = Alias->getUnderlyingType();
+          if (!Ref->isLValueReferenceType() ||
+              !Ctx.hasSameUnqualifiedType(Ref.getNonReferenceType(), T))
+            return false;
+        }
+      }
+      Copies = Copy{A, Ref, List};
+      return take(")") && Text.empty();
     }
     auto binding = [&] {
       Path P;
@@ -1922,6 +1952,9 @@ class Checker {
                    SourceLocation Loc);
   Value makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
                    ArrayRef<Value> Args, SourceLocation Loc);
+  void copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
+                    ArrayRef<Value> Args, const Value *Init,
+                    SourceLocation Loc);
   void relocate(const Contract &C, const Value &Base, SourceLocation Loc);
   void invokeOne(const Contract::Choice &C, const FunctionDecl *F,
                  ArrayRef<Value> Args, SourceLocation Loc);
@@ -2708,6 +2741,11 @@ Value Checker::eval(const Expr *E, const Value *Init) {
         Copy.Anchors.clear();
         return Copy;
       }
+      if (Ctor->isCopyOrMoveConstructor() && C->getNumArgs() == 1 &&
+          scalarRecord(C->getType())) {
+        eval(C->getArg(0));
+        return {};
+      }
       if (!C->getNumArgs() && canDestroy(C->getType()))
         return {};
     }
@@ -2726,8 +2764,27 @@ Value Checker::eval(const Expr *E, const Value *Init) {
       return unsupported(E);
     return apply(Ctor, Args, E->getExprLoc(), nullptr, Init);
   }
-  if (auto *L = dyn_cast<CXXStdInitializerListExpr>(E))
-    return eval(L->getSubExpr());
+  if (auto *L = dyn_cast<CXXStdInitializerListExpr>(E)) {
+    // The compiler has already performed all conversions into the const
+    // backing array. Preserve each descriptor's target, not the array's
+    // lifetime, until the destination copies its elements.
+    auto *M = dyn_cast<MaterializeTemporaryExpr>(L->getSubExpr());
+    if (!M || !storedHandle(S.Context.getBaseElementType(M->getType())))
+      return eval(L->getSubExpr());
+    auto *List = dyn_cast<InitListExpr>(M->getSubExpr());
+    if (!List || List->hasArrayFiller())
+      return unsupported(L);
+    CollectionKey Key{M, Projection{}};
+    Memory.Collections[Key] = Contents{false};
+    for (const Expr *Element : List->inits()) {
+      Value V = eval(Element);
+      if (Failed || V.Sources.empty())
+        return unsupported(Element);
+      V.Anchors.clear();
+      Memory.Collections.at(Key).add(V, true);
+    }
+    return Value(Place{nullptr, M});
+  }
   if (auto *L = dyn_cast<InitListExpr>(E)) {
     // List-initialization through a conversion function can have an extra
     // semantic wrapper around the converted handle prvalue.
@@ -3385,6 +3442,56 @@ void Checker::checkOwnerResult(const Expr *E, SourceLocation Loc) {
     return;
   }
   eval(E, &Result);
+}
+
+void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
+                           ArrayRef<Value> Args, const Value *Init,
+                           SourceLocation Loc) {
+  QualType T = Copy.Region->getElement();
+  Projection Region(Copy.Region);
+  Value Source = Args.back();
+  if (Copy.List) {
+    QualType Element;
+    if (!S.isStdInitializerList(F->getParamDecl(0)->getType(), &Element) ||
+        !S.Context.hasSameType(T, Element) || Source.Sources.size() != 1 ||
+        !isa_and_nonnull<MaterializeTemporaryExpr>(
+            Source.Sources.front().Temporary)) {
+      error(Loc,
+            "expected a materialized initializer list of the element type");
+      return;
+    }
+  } else {
+    Source = Source.project(Region);
+  }
+  if (T->isArithmeticType())
+    return;
+  if (!storedHandle(T)) {
+    repeat(Loc, [&] { construct(Copy.Region, Init, Copy.Ref, Source, Loc); });
+    return;
+  }
+  auto *Ctor = selectConstructor(S, T, Copy.Ref, Loc);
+  if (!Ctor || !Ctor->isCopyConstructor() || !Ctor->isTrivial()) {
+    error(Loc, "cannot verify handle copy construction");
+    return;
+  }
+  Contents *From = nullptr;
+  if (Copy.List) {
+    auto I = Memory.Collections.find(
+        {Source.Sources.front().Temporary, Projection{}});
+    if (I != Memory.Collections.end())
+      From = &I->second;
+  } else {
+    From = contents(Source, Loc);
+  }
+  auto *To = Init ? contents(Init->project(Region), Loc) : nullptr;
+  if (!From || !To || From->UnknownPrefix) {
+    error(Loc, "cannot copy unknown element dependencies");
+    return;
+  }
+  for (const auto &Item : From->Items)
+    use(Item, Loc);
+  *To = *From;
+  To->Entry = Contents::None;
 }
 
 // The library selects the reference used for each old element (for example,
@@ -4156,20 +4263,10 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   }
   if (Failed)
     return {};
-  // A copy allocates new descriptor slots but does not retarget any
-  // borrowed payload, even one pointing into a sibling that was also copied.
-  if (C.Copies && storedHandle(C.Copies->getElement())) {
-    Projection Region(C.Copies);
-    auto *From = contents(Args.front().project(Region), Loc);
-    auto *To = Init ? contents(Init->project(Region), Loc) : nullptr;
-    if (!From || !To || From->UnknownPrefix) {
-      error(Loc, "cannot copy unknown element dependencies");
+  if (C.Copies) {
+    copyElements(*C.Copies, F, Args, Init ? Init : Destination, Loc);
+    if (Failed)
       return {};
-    }
-    for (const auto &Item : From->Items)
-      use(Item, Loc);
-    *To = *From;
-    To->Entry = Contents::None; // These are new slots, not an entry prefix.
   }
   if (Init && C.InitiallyEmpty &&
       storedHandle(C.InitiallyEmpty->getElement())) {
