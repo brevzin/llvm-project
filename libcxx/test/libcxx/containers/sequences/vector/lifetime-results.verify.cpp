@@ -10,6 +10,24 @@
 #if __has_cpp_attribute(_Clang::__owns__)
 namespace [[clang::lifetime_checked]] app {
 using Views = std::vector<std::string_view>;
+using V = std::vector<int>;
+
+V copy_or_empty(const V& v, bool b) {
+  if (b)
+    return v;
+  else
+    return {};
+}
+V explicit_copy(const V& v) { return V(v); }
+V nonempty() { return {1, 2, 3}; }
+V repeated() { return V(3, 42); }
+int independent() {
+  V v = nonempty();
+  auto a = copy_or_empty(v, true);
+  auto b = explicit_copy(v);
+  v.clear();
+  return a[0] + b[0] + repeated()[0];
+}
 
 template <class Part>
 std::vector<Part> split(std::string_view input, char delim) {

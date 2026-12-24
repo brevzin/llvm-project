@@ -1408,8 +1408,8 @@ copies the loan; a string copies the characters. Neither wrapper has a
 handwritten lifetime contract.
 
 ```cpp
-auto a = split(s, ',');      // fresh(result.elements), stores(result.elements, origin(input))
-auto b = split_copy(s, ','); // fresh(result.elements)
+auto a = split(s, ',');      // stores(result.elements, origin(input))
+auto b = split_copy(s, ','); // none
 s.clear();
 use(b[0][0]); // OK
 use(a[0][0]); // error
@@ -1639,7 +1639,6 @@ The free `parse` in [table.cpp](../examples/place-sets/table.cpp) now accepts
 copy, and returns the table. The summary is:
 
 ```text
-fresh(result.contents.elements), fresh(result.fields.elements),
 stores(result.fields.elements, result.contents.elements)
 ```
 
@@ -1686,6 +1685,19 @@ tokens.
 See the [design review](place-sets-invariants.md) for the exact limits, the
 distinction between a `stores` effect and an invariant, and the next test:
 iterators versus references across rehash.
+
+### Step 37: owner results use ordinary construction
+
+A by-value owner has its own result object. Its regions are implicit in the
+return type, so `-Rlifetime-contract` no longer prints `fresh`. This isn't
+a promise to allocate: a move can give an existing allocation a new owner.
+The interesting clauses describe exceptions to independence, including
+retained borrows (`stores`) and flows of existing storage (`storage`).
+
+`return v;` for `const vector<int>& v` checks the selected copy constructor,
+just like `vector<int> tmp = v;`. `return {};` and `return {1, 2, 3};` use
+their selected constructors too. Unsupported constructors still fail closed,
+and the metadata for borrowed elements is still required at normal exits.
 
 ### Open question: virtual dispatch
 

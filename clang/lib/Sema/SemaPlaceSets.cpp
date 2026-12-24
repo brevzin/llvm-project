@@ -369,7 +369,7 @@ struct Inference {
   bool OnDemand = false;
   bool ReturnsCallable = false;
   const LambdaExpr *ReturnedProjection = nullptr;
-  Regions Fresh;
+  Regions ResultRegions;
   SmallVector<std::pair<Path, Path>, 0> Invariants;
   SmallVector<StoredRead, 0> Reads;
   SmallVector<Path, 0> Anchors;
@@ -528,9 +528,9 @@ struct Contract : Effects {
       if (region(R)) {
         auto *A = singleRegion(record(R));
         if (A && A->getLayout() && A->getPackIndex() < 0)
-          Infer->Fresh.push_back({A});
+          Infer->ResultRegions.push_back({A});
       } else {
-        Infer->Fresh = productRegions(R);
+        Infer->ResultRegions = productRegions(R);
       }
     }
     return true;
@@ -1996,7 +1996,7 @@ public:
         trackContents(P, P->getType(), Inputs.size() - 1);
     }
     if (Spec.Infer) {
-      trackRegions(nullptr, Spec.Infer->Fresh, Path::Result);
+      trackRegions(nullptr, Spec.Infer->ResultRegions, Path::Result);
       trackStorage();
     }
     if (Spec.Infer && Spec.Infer->Callable) {
@@ -2151,8 +2151,6 @@ void Checker::reportContract() const {
   }
   for (const auto &P : Spec.Clears)
     clause("clears", P);
-  for (const auto &R : Spec.Infer->Fresh)
-    clause("fresh", Path{Path::Result, false, R});
   for (const auto &Store : Spec.Stores)
     for (const auto &From : Store.Sources)
       clause("stores", Store.Target, &From);
@@ -2841,7 +2839,7 @@ void Checker::checkStores(SourceLocation Loc, bool Returning) {
       }
       for (const Place &P : Item.Sources) {
         if (Sink.Target.Param == Path::Result && P.sameRoot(Place{}) &&
-            !P.Any && llvm::is_contained(Spec.Infer->Fresh, P.Path))
+            !P.Any && llvm::is_contained(Spec.Infer->ResultRegions, P.Path))
           continue;
         if (!P.external() && !isa_and_nonnull<StringLiteral>(P.Temporary)) {
           error(Loc, "stored borrow escapes its source");
@@ -2978,9 +2976,8 @@ Value Checker::makeHandle(QualType T, const Value &Site, const FunctionDecl *F,
   return delegate(Op, &Site, Args, Loc);
 }
 
-// Returning a named local must be safe even if NRVO is disabled. Verify
-// the selected move, then let the normal storage transfer populate the
-// result slot. A prvalue call constructs directly in that same slot.
+// Use the same constructor and destination semantics as a local declaration.
+// In particular, check the selected move even when NRVO is possible.
 void Checker::checkOwnerResult(const Expr *E, SourceLocation Loc) {
   const Expr *R = E->IgnoreParens();
   if (auto *Clean = dyn_cast<ExprWithCleanups>(R))
@@ -2998,26 +2995,8 @@ void Checker::checkOwnerResult(const Expr *E, SourceLocation Loc) {
     initProduct(Result, R);
     return;
   }
-  if (auto *Init = dyn_cast<CXXConstructExpr>(R)) {
-    auto *Ctor = Init->getConstructor();
-    Contract C;
-    if (!trustedContract(Ctor, C)) {
-      error(Loc, "unverified owner result construction");
-      return;
-    }
-    if (!C.InitiallyEmpty) {
-      auto *Ref =
-          Init->getNumArgs() == 1
-              ? dyn_cast<DeclRefExpr>(Init->getArg(0)->IgnoreParenImpCasts())
-              : nullptr;
-      auto *Local = Ref ? dyn_cast<VarDecl>(Ref->getDecl()) : nullptr;
-      if (!Local || !Local->hasLocalStorage() ||
-          Local->getType()->isReferenceType() || !transfersStorage(Ctor, C)) {
-        error(Loc, "expected transfer of a local owner to the result");
-        return;
-      }
-    }
-  } else if (!isa<CallExpr>(R) || !R->isPRValue()) {
+  if (!R->isPRValue() ||
+      !isa<CXXConstructExpr, CallExpr, ExplicitCastExpr>(R)) {
     error(Loc, "unsupported owner return expression");
     return;
   }
@@ -3823,7 +3802,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       *Data = Contents{false};
   }
   if (C.Infer && Init)
-    for (const auto &R : C.Infer->Fresh)
+    for (const auto &R : C.Infer->ResultRegions)
       if (storedHandle(typedRegion(R)->getElement())) {
         auto *Data = contents(Init->project(R), Loc);
         if (!Data)
@@ -4431,7 +4410,7 @@ bool Checker::statement(const Stmt *St) {
         return false;
       }
       eval(Copy);
-    } else if (Spec.Infer && !Spec.Infer->Fresh.empty()) {
+    } else if (Spec.Infer && !Spec.Infer->ResultRegions.empty()) {
       checkOwnerResult(R->getRetValue(), R->getReturnLoc());
     } else if (handle(T) && T->isReferenceType() &&
                !(Spec.Infer && storedHandle(T))) {
@@ -4666,8 +4645,8 @@ void Sema::CheckPlaceSetFunctions() {
       if (F->isDependentContext() || (C.namesHandleSlot(F) && !SelfRef) ||
           (handle(T) && !supportedHandle(T)) ||
           (!T->isVoidType() && !T->isArithmeticType() && !Borrow &&
-           !(C.Infer && (C.Infer->ReturnsCallable || !C.Infer->Fresh.empty() ||
-                         stateless(T)))) ||
+           !(C.Infer && (C.Infer->ReturnsCallable ||
+                         !C.Infer->ResultRegions.empty() || stateless(T)))) ||
           (T->isReferenceType() && !SelfRef && !(C.Infer && storedHandle(T)) &&
            !supportedElement(T.getNonReferenceType()) &&
            !invariant(record(T))) ||

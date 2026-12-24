@@ -32,7 +32,7 @@ template<class T>
 [[clang::lifetime_checked(trusted, from(t))]] T&& take(T& t);
 
 namespace [[clang::lifetime_checked]] app {
-Index create() { // inspect-remark {{fresh(result.data.values), fresh(result.links.entries), stores(result.links.entries, result.data.values)}}
+Index create() { // inspect-remark {{stores(result.links.entries, result.data.values)}}
   Index i;
   i.links.append(i.data);
   return i;
@@ -204,7 +204,7 @@ void slots(List &list) {
   ++copy.get();
   ++slot.get(); // expected-error {{use of invalidated borrow}}
 }
-List build(Source &s) { // inspect-remark {{fresh(result.entries), stores(result.entries, s.values)}}
+List build(Source &s) { // inspect-remark {{stores(result.entries, s.values)}}
   List result;
   result.append(s);
   return result;

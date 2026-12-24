@@ -48,8 +48,8 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -fsyntax-only -D
 only `Part` and the compiler infers two different summaries:
 
 ```text
-split:      fresh(result.elements), stores(result.elements, origin(input))
-split_copy: fresh(result.elements)
+split:      stores(result.elements, origin(input))
+split_copy: none
 ```
 
 Both returned vectors own their slots. Only the first still needs the input
