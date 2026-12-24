@@ -55,7 +55,7 @@ _LIBCPP_BEGIN_NAMESPACE_STD
 namespace ranges {
 template <input_range _View, indirect_unary_predicate<iterator_t<_View>> _Pred>
   requires view<_View> && is_object_v<_Pred>
-class _LIBCPP_ABI_LLVM18_NO_UNIQUE_ADDRESS _LIBCPP_LIFETIME_HANDLE(true) filter_view : public view_interface<filter_view<_View, _Pred>> {
+class _LIBCPP_ABI_LLVM18_NO_UNIQUE_ADDRESS _LIBCPP_DEPENDS_ON(__elements__) filter_view : public view_interface<filter_view<_View, _Pred>> {
   _LIBCPP_NO_UNIQUE_ADDRESS _View __base_ = _View();
   _LIBCPP_NO_UNIQUE_ADDRESS __movable_box<_Pred> __pred_;
 
@@ -102,7 +102,7 @@ public:
 
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr _Pred const& pred() const { return *__pred_; }
 
-  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __anchored__(this))
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __from__(__elements__ = this.__elements__, __parent__ = this))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr __iterator begin() {
     // Note: this duplicates a check in `optional` but provides a better error message.
     _LIBCPP_ASSERT_VALID_ELEMENT_ACCESS(
@@ -144,7 +144,8 @@ struct __filter_iterator_category<_View> {
 
 template <input_range _View, indirect_unary_predicate<iterator_t<_View>> _Pred>
   requires view<_View> && is_object_v<_Pred>
-class _LIBCPP_LIFETIME_HANDLE(true) filter_view<_View, _Pred>::__iterator : public __filter_iterator_category<_View> {
+class _LIBCPP_DEPENDS_ON(__elements__, __parent__) _LIBCPP_SEQUENCE(__parent__)
+    filter_view<_View, _Pred>::__iterator : public __filter_iterator_category<_View> {
 public:
   _LIBCPP_NO_UNIQUE_ADDRESS iterator_t<_View> __current_ = iterator_t<_View>();
   _LIBCPP_NO_UNIQUE_ADDRESS filter_view* __parent_       = nullptr;
@@ -169,7 +170,7 @@ public:
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_View> const& base() const& noexcept { return __current_; }
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_View> base() && { return std::move(__current_); }
 
-  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __from__(__origin__(this)))
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this.__elements__), __uses__(this.__elements__), __from__(this.__elements__))
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI constexpr range_reference_t<_View> operator*() const { return *__current_; }
   _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_View> operator->() const
     requires __has_arrow<iterator_t<_View>> && copyable<iterator_t<_View>>
@@ -177,7 +178,7 @@ public:
     return __current_;
   }
 
-  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __from__(this))
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this.__elements__), __from__(this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator& operator++() {
     __current_ =
         ranges::find_if(std::move(++__current_), ranges::end(__parent_->__base_), std::ref(*__parent_->__pred_));

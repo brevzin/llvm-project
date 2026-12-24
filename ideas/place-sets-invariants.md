@@ -89,11 +89,11 @@ rejects using the old cursor, but also rejects using the old reference because
 keeps the reference alive, but also admits the stale cursor. These are
 failures of the proposed contracts, not measurements on `unordered_map`.
 
-The next experiment should make traversal state an **additional dependency**
-rather than another possible origin. Generalize `anchored(this)` to an
-independently invalidatable region. An iterator requires both; `*it` needs
-both for the operation but lends only the node. Make the probe distinguish
-the two before annotating `find`, dereference, `rehash` and `clear` on the
+**Update after Step 41:** the third contract in the probe makes traversal
+state an independent named dependency rather than another possible origin.
+An iterator requires both; `read()` needs both for the operation but lends
+only the node. This replaces `anchored` instead of generalizing it. The
+next step is to check `find`, dereference, `rehash` and `clear` on the
 actual map. Start with audited hash, equality and
 allocator operations. Don't claim precise `erase` until we can distinguish
 node identities. `extract` is harder still: an existing reference may stay

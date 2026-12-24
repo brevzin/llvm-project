@@ -22,6 +22,8 @@ void parent(S s) {
   auto i = named.begin();
   ++i;
   auto j = direct(s).begin(); // expected-note {{borrow invalidated here}}
+  auto token = *j; // The two endpoints already exist in the iterator.
+  (void)token;
   ++j; // expected-error {{use of invalidated borrow}}
 }
 

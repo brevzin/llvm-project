@@ -1483,8 +1483,9 @@ auto i = std::views::filter(v, even).begin();
 ++i; // error: increment needs the predicate in the dead view
 ```
 
-`anchored(this)` returns a child carrying the source loan **and** a dependency
-on the receiver's actual storage. Unlike a borrow of a descriptor slot, this
+Step 30 used `anchored(this)` to return a child carrying the source **and** a
+dependency on the receiver's actual storage. Step 41 replaces it with named
+result components. Unlike a borrow of a descriptor slot, this
 dependency survives copying the child. A reference obtained by dereferencing
 while the parent is alive needs only the element. A temporary span's iterator
 doesn't acquire a parent dependency at all.
@@ -1492,10 +1493,9 @@ doesn't acquire a parent dependency at all.
 The trusted `observes(region, pred)` boundary is limited in libc++ to direct
 calls on default-allocator scalar vector lvalues. Check the captureless unary
 predicate's single return expression for lifetime effects. `bound(this)`
-requires evidence of that check before using the adapter. Conservatively
-require the parent for every iterator use, pin the base allocation even
-before the first cached `begin`, and reject exporting compound loans through
-single-origin summaries. This doesn't model every valid use of a filter.
+requires evidence of that check before using the adapter. Pin the base
+allocation even before the first cached `begin`, and reject exporting an
+unmodeled callable environment. This doesn't model every valid use of a filter.
 
 ### Step 31: the lifetime of a lazy result
 
@@ -1531,7 +1531,8 @@ auto split(std::string_view s) {
 The [runnable example](../examples/place-sets/lazy.cpp) infers
 `from(origin(s))`. The pipeline itself borrows the characters. Its iterator
 also needs a living parent. Each subrange produced by `split_view` is a
-pair of underlying positions, so `detached(this)` sheds that extra dependency.
+pair of underlying positions, so the result depends only on the characters
+(the former `detached(this)` primitive was removed in Step 41).
 `auto token = *split(s).begin()` is valid after the semicolon for a live `s`;
 `auto i = split(s).begin()` cannot be used after the semicolon.
 
@@ -1783,6 +1784,34 @@ overload, mangling, or runtime representation changes.
 See the [header-free controls](../clang/test/SemaCXX/lifetime-place-dependencies.cpp).
 The prototype supports named pointer representations and direct mappings,
 not arbitrary nested products or storing multi-dependency values in collections.
+
+### Step 41: replace parent-specific contracts
+
+The filter and transform views and their iterators now declare named
+dependencies. Ignoring the separate check of the predicate, filter `begin`
+returns `from(elements = this.elements, parent = this)`. The second binding
+uses the **object**, not what it depends on. A temporary view expires at the
+end of the full-expression; copying its iterator doesn't extend that lifetime.
+
+```cpp
+auto i = std::views::filter(v, even).begin();
+int n = *i; // OK for this implementation: uses(elements), from(elements)
+++i;        // error: increment needs the predicate in the expired parent
+```
+
+In this libc++, dereferencing a filter iterator only dereferences its current
+position. Likewise `split_view` already has both token endpoints. Requiring
+only the corresponding component permits these reads; advancing still
+needs the parent. Transform dereference really does invoke the parent's
+callable, so the same shortcut would be wrong. There are no `anchored` or
+`detached` operations left in the checker. The separate `slot` fact still
+models references to descriptors: unlike a named dependency, the descriptor
+address does not survive copying the descriptor.
+
+The [rehash probe](place-sets-rehash.cpp) now contains a working third
+contract. Both node and order are needed to use the old iterator, but the
+reference already obtained from it needs only the node. This is a model of
+the desired rule, not yet a contract on `unordered_map`.
 
 ### Open question: virtual dispatch
 

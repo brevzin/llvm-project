@@ -517,17 +517,8 @@ struct Contract : Effects {
   const LifetimeOwnsAttr *InitiallyEmpty = nullptr;
   const LifetimeOwnsAttr *Copies = nullptr;
   bool Appends = false;
-  bool Anchored = false;
-  bool RequiresBinding = false;
-  enum Adapter {
-    None,
-    Observe,
-    Map,
-    Yield,
-    Partial,
-    Compose,
-    Detach
-  } Adapt = None;
+  std::optional<unsigned> BoundPart;
+  enum Adapter { None, Observe, Map, Yield, Partial, Compose } Adapt = None;
   unsigned Callable = 0;
   QualType ProjectionArgument;
   SmallVector<Path, 1> Clears;
@@ -830,18 +821,17 @@ struct Contract : Effects {
              (Copies->getElement()->isArithmeticType() ||
               storedHandle(Copies->getElement()));
     }
-    if (Trusted && take("bound")) {
-      if (!Offset || !take("(") || !take("this") || !take(")") || !take(","))
+    auto binding = [&] {
+      Path P;
+      if (!Offset || !take("(") || word() != "this" || !path(P) ||
+          !P.Any.isNull() || !P.Projections.empty() ||
+          (!P.Part && dependencies(inputType(F, 0)).size() > 1))
         return false;
-      RequiresBinding = true;
-    }
-    if (Trusted && take("anchored")) {
-      Anchored = true;
-      From.push_back({0, true});
-      return Offset && !F->getNumParams() && handle(F->getReturnType()) &&
-             !F->getReturnType()->isReferenceType() && take("(") &&
-             take("this") && take(")") && Text.empty();
-    }
+      BoundPart = P.Part;
+      return true;
+    };
+    if (Trusted && take("bound") && (!binding() || !take(")") || !take(",")))
+      return false;
     if (Trusted && take("partial")) {
       Adapt = Partial;
       return take("(") && take(")") && Offset && F->getNumParams() == 1 &&
@@ -853,16 +843,9 @@ struct Contract : Effects {
              handle(F->getParamDecl(0)->getType()) &&
              handle(F->getReturnType()) && Text.empty();
     }
-    if (Trusted && take("detached")) {
-      Adapt = Detach;
-      return Offset && !F->getNumParams() && handle(F->getReturnType()) &&
-             !F->getReturnType()->isReferenceType() && take("(") &&
-             take("this") && take(")") && Text.empty();
-    }
     if (Trusted && take("yields")) {
       Adapt = Yield;
-      RequiresBinding = true;
-      if (!Offset || F->getNumParams() || !take("(") || !take("this"))
+      if (F->getNumParams() || !binding())
         return false;
       if (take(",")) {
         auto *Name = &F->getASTContext().Idents.get(word());
@@ -1334,9 +1317,8 @@ struct Value {
   // A reference to a stored handle needs the slot as well as its target.
   // A copy or a projection through origin() needs only the latter.
   SmallVector<Place, 0> Anchors;
-  // These dependencies survive handle copies. An owner reference paired
-  // with a cached position cannot follow a transfer of just the allocation.
-  SmallVector<Place, 0> Parents;
+  // An owner reference paired with a cached position cannot follow a
+  // transfer of just the allocation.
   bool Pinned = false;
   bool Partial = false;
   std::vector<Conflict> Conflicts;
@@ -1378,7 +1360,7 @@ struct Value {
   }
   bool operator==(const Value &V) const {
     return Parts == V.Parts && Sources == V.Sources && Anchors == V.Anchors &&
-           Parents == V.Parents && Pinned == V.Pinned && Partial == V.Partial &&
+           Pinned == V.Pinned && Partial == V.Partial &&
            Selection == V.Selection && Dead == V.Dead &&
            Callback == V.Callback && Captures == V.Captures &&
            Conflicts == V.Conflicts;
@@ -1408,9 +1390,6 @@ struct Value {
     // Evidence for a deferred call must be present on *every* path.
     // An opaque argument of the very same type has no capture bindings.
     Pinned &= V.Pinned;
-    for (const auto &P : V.Parents)
-      if (!llvm::is_contained(Parents, P))
-        Parents.push_back(P);
     for (const auto &C : V.Conflicts)
       if (!llvm::is_contained(Conflicts, C))
         Conflicts.push_back(C);
@@ -1460,8 +1439,6 @@ struct Value {
     rebase(Sources);
     if (!Anchors.empty())
       rebase(Anchors);
-    for (auto &Capture : Captures)
-      Capture.transfer(Flows, Loc);
   }
   Value project(ArrayRef<Projection> R, bool Any = false) const {
     Value Result = *this;
@@ -1574,14 +1551,19 @@ struct State {
     return Loans == S.Loans && Collections == S.Collections;
   }
   template <class Action> void forEachLoan(Action Visit) {
+    auto visit = [&](Value &V) {
+      Visit(V);
+      for (auto &Capture : V.Captures)
+        Visit(Capture);
+    };
     for (auto &[Key, Loan] : Loans) {
-      Visit(Loan);
+      visit(Loan);
       for (auto &Part : Loan.Parts)
-        Visit(Part);
+        visit(Part);
     }
     for (auto &[Key, Data] : Collections)
       for (auto &Item : Data.Items)
-        Visit(Item);
+        visit(Item);
   }
 };
 static void join(State &Into, const State &Other);
@@ -1753,6 +1735,9 @@ class Checker {
   void use(const Value &V, SourceLocation Loc) {
     for (const auto &Part : V.Parts)
       use(Part, Loc);
+    if (V.Pinned)
+      for (const auto &Capture : V.Captures)
+        use(Capture, Loc);
     for (const auto &Source : V.Sources) {
       if (!Source.Part || Failed)
         continue;
@@ -1994,8 +1979,8 @@ class Checker {
       Memory.forEachLoan([&](Value &Loan) {
         if (Loan.Dead.isValid())
           return;
-        for (const Place &P : llvm::concat<const Place>(
-                 Loan.Sources, Loan.Anchors, Loan.Parents)) {
+        for (const Place &P :
+             llvm::concat<const Place>(Loan.Sources, Loan.Anchors)) {
           // Killing an interior spares its own ancestor, but a different
           // parameter might itself refer to an object in that interior.
           if (K.sameRoot(P) ? !K.retires(P, Effect.Destroys) : !overlaps(K, P))
@@ -2014,8 +1999,7 @@ class Checker {
   }
   void expire(const VarDecl *Root, SourceLocation Loc) {
     Memory.forEachLoan([&](Value &V) {
-      for (const Place &P :
-           llvm::concat<const Place>(V.Sources, V.Anchors, V.Parents))
+      for (const Place &P : llvm::concat<const Place>(V.Sources, V.Anchors))
         if (P.Root == Root && !P.external() && !V.Dead.isValid() &&
             !isa_and_nonnull<StringLiteral>(P.Temporary))
           V.Dead = Loc;
@@ -2078,7 +2062,7 @@ class Checker {
       checkResultPart(V.Parts[I], Loc, I + 1);
   }
   void checkResultPart(const Value &V, SourceLocation Loc, unsigned Part) {
-    if (V.Pinned || !V.Parents.empty())
+    if (V.Pinned)
       error(Loc, "cannot export a parent-dependent handle");
     if (V.Callback) {
       if (!Spec.Infer || V.Callback->capture_size() ||
@@ -3192,7 +3176,7 @@ void Checker::checkInvariant(const Value &Storage, const Value &Source,
   }
   for (const auto &Item : Data->Items) {
     if (Item.Dead.isValid() || Item.Sources != Source.Sources ||
-        !Item.Anchors.empty() || !Item.Parents.empty() || Item.Pinned) {
+        !Item.Anchors.empty() || Item.Pinned) {
       error(Loc, "stored borrow violates the storage invariant");
       if (Item.Dead.isValid())
         S.Diag(Item.Dead, diag::note_place_set) << "borrow invalidated here";
@@ -3225,7 +3209,7 @@ void Checker::checkStores(SourceLocation Loc, bool Returning) {
       return;
     }
     for (const auto &Item : Data.Items) {
-      if (Item.Pinned || !Item.Parents.empty()) {
+      if (Item.Pinned) {
         error(Loc, "cannot store a parent-dependent handle across calls");
         return;
       }
@@ -3473,7 +3457,7 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
     QualType Self = cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
     if (C.Adapt == Contract::Partial)
       return stateless(Self) && record(T) && record(T)->hasTrivialDestructor();
-    if (C.Adapt == Contract::Yield || C.Adapt == Contract::Detach)
+    if (C.Adapt == Contract::Yield)
       return handle(Self) &&
              (T.getNonReferenceType()->isArithmeticType() || handle(T));
     if (!handle(Self) && !region(Self) && !stateless(Self))
@@ -3863,17 +3847,14 @@ Value Checker::adapt(const Contract &C, ArrayRef<Value> Args,
   if (C.Adapt == Contract::Compose) {
     Value Result = Args.front();
     if (!Args.back().Partial || Result.Callback || Result.Pinned ||
-        !Result.Parents.empty())
+        !Result.Parts.empty())
       error(Loc, "unsupported adapter composition");
     Result.Callback = Args.back().Callback;
     return Result;
   }
-  if (C.Adapt == Contract::Detach) {
-    Value Result;
-    Result.Sources = Args.front().Sources;
-    return Result;
-  }
-  const Value &Fn = Args[C.Callable];
+  const Value &Fn = C.Adapt == Contract::Yield
+                        ? *Args.front().part(*C.BoundPart)
+                        : Args[C.Callable];
   auto *L = Fn.Callback;
   auto *Op = L ? L->getCallOperator() : nullptr;
   // A captureless projection can travel in an inferred result. Its sole
@@ -3927,8 +3908,6 @@ Value Checker::adapt(const Contract &C, ArrayRef<Value> Args,
     if (!Predicate) {
       Input.Callback = L;
       Input.Captures = Fn.Captures;
-      for (const auto &Capture : Fn.Captures)
-        Input.Parents.append(Capture.Sources.begin(), Capture.Sources.end());
       return Input;
     }
   } else {
@@ -4030,9 +4009,12 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       return Args.front();
     return F->getReturnType()->isVoidType() ? Value{} : Result;
   }
-  if (C.RequiresBinding && !Args.front().Pinned && !Args.front().Callback) {
-    error(Loc, "operation requires a checked callable binding");
-    return {};
+  if (C.BoundPart) {
+    const Value *Bound = Args.front().part(*C.BoundPart);
+    if (!Bound || (!Bound->Pinned && !Bound->Callback)) {
+      error(Loc, "operation requires a checked callable binding");
+      return {};
+    }
   }
   if (C.Adapt == Contract::Partial) {
     QualType T = F->getParamDecl(0)->getType().getNonReferenceType();
@@ -4045,25 +4027,6 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   }
   if (C.Adapt)
     return adapt(C, Args, Loc);
-  if (C.Anchored) {
-    auto *M = dyn_cast_or_null<CXXMemberCallExpr>(Call);
-    if (M) {
-      // IgnoreParenImpCasts also strips the materialization we need here.
-      auto *Base = M->getImplicitObjectArgument()->IgnoreParens();
-      Value V = Args.front();
-      if (auto *Temp = dyn_cast<MaterializeTemporaryExpr>(Base)) {
-        V.Parents.push_back(
-            Place{dyn_cast_or_null<VarDecl>(Temp->getExtendingDecl()), Temp});
-        return V;
-      }
-      if (auto *D = slot(Base).first; D && !D->getType()->isReferenceType()) {
-        V.Parents.push_back(Place{D});
-        return V;
-      }
-    }
-    error(Loc, "cannot establish parent handle storage");
-    return {};
-  }
   if (C.InvokeOne) {
     invokeOne(*C.InvokeOne, F, Args, Loc);
     return {};
@@ -4298,10 +4261,8 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       error(Loc, "cannot establish result origin");
       return {};
     }
-    if (!handle(F->getReturnType()) && P.Origin) {
-      V.Parents.clear();
+    if (!handle(outputType(F)) && P.Origin)
       V.Pinned = false;
-    }
     if (N > 1 && P.ResultPart)
       Result.Parts[P.ResultPart - 1].merge(V);
     else

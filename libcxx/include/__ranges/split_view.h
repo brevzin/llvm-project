@@ -49,7 +49,8 @@ namespace ranges {
 template <forward_range _View, forward_range _Pattern>
   requires view<_View> && view<_Pattern> &&
            indirectly_comparable<iterator_t<_View>, iterator_t<_Pattern>, ranges::equal_to>
-class _LIBCPP_LIFETIME_HANDLE((__is_same(_View, string_view) && __is_same(_Pattern, single_view<char>))) split_view : public view_interface<split_view<_View, _Pattern>> {
+class _LIBCPP_LIFETIME_HANDLE((__is_same(_View, string_view) && __is_same(_Pattern, single_view<char>)))
+    _LIBCPP_DEPENDS_ON(__characters__) split_view : public view_interface<split_view<_View, _Pattern>> {
 private:
   _LIBCPP_NO_UNIQUE_ADDRESS _View __base_       = _View();
   _LIBCPP_NO_UNIQUE_ADDRESS _Pattern __pattern_ = _Pattern();
@@ -97,7 +98,7 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI constexpr _View base() && { return std::move(__base_); }
 
-  _LIBCPP_LIFETIME_TRUSTED(__anchored__(this))
+  _LIBCPP_LIFETIME_TRUSTED(__from__(__characters__ = this.__characters__, __parent__ = this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator begin() {
     if (!__cached_begin_.__has_value()) {
       __cached_begin_.__emplace(__find_next(ranges::begin(__base_)));
@@ -124,7 +125,7 @@ template <forward_range _View, forward_range _Pattern>
   requires view<_View> && view<_Pattern> &&
            indirectly_comparable<iterator_t<_View>, iterator_t<_Pattern>, ranges::equal_to>
 struct _LIBCPP_LIFETIME_HANDLE((__is_same(_View, string_view) && __is_same(_Pattern, single_view<char>)))
-    split_view<_View, _Pattern>::__iterator {
+    _LIBCPP_DEPENDS_ON(__characters__, __parent__) _LIBCPP_SEQUENCE(__parent__) split_view<_View, _Pattern>::__iterator {
 private:
   split_view* __parent_                                         = nullptr;
   _LIBCPP_NO_UNIQUE_ADDRESS iterator_t<_View> __cur_            = iterator_t<_View>();
@@ -147,7 +148,7 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_View> base() const { return __cur_; }
 
-  _LIBCPP_LIFETIME_TRUSTED(__detached__(this))
+  _LIBCPP_LIFETIME_TRUSTED(__uses__(this.__characters__), __from__(this.__characters__))
   _LIBCPP_HIDE_FROM_ABI constexpr value_type operator*() const { return {__cur_, __next_.begin()}; }
 
   _LIBCPP_LIFETIME_TRUSTED(__from__(this))

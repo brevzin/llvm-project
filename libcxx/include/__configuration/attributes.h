@@ -272,6 +272,8 @@
 #  define _LIBCPP_POINTS_INTO(region) [[_Clang::__points_into__(region)]]
 #  define _LIBCPP_LIFETIME_WHEN(...) [[_Clang::__lifetime_when__(__VA_ARGS__)]]
 #  define _LIBCPP_LIFETIME_HANDLE(cond) [[_Clang::__lifetime_handle__(cond)]]
+#  define _LIBCPP_DEPENDS_ON(...) [[_Clang::__depends_on__(__VA_ARGS__)]]
+#  define _LIBCPP_SEQUENCE(name) [[_Clang::__sequence__(name)]]
 #  define _LIBCPP_LIFETIME_TRUSTED(...) [[_Clang::__lifetime_checked__(__trusted__ __VA_OPT__(, ) __VA_ARGS__)]]
 #  define _LIBCPP_LIFETIME_CHECKED(...) [[_Clang::__lifetime_checked__(__VA_ARGS__)]]
 #else
@@ -279,6 +281,8 @@
 #  define _LIBCPP_POINTS_INTO(region)
 #  define _LIBCPP_LIFETIME_WHEN(...)
 #  define _LIBCPP_LIFETIME_HANDLE(cond)
+#  define _LIBCPP_DEPENDS_ON(...)
+#  define _LIBCPP_SEQUENCE(name)
 #  define _LIBCPP_LIFETIME_TRUSTED(...)
 #  define _LIBCPP_LIFETIME_CHECKED(...)
 #endif

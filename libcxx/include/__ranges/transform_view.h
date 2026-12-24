@@ -72,7 +72,7 @@ template <input_range _View, move_constructible _Fn>
 template <input_range _View, copy_constructible _Fn>
 #  endif
   requires __transform_view_constraints<_View, _Fn>
-class _LIBCPP_ABI_LLVM18_NO_UNIQUE_ADDRESS _LIBCPP_LIFETIME_HANDLE(true) transform_view : public view_interface<transform_view<_View, _Fn>> {
+class _LIBCPP_ABI_LLVM18_NO_UNIQUE_ADDRESS _LIBCPP_DEPENDS_ON(__elements__) transform_view : public view_interface<transform_view<_View, _Fn>> {
   template <bool>
   class __iterator;
   template <bool>
@@ -109,7 +109,7 @@ public:
   }
 #  endif
 
-  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __anchored__(this))
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __from__(__elements__ = this.__elements__, __parent__ = this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator<false> begin() { return __iterator<false>{*this, ranges::begin(__base_)}; }
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator<true> begin() const
     requires range<const _View> && __regular_invocable_with_range_ref<const _Fn&, const _View>
@@ -189,7 +189,8 @@ template <input_range _View, copy_constructible _Fn>
 #  endif
   requires __transform_view_constraints<_View, _Fn>
 template <bool _Const>
-class _LIBCPP_LIFETIME_HANDLE(true) transform_view<_View, _Fn>::__iterator
+class _LIBCPP_DEPENDS_ON(__elements__, __parent__) _LIBCPP_SEQUENCE(__parent__)
+    transform_view<_View, _Fn>::__iterator
     : public __transform_view_iterator_category_base<_View, __maybe_const<_Const, _Fn>> {
 
   using _Parent _LIBCPP_NODEBUG = __maybe_const<_Const, transform_view>;
@@ -229,13 +230,13 @@ public:
   _LIBCPP_HIDE_FROM_ABI constexpr iterator_t<_Base> base() && { return std::move(__current_); }
 
   using __argument _LIBCPP_NODEBUG = range_reference_t<_Base>;
-  _LIBCPP_LIFETIME_TRUSTED(__yields__(this, __argument))
+  _LIBCPP_LIFETIME_TRUSTED(__yields__(this.__elements__, __argument))
   _LIBCPP_HIDE_FROM_ABI constexpr decltype(auto) operator*() const
       noexcept(noexcept(std::invoke(*__parent_->__func_, *__current_))) {
     return std::invoke(*__parent_->__func_, *__current_);
   }
 
-  _LIBCPP_LIFETIME_TRUSTED(__bound__(this), __from__(this))
+  _LIBCPP_LIFETIME_TRUSTED(__bound__(this.__elements__), __from__(this))
   _LIBCPP_HIDE_FROM_ABI constexpr __iterator& operator++() {
     ++__current_;
     return *this;

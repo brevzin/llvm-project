@@ -1,13 +1,13 @@
 // Copyright Jump Trading LLC
 // RUN: %clang_cc1 -std=c++20 -fsyntax-only -verify %s
 
-struct [[clang::lifetime_handle]] Cursor {
+struct [[clang::depends_on(data, parent)]] Cursor {
   [[clang::lifetime_checked(trusted, from(this))]] Cursor& advance();
-  [[clang::lifetime_checked(trusted, from(origin(this)))]] int& read();
+  [[clang::lifetime_checked(trusted, uses(this.data), from(this.data))]] int& read();
 };
-struct [[clang::lifetime_handle]] Reader {
+struct [[clang::depends_on(data)]] Reader {
   [[clang::lifetime_checked(trusted, from(x))]] Reader(int& x);
-  [[clang::lifetime_checked(trusted, anchored(this))]] Cursor start();
+  [[clang::lifetime_checked(trusted, from(data = this.data, parent = this))]] Cursor start();
 };
 
 struct [[clang::owns(codes, int, disjoint)]] Packet {};
@@ -77,10 +77,11 @@ void copy(int& x) {
   i.advance(); // expected-error {{use of invalidated borrow}}
 }
 int& read(int& x) {
-  return Reader(x).start().read();
+  auto i = Reader(x).start();
+  return i.read();
 }
 Cursor escape(int& x) {
   Reader r(x);
-  return r.start(); // expected-error {{cannot export a parent-dependent handle}}
+  return r.start(); // expected-error {{returned borrow is not covered}}
 }
 } // namespace test
