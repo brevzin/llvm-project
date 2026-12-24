@@ -15,11 +15,25 @@ struct [[clang::owns(payload, int, disjoint)]] Element {
   [[clang::lifetime_checked(trusted)]] Element();
   [[clang::lifetime_checked(trusted, destroys(x.payload))]] Element(Element& x);
   [[clang::lifetime_checked(trusted)]] Element(const Element&);
+  [[clang::lifetime_checked(trusted, from(this))]] Element& operator=(const Element&);
   [[clang::lifetime_checked(trusted, from(this.payload))]] int& read();
 };
 
 struct Unknown {
   Unknown(const Unknown&);
+};
+
+struct [[clang::owns(payload, int, disjoint)]] Assigned {
+  [[clang::lifetime_checked(trusted)]] Assigned();
+  [[clang::lifetime_checked(trusted)]] Assigned(const Assigned&);
+  [[clang::lifetime_checked(trusted, destroys(src.payload), from(this))]]
+  Assigned& operator=(Assigned& src);
+  [[clang::lifetime_checked(trusted, from(this))]] Assigned& operator=(const Assigned&);
+  [[clang::lifetime_checked(trusted, from(this.payload))]] int& read();
+};
+struct UncheckedAssignment {
+  UncheckedAssignment& operator=(const UncheckedAssignment&);
+  UncheckedAssignment(const UncheckedAssignment&) = default;
 };
 
 namespace [[clang::lifetime_checked]] app {
@@ -65,6 +79,76 @@ void overloaded() {
   auto b = a; // expected-note {{dependency invalidated here}}
   b.clear();
   ++x; // expected-error {{use of invalidated dependency}}
+}
+void assignment() {
+  V a{1}, b{2};
+  int& old = a[0];
+  int& source = b[0];
+  V& fresh = (a = b); // expected-note {{dependency invalidated here}}
+  ++source;
+  ++fresh[0];
+  ++old; // expected-error {{use of invalidated dependency}}
+}
+void self() {
+  V a{1};
+  V& alias = a;
+  int& x = a[0];
+  a = alias;
+  ++x;
+}
+void deep() {
+  std::vector<V> a{{1}}, b{{2}};
+  int& x = a[0][0];
+  a = b; // expected-note {{dependency invalidated here}}
+  b.clear();
+  ++a[0][0];
+  ++x; // expected-error {{use of invalidated dependency}}
+}
+void words() {
+  std::vector<std::string> a{"abc"}, b;
+  b = a;
+  a.clear();
+  ++b[0][0];
+}
+void assignment_effect() {
+  std::vector<Assigned> a{Assigned{}}, b{Assigned{}};
+  int& x = a[0].read();
+  b = a; // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
+}
+void construction_effect() {
+  std::vector<Element> a{Element{}}, b;
+  int& x = a[0].read();
+  b = a; // expected-note {{dependency invalidated here}}
+  ++x; // expected-error {{use of invalidated dependency}}
+}
+char assigned_views() {
+  std::string a = "first", b = "second";
+  Views src{a, b}, dst{"old"};
+  dst = src;
+  src.clear();
+  a.clear(); // expected-note {{dependency invalidated here}}
+  char good = dst[1][0];
+  return good + dst[0][0]; // expected-error {{use of invalidated dependency}}
+}
+char reorder() {
+  std::string a = "first", b = "second";
+  Views v{a, b};
+  v = {v[1], v[0]}; // Snapshot both descriptors before invalidating slots.
+  a.clear(); // expected-note {{dependency invalidated here}}
+  char good = v[0][0];
+  return good + v[1][0]; // expected-error {{use of invalidated dependency}}
+}
+char reset() {
+  std::string s = "abc";
+  Views v{s};
+  v = {};
+  s.clear();
+  v = {"literal"};
+  return v[0][0];
+}
+void unchecked_assignment(std::vector<UncheckedAssignment>& dst, const std::vector<UncheckedAssignment>& src) {
+  dst = src; // expected-error {{has no verified lifetime contract}}
 }
 void unchecked(const std::vector<Unknown>& v) {
   auto b = v; // expected-error {{has no verified lifetime contract}}

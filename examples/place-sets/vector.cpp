@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <initializer_list>
 #include <iterator>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -70,6 +71,12 @@ public:
 
     [[clang::lifetime_checked(trusted, copies(src.elements, reference))]]
     vector(const vector& src);
+
+    [[clang::lifetime_checked(trusted, copies(src.elements, reference), from(this))]]
+    vector& operator=(const vector& src);
+
+    [[clang::lifetime_checked(trusted, copies(init), from(this))]]
+    vector& operator=(std::initializer_list<T> init);
 
     [[clang::lifetime_checked(trusted, transfers(src.elements, this.elements))]]
     vector(vector&& src) noexcept;
@@ -154,6 +161,15 @@ void example() {
     ++x;
 }
 
+void copies() {
+    vector<std::string_view> a{"one", "two"};
+    auto b = a;
+    a = {"three"};
+    a = b;
+    b.clear();
+    (void)a.front()[0];
+}
+
 void nested() {
     vector<V> rows;
     auto& row = rows.emplace_back();
@@ -164,6 +180,12 @@ void nested() {
 }
 
 #ifdef BAD_VECTOR
+void overwritten() {
+    V a{1}, b{2};
+    int& old = a[0];
+    a = b; // expected-note {{dependency invalidated here}}
+    ++old; // expected-error {{use of invalidated dependency}}
+}
 void wrong_pair() {
     V a{1}, b{2};
     zero(a.begin(), b.end()); // expected-error {{cannot prove arguments belong to the same sequence}}

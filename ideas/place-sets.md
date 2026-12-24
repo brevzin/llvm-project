@@ -1931,6 +1931,24 @@ vector copies. The latter can have lifetime effects on the source. Checking
 those operations replaces the arithmetic/string-view whitelist. It does not
 make unchecked element constructors safe, or admit custom allocator hooks.
 
+### Step 44: copying into an existing owner
+
+`operator=(const vector&)` uses the same `copies(src.elements, reference)`
+contract as the constructor, plus `from(this)`. The list overload uses
+`copies(init)`. In assignment, the contract also promises no action on exact
+self-assignment. Otherwise, conservatively retire the old destination elements
+and their descendants. This may reject a reference that survived capacity
+reuse. Check the selected element assignment for a possibly reused prefix
+and copy construction for a possibly new suffix. A reallocation can instead
+construct every element. The [runtime probe](../libcxx/test/libcxx/containers/sequences/vector/copy-source.pass.cpp)
+exercises the selected overloads with and without capacity reuse.
+
+For trivial handles, replace the destination slots' contents, preserving the
+sources and order of the copied descriptors. In `v = {v[1], v[0]}` the array
+already holds both descriptors when the old slots are invalidated. The
+[compile-only vector interface](../examples/place-sets/vector.cpp) shows the
+contracts without libc++ macros.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

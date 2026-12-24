@@ -815,10 +815,17 @@ struct Contract : Effects {
              F->getReturnType()->isVoidType();
     }
     if (Trusted && take("copies")) {
+      auto *M = dyn_cast<CXXMethodDecl>(F);
       auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
-      if (!Ctor || F->getNumParams() != 1 || !take("("))
+      if (!M || F->getNumParams() != 1 || !take("("))
         return false;
-      auto *A = singleRegion(Ctor->getParent());
+      if (!Ctor && (!Offset || M->getOverloadedOperator() != OO_Equal ||
+                    !M->getReturnType()->isLValueReferenceType() ||
+                    !F->getASTContext().hasSameUnqualifiedType(
+                        M->getReturnType().getNonReferenceType(),
+                        M->getFunctionObjectParameterType())))
+        return false;
+      auto *A = singleRegion(M->getParent());
       if (!A)
         return false;
       ASTContext &Ctx = F->getASTContext();
@@ -830,13 +837,14 @@ struct Contract : Effects {
           return false;
       } else {
         Path Src;
-        if (!Ctor->isCopyConstructor() || !path(Src) ||
-            Src.Projections.size() != 1 || typedRegion(Src.Projections) != A ||
-            !Src.Any.isNull())
+        if (!(Ctor ? Ctor->isCopyConstructor()
+                   : M->isCopyAssignmentOperator()) ||
+            !path(Src) || Src.Param != Offset || Src.Projections.size() != 1 ||
+            typedRegion(Src.Projections) != A || !Src.Any.isNull())
           return false;
         // A const owner need not expose const elements to its implementation.
         if (take(",")) {
-          auto Found = Ctor->getParent()->lookup(&Ctx.Idents.get(word()));
+          auto Found = M->getParent()->lookup(&Ctx.Idents.get(word()));
           if (!Found.isSingleResult() || !take(word()))
             return false;
           auto *Alias = dyn_cast<TypedefNameDecl>(Found.front());
@@ -849,7 +857,15 @@ struct Contract : Effects {
         }
       }
       Copies = Copy{A, Ref, List};
-      return take(")") && Text.empty();
+      if (!take(")"))
+        return false;
+      if (!Ctor) {
+        if (!take(",") || !take("from") || !take("(") || !take("this") ||
+            !take(")"))
+          return false;
+        From.push_back({0});
+      }
+      return Text.empty();
     }
     auto binding = [&] {
       Path P;
@@ -2734,6 +2750,10 @@ Value Checker::eval(const Expr *E, const Value *Init) {
   }
   if (auto *C = dyn_cast<CXXConstructExpr>(E)) {
     const auto *Ctor = C->getConstructor();
+    // An empty braced list has no materialized backing array.
+    if (C->isListInitialization() && C->getNumArgs() == 0 &&
+        S.isStdInitializerList(C->getType(), nullptr))
+      return Value(Place{nullptr, C});
     if (Ctor->isTrivial()) {
       if (Ctor->isCopyOrMoveConstructor() && C->getNumArgs() == 1 &&
           (handle(C->getType()) || Ctor->getParent()->isLambda())) {
@@ -3450,23 +3470,64 @@ void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
   QualType T = Copy.Region->getElement();
   Projection Region(Copy.Region);
   Value Source = Args.back();
+  bool Empty = false;
   if (Copy.List) {
     QualType Element;
+    const Expr *Array =
+        Source.Sources.size() == 1 ? Source.Sources.front().Temporary : nullptr;
+    Empty = isa_and_nonnull<CXXConstructExpr>(Array);
     if (!S.isStdInitializerList(F->getParamDecl(0)->getType(), &Element) ||
-        !S.Context.hasSameType(T, Element) || Source.Sources.size() != 1 ||
-        !isa_and_nonnull<MaterializeTemporaryExpr>(
-            Source.Sources.front().Temporary)) {
-      error(Loc,
-            "expected a materialized initializer list of the element type");
+        !S.Context.hasSameType(T, Element) ||
+        (!Empty && !isa_and_nonnull<MaterializeTemporaryExpr>(Array))) {
+      error(Loc, "expected an initializer list of the element type");
       return;
     }
   } else {
     Source = Source.project(Region);
   }
+  bool Assign = !isa<CXXConstructorDecl>(F);
+  const Value *Base = Assign ? &Args.front() : Init;
+  Value Target = Base ? Base->project(Region) : Value();
+  if (Assign) {
+    // The audited operator skips self-assignment. Matching may-sets alone
+    // cannot prove this, e.g. for two elements of a nested collection.
+    if (!Copy.List && Target.hasUniquePath() &&
+        Target.Sources == Source.Sources)
+      return;
+    if (Target.Sources.empty()) {
+      error(Loc, "unknown copy assignment destination");
+      return;
+    }
+    Path Replaced{0, false, {Region}, true};
+    kill(Target, Replaced, Loc, {});
+    if (Failed)
+      return;
+  }
+  if (Empty) {
+    if (storedHandle(T))
+      if (auto *To = contents(Target, Loc))
+        *To = Contents{false};
+    return;
+  }
   if (T->isArithmeticType())
     return;
+  // Capacity reuse can assign a prefix and construct a suffix. A full
+  // replacement is covered by zero assignments and repeated construction.
+  if (Assign) {
+    auto *Method =
+        T->isRecordType() ? selectAssignment(S, T, Copy.Ref, Loc) : nullptr;
+    if (!Method || (storedHandle(T) && (!Method->isTrivial() ||
+                                        !Method->isCopyAssignmentOperator()))) {
+      error(Loc, "cannot verify element copy assignment");
+      return;
+    }
+    if (!storedHandle(T))
+      repeat(Loc, [&] { delegate(Method, &Target, {Target, Source}, Loc); });
+    if (Failed)
+      return;
+  }
   if (!storedHandle(T)) {
-    repeat(Loc, [&] { construct(Copy.Region, Init, Copy.Ref, Source, Loc); });
+    repeat(Loc, [&] { construct(Copy.Region, Base, Copy.Ref, Source, Loc); });
     return;
   }
   auto *Ctor = selectConstructor(S, T, Copy.Ref, Loc);
@@ -3483,7 +3544,7 @@ void Checker::copyElements(const Contract::Copy &Copy, const FunctionDecl *F,
   } else {
     From = contents(Source, Loc);
   }
-  auto *To = Init ? contents(Init->project(Region), Loc) : nullptr;
+  auto *To = Base ? contents(Target, Loc) : nullptr;
   if (!From || !To || From->UnknownPrefix) {
     error(Loc, "cannot copy unknown element dependencies");
     return;
