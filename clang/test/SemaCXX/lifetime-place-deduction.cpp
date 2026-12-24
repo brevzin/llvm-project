@@ -81,7 +81,7 @@ int sibling(Owner &o) {
   return x;
 }
 
-bool equal(int *p, int *q) { return p == q; } // inspect-remark {{same_sequence(origin(p), origin(q))}}
+bool equal(int *p, int *q) { return p == q; } // inspect-remark {{same_sequence(p, q)}}
 void mismatch() {
   int x = 1, y = 2;
   equal(&x, &y); // expected-error {{cannot prove arguments belong to the same sequence}}

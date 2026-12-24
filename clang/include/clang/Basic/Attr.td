@@ -2227,8 +2227,24 @@ def LifetimeWhen : Attr {
   let Documentation = [Undocumented];
 }
 
-// A value carrying one borrow. The optional constant condition limits the
-// model to the template specializations for which the library audited it.
+// Names describe independently tracked dependencies of a value, not C++
+// template arguments. An optional role selects one for generic algorithms.
+def LifetimeDependsOn : InheritableAttr {
+  let Spellings = [CXX11<"clang", "depends_on">];
+  let Subjects = SubjectList<[CXXRecord], ErrorDiag>;
+  let Args = [VariadicIdentifierArgument<"Places">];
+  let Documentation = [Undocumented];
+}
+
+def LifetimeSequence : InheritableAttr {
+  let Spellings = [CXX11<"clang", "sequence">];
+  let Subjects = SubjectList<[CXXRecord], ErrorDiag>;
+  let Args = [IdentifierArgument<"Place">];
+  let Documentation = [Undocumented];
+}
+
+// With no names, a handle has one anonymous dependency. The optional
+// constant condition limits the model to audited template specializations.
 def LifetimeHandle : InheritableAttr {
   let Spellings = [CXX11<"clang", "lifetime_handle">];
   let Subjects = SubjectList<[CXXRecord], ErrorDiag>;
@@ -2241,7 +2257,7 @@ def LifetimeChecked : Attr {
   let Spellings = [CXX11<"clang", "lifetime_checked">,
                    CXX11<"clang", "returns_from">, CXX11<"clang", "invalidates">,
                    CXX11<"clang", "disjoint">, CXX11<"clang", "same_sequence">,
-                   CXX11<"clang", "destroys">];
+                   CXX11<"clang", "destroys">, CXX11<"clang", "uses">];
   let Subjects = SubjectList<[Function, Namespace, CXXRecord], ErrorDiag>;
   let Args = [StringArgument<"Contract", 1>];
   let Documentation = [Undocumented];

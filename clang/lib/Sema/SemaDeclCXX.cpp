@@ -7158,8 +7158,10 @@ void Sema::CheckCompletedCXXClass(Scope *S, CXXRecordDecl *Record) {
   if (!Record)
     return;
 
-  if (Record->hasAttr<LifetimeCheckedAttr>() && !Record->isInvalidDecl() &&
-      !Record->isDependentType())
+  if ((Record->hasAttr<LifetimeCheckedAttr>() ||
+       Record->hasAttr<LifetimeDependsOnAttr>() ||
+       Record->hasAttr<LifetimeSequenceAttr>()) &&
+      !Record->isInvalidDecl() && !Record->isDependentType())
     checkPlaceSetInvariant(*this, Record);
 
   if (Record->isAbstract() && !Record->isInvalidDecl()) {

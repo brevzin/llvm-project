@@ -40,12 +40,23 @@ bool enabled(const Decl *D, const Expr *Condition) {
   return Value && !Value->isZero();
 }
 
+// Dependency names are local to a type. Zero denotes the whole value;
+// explicit projections use one-based ordinals within that declaration.
+ArrayRef<const IdentifierInfo *> dependencies(QualType T) {
+  if (auto *D = record(T))
+    if (auto *A = D->getAttr<LifetimeDependsOnAttr>())
+      return {A->places_begin(), A->places_size()};
+  return {};
+}
+
 bool handle(QualType T) {
   if (T.getNonReferenceType()->isPointerType())
     return true;
   const auto *D = record(T);
   const auto *A = D ? D->getAttr<LifetimeHandleAttr>() : nullptr;
-  return A && D->hasTrivialDestructor() && enabled(D, A->getCondition());
+  return D && D->hasTrivialDestructor() &&
+         (A ? enabled(D, A->getCondition())
+            : D->hasAttr<LifetimeDependsOnAttr>());
 }
 
 bool supportedHandle(QualType T) {
@@ -58,7 +69,8 @@ bool supportedHandle(QualType T) {
 // user code. Its location in an owner is a separate, shorter-lived loan.
 bool storedHandle(QualType T) {
   auto *D = record(T);
-  return D && handle(T) && D->isTriviallyCopyable();
+  return D && handle(T) && D->isTriviallyCopyable() &&
+         dependencies(T).size() <= 1;
 }
 
 bool handleAdapter(const FunctionDecl *F) {
@@ -104,6 +116,21 @@ StringRef regionName(StringRef Name) {
   return Name;
 }
 
+unsigned dependency(QualType T, StringRef Name) {
+  auto Names = dependencies(T);
+  for (unsigned I = 0; I != Names.size(); ++I)
+    if (regionName(Names[I]->getName()) == regionName(Name))
+      return I + 1;
+  return 0;
+}
+
+unsigned sequencePart(QualType T) {
+  if (auto *D = record(T))
+    if (auto *A = D->getAttr<LifetimeSequenceAttr>())
+      return dependency(T, A->getPlace()->getName());
+  return dependencies(T).size() == 1 ? 1 : 0;
+}
+
 // A region alias is a path through the representation, not another owner.
 // Internally use declarations, so a public name and the corresponding private
 // field access produce exactly the same path, including across nested owners.
@@ -133,7 +160,8 @@ const LifetimeOwnsAttr *typedRegion(const RegionPath &Path) {
 
 RegionPath lookupRegion(const CXXRecordDecl *D, StringRef Name,
                         unsigned Depth = 0) {
-  if (!D || D->hasAttr<LifetimeHandleAttr>() || Depth >= 32)
+  if (!D || D->hasAttr<LifetimeHandleAttr>() ||
+      D->hasAttr<LifetimeDependsOnAttr>() || Depth >= 32)
     return {};
   RegionPath Result;
   for (auto *F : D->fields())
@@ -176,7 +204,8 @@ RegionPath lookupRegion(const CXXRecordDecl *D, StringRef Name,
 
 bool region(QualType T) {
   auto *D = record(T);
-  if (!D || D->hasAttr<LifetimeHandleAttr>())
+  if (!D || D->hasAttr<LifetimeHandleAttr>() ||
+      D->hasAttr<LifetimeDependsOnAttr>())
     return false;
   if (D->hasAttr<LifetimeOwnsAttr>() || D->hasAttr<LifetimeRegionAliasAttr>())
     return true;
@@ -193,6 +222,7 @@ bool scalarRecord(QualType T) {
   return D && !D->isUnion() && !D->getNumBases() && !D->isLambda() &&
          !D->isPolymorphic() && !region(T) &&
          !D->hasAttr<LifetimeHandleAttr>() &&
+         !D->hasAttr<LifetimeDependsOnAttr>() &&
          llvm::all_of(D->fields(), [](const FieldDecl *F) {
            return F->getType()->isArithmeticType();
          });
@@ -339,6 +369,18 @@ bool hasReceiver(const FunctionDecl *F) {
          (!isa<CXXConstructorDecl>(M) || invariant(M->getParent()));
 }
 
+QualType inputType(const FunctionDecl *F, unsigned Param) {
+  if (hasReceiver(F) && !Param)
+    return cast<CXXMethodDecl>(F)->getFunctionObjectParameterType();
+  return F->getParamDecl(Param - hasReceiver(F))->getType();
+}
+
+QualType outputType(const FunctionDecl *F) {
+  if (auto *Ctor = dyn_cast<CXXConstructorDecl>(F))
+    return Ctor->getFunctionObjectParameterType();
+  return F->getReturnType();
+}
+
 // The attribute parser preserved token boundaries. Resolve roots to parameter
 // numbers, not caller spellings. No C++ lookup or evaluation in a contract.
 struct Path {
@@ -353,11 +395,15 @@ struct Path {
   // narrowed again when the result crosses another call boundary.
   bool BoundAny = false;
   const StringLiteral *Literal = nullptr;
+  unsigned Part = 0;
+  unsigned ResultPart = 0;
+  bool Object = false;
 
   bool operator==(const Path &P) const {
     return Param == P.Param && Origin == P.Origin &&
            Projections == P.Projections && Destroys == P.Destroys &&
-           Any == P.Any && BoundAny == P.BoundAny && Literal == P.Literal;
+           Any == P.Any && BoundAny == P.BoundAny && Literal == P.Literal &&
+           Part == P.Part && ResultPart == P.ResultPart && Object == P.Object;
   }
 };
 
@@ -438,6 +484,19 @@ struct Effects {
 
 struct Contract : Effects {
   SmallVector<Path, 2> From;
+  SmallVector<Path, 2> Uses;
+
+  bool needs(unsigned Param, unsigned Part) const {
+    bool Restricted = false;
+    for (const auto &P : Uses) {
+      if (P.Param != Param)
+        continue;
+      if (P.Part == Part)
+        return true;
+      Restricted = true;
+    }
+    return !Restricted;
+  }
   SmallVector<Effects, 0> Outcomes;
   std::optional<ProjectedCall> Project;
   const LambdaExpr *Factory = nullptr;
@@ -504,8 +563,8 @@ struct Contract : Effects {
     // Destruction is checked against the local-cleanup protocol, and a
     // handle constructor has to establish its declared representation.
     if (isa<CXXDestructorDecl>(F) ||
-        (isa<CXXConstructorDecl>(F) &&
-         handle(cast<CXXConstructorDecl>(F)->getFunctionObjectParameterType())))
+        (isa<CXXConstructorDecl>(F) && handle(outputType(F)) &&
+         dependencies(outputType(F)).empty()))
       return false;
     for (auto *P : F->parameters()) {
       QualType T = P->getType();
@@ -566,7 +625,7 @@ struct Contract : Effects {
     return hasReceiver(F) &&
            handle(cast<CXXMethodDecl>(F)->getFunctionObjectParameterType()) &&
            llvm::any_of(From, [](const Path &P) {
-             return P.Param == 0 && !P.Origin && P.Any.isNull();
+             return P.Param == 0 && !P.Origin && !P.Object && P.Any.isNull();
            });
   }
   bool returnsSelf(const FunctionDecl *F) const {
@@ -583,7 +642,8 @@ struct Contract : Effects {
   // empty set of sources. Only refine a wildcard when using a call result.
   void defaultResult(const FunctionDecl *F) {
     QualType R = F->getReturnType();
-    if (!From.empty() || (!R->isReferenceType() && !handle(R)))
+    if (!From.empty() || dependencies(R).size() > 1 ||
+        (!R->isReferenceType() && !handle(R)))
       return;
     ASTContext &Ctx = F->getASTContext();
     auto target = [](QualType T) {
@@ -593,6 +653,8 @@ struct Contract : Effects {
     QualType Out = target(R);
     auto add = [&](unsigned Index, QualType T) {
       QualType Object = T.getNonReferenceType();
+      if (dependencies(T).size() > 1)
+        return;
       if (T->isReferenceType() && Object->isRecordType()) {
         Path P{Index};
         P.Any = Object;
@@ -678,9 +740,17 @@ struct Contract : Effects {
         return !P.Origin && !T->isReferenceType() && D && D->isLambda();
       }
       if (P.Origin)
-        return handle(T) && take(")");
+        return handle(T) && dependencies(T).size() <= 1 && take(")");
+      if (handle(T) && Text.starts_with(". ") && !Text.starts_with(". any ")) {
+        take(".");
+        P.Origin = true;
+        P.Part = dependency(T, word());
+        return P.Part && take(word());
+      }
       while (take(".")) {
         if (take("any")) {
+          if (dependencies(T).size() > 1)
+            return false;
           P.Any = T.getNonReferenceType();
           return true;
         }
@@ -1043,15 +1113,52 @@ struct Contract : Effects {
         RelocationSource = dyn_cast<TypeAliasTemplateDecl>(Found.front());
         if (!RelocationSource)
           return false;
-      } else if (Op == "from") {
+      } else if (Op == "uses") {
         do {
           Path P;
+          if (!path(P) || !P.Part)
+            return false;
+          Uses.push_back(P);
+        } while (take(","));
+      } else if (Op == "from") {
+        QualType Out = outputType(F);
+        auto Names = dependencies(Out);
+        do {
+          Path P;
+          if (Text.split(' ').second.starts_with("= ")) {
+            P.ResultPart = dependency(Out, word());
+            if (!P.ResultPart || Out->isReferenceType() || !take(word()) ||
+                !take("="))
+              return false;
+          }
           if (!path(P))
             return false;
+          QualType In = inputType(F, P.Param);
+          // A whole-value result preserves every component, without
+          // forcing a generic wrapper to name any of them.
+          if (!P.Origin && !P.ResultPart && handle(Out) &&
+              !Out->isReferenceType() && P.Any.isNull() &&
+              P.Projections.empty() &&
+              F->getASTContext().hasSameUnqualifiedType(
+                  Out, In.getNonReferenceType())) {
+            P.Origin = true;
+            if (Names.empty())
+              From.push_back(P);
+            for (unsigned I = 1; I <= Names.size(); ++I) {
+              P.Part = P.ResultPart = I;
+              From.push_back(P);
+            }
+            continue;
+          }
+          if (Names.size() > 1 && !Out->isReferenceType() && !P.ResultPart)
+            return false;
+          // Mapping a result component to a handle itself names the
+          // handle object's lifetime, not any dependency that it carries.
+          P.Object = P.ResultPart && !P.Origin && handle(In) && P.Any.isNull();
           if (!P.Origin && P.Param >= Offset) {
-            QualType T = F->getParamDecl(P.Param - Offset)->getType();
-            if (!T->isReferenceType() ||
-                (handle(T) && P.Any.isNull() && !(Trusted && handleAdapter(F))))
+            if (!In->isReferenceType() ||
+                (handle(In) && !P.Object && P.Any.isNull() &&
+                 !(Trusted && handleAdapter(F))))
               return false;
           }
           From.push_back(P);
@@ -1104,12 +1211,33 @@ struct Contract : Effects {
         if (!path(A) || !take(",") || !path(B) || !A.Any.isNull() ||
             !B.Any.isNull())
           return false;
+        for (Path *P : {&A, &B}) {
+          QualType T = inputType(F, P->Param);
+          if (P->Origin || dependencies(T).empty())
+            continue;
+          if (Op == "same_sequence") {
+            P->Part = sequencePart(T);
+            if (!P->Part)
+              return false;
+            P->Origin = true;
+          } else if (dependencies(T).size() > 1)
+            return false;
+        }
         (Op == "same_sequence" ? Same : Separate).emplace_back(A, B);
       } else if (!operation(*this, Op))
         return false;
       if (!take(")"))
         return false;
     } while (take(","));
+    for (const auto &P : From)
+      if (P.Part && !needs(P.Param, P.Part))
+        return false;
+    if (!outputType(F)->isReferenceType() &&
+        dependencies(outputType(F)).size() > 1)
+      for (unsigned I = 1; I <= dependencies(outputType(F)).size(); ++I)
+        if (!llvm::any_of(From,
+                          [I](const Path &P) { return P.ResultPart == I; }))
+          return false;
     return Text.empty() && (!ForwardPack || Construct) &&
            (!Appends || Relocated) &&
            (!Construct || !storedHandle(Construct->getElement()) ||
@@ -1131,11 +1259,12 @@ struct Place {
   bool Receiver = false;
   bool Any = false;
   unsigned StoredInput = 0;
+  unsigned Part = 0;
 
   bool sameRoot(const Place &P) const {
     return Root == P.Root && Temporary == P.Temporary &&
            Incoming == P.Incoming && Receiver == P.Receiver &&
-           StoredInput == P.StoredInput;
+           StoredInput == P.StoredInput && Part == P.Part;
   }
   bool operator==(const Place &P) const {
     return sameRoot(P) && Path == P.Path && Any == P.Any;
@@ -1196,6 +1325,11 @@ struct StorageFlow {
 };
 
 struct Value {
+  // Multiple simultaneous dependencies form a product, not a union of
+  // possible sources. Each component has its own validity and identity.
+  std::vector<Value> Parts;
+  // Set at argument binding, never a dependency of a handle copy.
+  std::optional<Place> Object;
   SmallVector<Place, 2> Sources;
   // A reference to a stored handle needs the slot as well as its target.
   // A copy or a projection through origin() needs only the latter.
@@ -1220,8 +1354,30 @@ struct Value {
 
   Value() = default;
   explicit Value(Place P) : Sources{P} {}
+  static Value input(Place P, QualType T) {
+    unsigned N = dependencies(T).size();
+    Value V;
+    if (P.Incoming) {
+      V.Object = P;
+      V.Object->Incoming = false;
+    }
+    if (N <= 1) {
+      P.Part = N;
+      V.Sources.push_back(P);
+    } else {
+      for (P.Part = 1; P.Part <= N; ++P.Part)
+        V.Parts.emplace_back(P);
+    }
+    return V;
+  }
+  bool empty() const { return Parts.empty() && Sources.empty(); }
+  const Value *part(unsigned I) const {
+    if (!I || (I == 1 && Parts.empty()))
+      return this;
+    return I <= Parts.size() ? &Parts[I - 1] : nullptr;
+  }
   bool operator==(const Value &V) const {
-    return Sources == V.Sources && Anchors == V.Anchors &&
+    return Parts == V.Parts && Sources == V.Sources && Anchors == V.Anchors &&
            Parents == V.Parents && Pinned == V.Pinned && Partial == V.Partial &&
            Selection == V.Selection && Dead == V.Dead &&
            Callback == V.Callback && Captures == V.Captures &&
@@ -1231,8 +1387,14 @@ struct Value {
     return Sources.size() == 1 && Sources.front().identifiesSequence();
   }
   void merge(const Value &V) {
-    if (Sources.empty()) {
+    if (empty()) {
       *this = V;
+      return;
+    }
+    if (!Parts.empty()) {
+      assert(Parts.size() == V.Parts.size());
+      for (unsigned I = 0; I != Parts.size(); ++I)
+        Parts[I].merge(V.Parts[I]);
       return;
     }
     if (Selection != V.Selection || Sources != V.Sources)
@@ -1412,8 +1574,11 @@ struct State {
     return Loans == S.Loans && Collections == S.Collections;
   }
   template <class Action> void forEachLoan(Action Visit) {
-    for (auto &[Key, Loan] : Loans)
+    for (auto &[Key, Loan] : Loans) {
       Visit(Loan);
+      for (auto &Part : Loan.Parts)
+        Visit(Part);
+    }
     for (auto &[Key, Data] : Collections)
       for (auto &Item : Data.Items)
         Visit(Item);
@@ -1531,14 +1696,22 @@ class Checker {
       Static.Literal = L;
       return Static;
     }
-    for (unsigned I = 0; I < Inputs.size(); ++I)
-      if (P.sameRoot(Inputs[I].Sources.front())) {
+    for (unsigned I = 0; I < Inputs.size(); ++I) {
+      if (Inputs[I].Object && P == *Inputs[I].Object) {
+        Path Storage{I};
+        Storage.Object = true;
+        return Storage;
+      }
+      if (auto *V = Inputs[I].part(P.Part);
+          V && !V->Sources.empty() && P.sameRoot(V->Sources.front())) {
         bool Origin =
             P.Incoming && I < Function->getNumParams() + hasReceiver(Function);
         Path Result{I, Origin, P.Path};
+        Result.Part = P.Part;
         Result.BoundAny = P.Any;
         return Result;
       }
+    }
     error(Loc, "cannot express a dependent lifetime requirement");
     return {0};
   }
@@ -1578,6 +1751,21 @@ class Checker {
   }
 
   void use(const Value &V, SourceLocation Loc) {
+    for (const auto &Part : V.Parts)
+      use(Part, Loc);
+    for (const auto &Source : V.Sources) {
+      if (!Source.Part || Failed)
+        continue;
+      auto P = inputPath(Source, Loc);
+      if (Failed)
+        return;
+      if (Spec.Infer) {
+        P.Projections.clear();
+        if (!llvm::is_contained(Spec.Uses, P))
+          Spec.Uses.push_back(P);
+      } else if (!Spec.needs(P.Param, P.Part))
+        error(Loc, "dependency use is not covered by 'uses'");
+    }
     if (V.Dead.isValid() && !Failed) {
       error(Loc, "use of invalidated borrow");
       S.Diag(V.Dead, diag::note_place_set) << "borrow invalidated here";
@@ -1588,7 +1776,14 @@ class Checker {
   static Value bind(const Path &P, ArrayRef<Value> Args) {
     if (P.Literal)
       return Value(Place{nullptr, P.Literal});
-    const Value &V = Args[P.Param];
+    if (P.Object) {
+      const auto &Object = Args[P.Param].Object;
+      return Object ? Value(*Object) : Value{};
+    }
+    const auto *Part = Args[P.Param].part(P.Part);
+    if (!Part)
+      return {};
+    const Value &V = *Part;
     if (P.Origin && !V.Anchors.empty()) {
       Value Target = V;
       Target.Anchors.clear();
@@ -1673,12 +1868,16 @@ class Checker {
   }
   // May-alias is enough to invalidate, but not enough to justify a contract.
   // In particular, from(v) must not conceal a dependency on v.elements.
-  bool covered(Place P, ArrayRef<Path> Allowed,
-               bool NeedsDestroy = false) const {
+  bool covered(Place P, ArrayRef<Path> Allowed, bool NeedsDestroy = false,
+               unsigned ResultPart = 0) const {
     for (const Path &X : Allowed) {
-      if (NeedsDestroy && !X.Destroys)
+      if ((ResultPart && X.ResultPart != ResultPart) ||
+          (NeedsDestroy && !X.Destroys))
         continue;
-      Place Bound = bind(X, Inputs).Sources.front();
+      Value V = bind(X, Inputs);
+      if (V.Sources.empty())
+        continue;
+      Place Bound = V.Sources.front();
       if (Bound == P || ((X.Destroys || Bound.Any) && Bound.contains(P)))
         return true;
     }
@@ -1860,8 +2059,7 @@ class Checker {
     bool Output = Spec.Rebind &&
                   D.first == Function->getParamDecl(Spec.Rebind->first.Param);
     if (!D.first || !Slots.count(D) ||
-        (D.first->getType()->isReferenceType() && !Output) ||
-        V.Sources.empty()) {
+        (D.first->getType()->isReferenceType() && !Output) || V.empty()) {
       error(LHS->getExprLoc(), "unmodeled write through a borrow slot");
       return {};
     }
@@ -1874,6 +2072,12 @@ class Checker {
   void reportContract() const;
   void checkResult(const Expr *E, SourceLocation Loc) {
     Value V = eval(E);
+    if (V.Parts.empty())
+      return checkResultPart(V, Loc, 0);
+    for (unsigned I = 0; I < V.Parts.size(); ++I)
+      checkResultPart(V.Parts[I], Loc, I + 1);
+  }
+  void checkResultPart(const Value &V, SourceLocation Loc, unsigned Part) {
     if (V.Pinned || !V.Parents.empty())
       error(Loc, "cannot export a parent-dependent handle");
     if (V.Callback) {
@@ -1904,10 +2108,11 @@ class Checker {
     for (Place P : V.Sources) {
       if ((!P.external() &&
            !(Spec.Infer && isa_and_nonnull<StringLiteral>(P.Temporary))) ||
-          (!Spec.Infer && !covered(P, Spec.From)))
+          (!Spec.Infer && !covered(P, Spec.From, false, Part)))
         error(Loc, "returned borrow is not covered by 'from'");
       else if (Spec.Infer) {
         Path Source = inputPath(P, Loc);
+        Source.ResultPart = Part;
         if (!llvm::is_contained(Spec.From, Source))
           Spec.From.push_back(Source);
       }
@@ -1917,6 +2122,34 @@ class Checker {
                 const Value *Object, bool Initializing, SourceLocation Loc);
   Value adapt(const Contract &C, ArrayRef<Value> Args, SourceLocation Loc);
   Value eval(const Expr *E, const Value *Init = nullptr);
+  // Delay reading a named handle passed by reference until the selected
+  // operation supplies its requirements. Never skip evaluating a call,
+  // conversion or by-value copy in order to do this.
+  Value argument(const Expr *E) {
+    if (!E->isGLValue() || !handle(E->getType()))
+      return eval(E);
+    // IgnoreParenImpCasts would drop the materialization itself.
+    auto *Base = E->IgnoreParens();
+    while (auto *C = dyn_cast<ImplicitCastExpr>(Base)) {
+      if (C->getCastKind() != CK_NoOp)
+        break;
+      Base = C->getSubExpr()->IgnoreParens();
+    }
+    auto Key = slot(Base);
+    Value V;
+    if (isa<DeclRefExpr>(Base) && Slots.count(Key) &&
+        !Slots.at(Key).Parts.empty())
+      V = Slots.at(Key);
+    else
+      V = eval(E);
+    V.Object.reset();
+    if (auto *Temp = dyn_cast<MaterializeTemporaryExpr>(Base))
+      V.Object =
+          Place{dyn_cast_or_null<VarDecl>(Temp->getExtendingDecl()), Temp};
+    else if (Key.first && !Key.second && V.Anchors.empty())
+      V.Object = Place{Key.first};
+    return V;
+  }
   Value call(const CallExpr *E, const Value *Replacement = nullptr,
              const Value *Init = nullptr);
   Value replaceElement(const CallExpr *E, ArrayRef<Value> Args,
@@ -2015,7 +2248,7 @@ public:
       Self.Receiver = true;
       Self.Incoming = handle(
           cast<CXXMethodDecl>(Function)->getFunctionObjectParameterType());
-      Inputs.emplace_back(Self);
+      Inputs.push_back(Value::input(Self, inputType(Function, 0)));
       Slots[{}] = Inputs.back();
       trackContents(
           nullptr,
@@ -2024,7 +2257,7 @@ public:
     for (auto *P : Function->parameters()) {
       Place Root{P};
       Root.Incoming = handle(P->getType());
-      Inputs.emplace_back(Root);
+      Inputs.push_back(Value::input(Root, P->getType()));
       if (Root.Incoming || P->getType()->isReferenceType())
         Slots[{P, nullptr}] = Inputs.back();
       if (P->getType()->isReferenceType())
@@ -2060,6 +2293,39 @@ public:
         } else
           statement(Init->getInit());
       }
+    } else if (Ctor && !dependencies(outputType(Ctor)).empty()) {
+      // Each representation pointer must establish its own named result.
+      // No later initializer may invalidate an already established field.
+      auto *D = Ctor->getParent();
+      auto *Body = dyn_cast<CompoundStmt>(Ctor->getBody());
+      if (!Body || !Body->body_empty() || D->getNumBases() ||
+          Ctor->getNumCtorInitializers() !=
+              std::distance(D->field_begin(), D->field_end())) {
+        error(Ctor->getLocation(), "unsupported dependency initialization");
+        return;
+      }
+      SmallVector<bool, 4> Seen(dependencies(outputType(Ctor)).size());
+      for (auto *Init : Ctor->inits()) {
+        auto *Field = Init->getMember();
+        auto *A = Field ? Field->getAttr<LifetimePointsIntoAttr>() : nullptr;
+        unsigned Part =
+            A ? dependency(outputType(Ctor), A->getRegion()->getName()) : 0;
+        if (!Part || !Field->getType()->isPointerType()) {
+          error(Init->getSourceLocation(),
+                "expected a pointer mapped to a dependency");
+          return;
+        }
+        Seen[Part - 1] = true;
+        Value V = eval(Init->getInit());
+        if (Mutations || Failed) {
+          error(Init->getSourceLocation(),
+                "unsupported dependency initialization");
+          return;
+        }
+        checkResultPart(V, Init->getSourceLocation(), Part);
+      }
+      if (llvm::is_contained(Seen, false))
+        error(Ctor->getLocation(), "incomplete result dependencies");
     } else if (Ctor) {
       // Constructor initializers execute outside the CompoundStmt. The new
       // handle's carried loan is the result, even though the return type is
@@ -2100,7 +2366,11 @@ void Checker::reportContract() const {
       OS << "static-storage";
       return;
     }
-    if (P.Origin)
+    if (P.ResultPart)
+      OS << regionName(
+                dependencies(outputType(Function))[P.ResultPart - 1]->getName())
+         << " = ";
+    if (P.Origin && !P.Part)
       OS << "origin(";
     if (P.Param == Path::Result)
       OS << "result";
@@ -2118,7 +2388,11 @@ void Checker::reportContract() const {
       OS << Spec.Infer->Callable->getName() << ".capture(" << V->getName()
          << ')';
     }
-    if (P.Origin)
+    if (P.Part)
+      OS << '.'
+         << regionName(dependencies(inputType(Function, P.Param))[P.Part - 1]
+                           ->getName());
+    else if (P.Origin)
       OS << ')';
     for (auto X : P.Projections) {
       OS << '.';
@@ -2169,12 +2443,28 @@ void Checker::reportContract() const {
   auto effect = [](const Path &P) {
     return P.Destroys ? "destroys" : "invalidates";
   };
+  for (const Path &P : Spec.Uses) {
+    unsigned Count = dependencies(inputType(Function, P.Param)).size();
+    for (unsigned I = 1; I <= Count; ++I)
+      if (!Spec.needs(P.Param, I)) {
+        clause("uses", P);
+        break;
+      }
+  }
   for (const Path &P : Spec.Kills)
     clause(effect(P), P);
   for (const auto &[A, B] : Spec.Separate)
     clause("disjoint", A, &B);
-  for (const auto &[A, B] : Spec.Same)
-    clause("same_sequence", A, &B);
+  auto position = [&](const Path &P) {
+    if (P.Origin && P.Projections.empty() &&
+        P.Part == sequencePart(inputType(Function, P.Param)))
+      return Path{P.Param};
+    return P;
+  };
+  for (const auto &[A, B] : Spec.Same) {
+    Path Last = position(B);
+    clause("same_sequence", position(A), &Last);
+  }
   for (const auto &R : Spec.Infer->Requires) {
     if (!Text.empty())
       OS << ", ";
@@ -2213,8 +2503,29 @@ void Checker::reportContract() const {
   }
   for (const auto &A : Spec.Infer->Anchors)
     clause("slot", A);
-  for (const Path &P : Spec.From)
-    clause("from", P);
+  // Print a complete identity mapping using the same generic shorthand
+  // accepted on declarations. A cross-type projection still names its source.
+  auto Whole = [&] {
+    QualType T = outputType(Function);
+    if (Spec.From.empty() || T->isReferenceType() || !handle(T))
+      return false;
+    unsigned I = Spec.From.front().Param;
+    if (I >= Function->getNumParams() + hasReceiver(Function) ||
+        !S.Context.hasSameUnqualifiedType(
+            T, inputType(Function, I).getNonReferenceType()))
+      return false;
+    return Spec.From.size() == std::max<size_t>(1, dependencies(T).size()) &&
+           llvm::all_of(Spec.From, [&](const Path &P) {
+             return P.Param == I && P.Origin && P.Projections.empty() &&
+                    !P.BoundAny &&
+                    (P.Part == P.ResultPart || dependencies(T).size() == 1);
+           });
+  };
+  if (Whole())
+    clause("from", Path{Spec.From.front().Param});
+  else
+    for (const Path &P : Spec.From)
+      clause("from", P);
   S.Diag(Function->getLocation(), diag::remark_place_set_contract)
       << Function << (Text.empty() ? "none" : Text);
 }
@@ -2280,8 +2591,28 @@ Value Checker::eval(const Expr *E, const Value *Init) {
          !isa<CXXThisExpr>(M->getBase()->IgnoreParenImpCasts())) ||
         Field->getType()->isReferenceType() || Field->getParent()->isUnion())
       return unsupported(E);
-    Value V = eval(M->getBase());
     const auto *Parent = cast<CXXRecordDecl>(Field->getParent());
+    if (Parent->hasAttr<LifetimeDependsOnAttr>()) {
+      auto *A = Field->getAttr<LifetimePointsIntoAttr>();
+      QualType T = S.Context.getCanonicalTagType(Parent);
+      if (A && handle(T) && supportedHandle(Field->getType()) &&
+          Field->getType()->isPointerType()) {
+        unsigned I = dependency(T, A->getRegion()->getName());
+        Value Base;
+        if (isa<CXXThisExpr>(M->getBase()->IgnoreParenImpCasts()) &&
+            Calls.empty() && Slots.count({}))
+          Base = Slots.at({});
+        else
+          Base = argument(M->getBase());
+        if (I && Base.part(I)) {
+          Value V = *Base.part(I);
+          use(V, E->getExprLoc());
+          return V;
+        }
+      }
+      return unsupported(E);
+    }
+    Value V = eval(M->getBase());
     if (Parent->hasAttr<LifetimeHandleAttr>()) {
       if (Field != borrowField(Parent))
         return unsupported(E);
@@ -2429,7 +2760,7 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     Value Other = eval(C->getFalseExpr());
     if (Result.Callback || Other.Callback || Before != Mutations ||
         ((C->isGLValue() || handle(C->getType())) &&
-         (Result.Sources.empty() || Other.Sources.empty())))
+         (Result.empty() || Other.empty())))
       return unsupported(E);
     Result.merge(Other);
     return Result;
@@ -2529,7 +2860,7 @@ Value Checker::call(const CallExpr *E, const Value *Replacement,
   unsigned Before = Mutations;
   SmallVector<Value, 4> Args;
   if (Member)
-    Args.push_back(eval(Member->getImplicitObjectArgument()));
+    Args.push_back(argument(Member->getImplicitObjectArgument()));
   // Forwarders may adapt the receiver's value category.
   // The capture slots already describe that receiver; evaluate only the
   // actual invocation arguments, not the verified reference adapter again.
@@ -2550,7 +2881,7 @@ Value Checker::call(const CallExpr *E, const Value *Replacement,
       eval(Arg, &Site);
       Args.push_back(Site);
     } else {
-      Args.push_back(eval(Arg));
+      Args.push_back(argument(Arg));
       if (Independent) {
         // A transfer may only be sequenced against independent scalar reads.
         const Expr *A = Arg->IgnoreParenImpCasts();
@@ -3672,6 +4003,18 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     error(Loc, "cannot project a call requiring caller slots");
     return {};
   }
+  if (llvm::any_of(Args, [](const Value &V) { return !V.Parts.empty(); })) {
+    if (C.Infer && C.Infer->Status == Inference::Pending)
+      Checker(S, Specs, F, C).run();
+    for (unsigned I = 0; I != Args.size(); ++I) {
+      const Value &V = Args[I];
+      for (unsigned J = 0; J != V.Parts.size(); ++J)
+        if (C.needs(I, J + 1))
+          use(V.Parts[J], Loc);
+    }
+    if (Failed)
+      return {};
+  }
   if (C.Project) {
     if (Projections.size() >= 32 || llvm::is_contained(Projections, F)) {
       error(Loc, "recursive lifetime projection");
@@ -3930,6 +4273,9 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   if (C.Infer && C.Infer->ReturnsCallable)
     return Args[hasReceiver(F) + C.Infer->Callable->getFunctionScopeIndex()];
   Value Result;
+  unsigned N = dependencies(outputType(F)).size();
+  if (N > 1 && !F->getReturnType()->isReferenceType())
+    Result.Parts.resize(N);
   for (const Path &P : C.From) {
     Value V = bindResult(P, Args, F->getReturnType());
     // Primitive accessors name the slot. Inferred results already separate
@@ -3948,7 +4294,7 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
     } else if (!F->getReturnType()->isReferenceType() ||
                !handle(F->getReturnType()))
       V.Anchors.clear();
-    if (V.Sources.empty()) {
+    if (V.empty()) {
       error(Loc, "cannot establish result origin");
       return {};
     }
@@ -3956,8 +4302,14 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
       V.Parents.clear();
       V.Pinned = false;
     }
-    Result.merge(V);
+    if (N > 1 && P.ResultPart)
+      Result.Parts[P.ResultPart - 1].merge(V);
+    else
+      Result.merge(V);
   }
+  if (llvm::any_of(Result.Parts,
+                   [](const Value &Part) { return Part.empty(); }))
+    error(Loc, "incomplete result dependencies");
   if (C.Infer)
     for (const auto &P : C.Infer->Anchors) {
       auto Slot = bind(P, Args);
@@ -4391,7 +4743,7 @@ void Checker::declare(const VarDecl *D) {
       error(D->getLocation(), "unsupported stored capture");
     Slots[{D, nullptr}] = V;
   } else if (T->isReferenceType() || handle(T)) {
-    if (V.Sources.empty())
+    if (V.empty())
       error(D->getLocation(), "cannot establish borrow origin");
     // A declaration inside a loop or a contextual callee may execute again
     // with a different selection. Its AST identity is not a stable witness.
@@ -4594,8 +4946,29 @@ bool Checker::statement(const Stmt *St) {
 } // namespace
 
 void clang::checkPlaceSetInvariant(Sema &S, const CXXRecordDecl *Record) {
+  QualType T = S.Context.getCanonicalTagType(Record);
+  if (auto *A = Record->getAttr<LifetimeDependsOnAttr>()) {
+    unsigned I = 0;
+    for (const auto *Name : A->places()) {
+      if (regionName(Name->getName()) == "any" ||
+          dependency(T, Name->getName()) != ++I) {
+        S.Diag(A->getLocation(), diag::err_place_set)
+            << "duplicate or reserved dependency name";
+        break;
+      }
+    }
+    if (Record->isUnion() || Record->hasAttr<LifetimeOwnsAttr>() ||
+        Record->hasAttr<LifetimeRegionAttr>() ||
+        Record->hasAttr<LifetimeRegionAliasAttr>())
+      S.Diag(A->getLocation(), diag::err_place_set)
+          << "cannot mix owned regions and named dependencies";
+  }
+  if (auto *A = Record->getAttr<LifetimeSequenceAttr>())
+    if (!sequencePart(T))
+      S.Diag(A->getLocation(), diag::err_place_set)
+          << "sequence must name a dependency";
   if (auto *A = invariant(Record))
-    if (!resolveInvariant(S.Context.getCanonicalTagType(Record)))
+    if (!resolveInvariant(T))
       S.Diag(A->getLocation(), diag::err_place_set)
           << "invalid storage invariant";
 }

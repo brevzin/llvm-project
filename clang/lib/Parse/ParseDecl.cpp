@@ -729,6 +729,7 @@ unsigned Parser::ParseClangAttributeArgs(
   default:
     return ParseAttributeArgsCommon(AttrName, AttrNameLoc, Attrs, EndLoc,
                                     ScopeName, ScopeLoc, Form);
+  case ParsedAttr::AT_LifetimeDependsOn:
   case ParsedAttr::AT_LifetimeOwns:
   case ParsedAttr::AT_LifetimeRegionAlias: {
     // owns(name, type-id ...opt [, disjoint]) and region_alias(name, field.region).
@@ -744,11 +745,19 @@ unsigned Parser::ParseClangAttributeArgs(
       Args.push_back(ParseIdentifierLoc());
       return true;
     };
-    if (!Identifier() || ExpectAndConsume(tok::comma)) {
+    if (!Identifier() || (AttrKind != ParsedAttr::AT_LifetimeDependsOn &&
+                          ExpectAndConsume(tok::comma))) {
       Parens.skipToEnd();
       return 0;
     }
-    if (AttrKind == ParsedAttr::AT_LifetimeOwns) {
+    if (AttrKind == ParsedAttr::AT_LifetimeDependsOn) {
+      while (TryConsumeToken(tok::comma)) {
+        if (!Identifier()) {
+          Parens.skipToEnd();
+          return 0;
+        }
+      }
+    } else if (AttrKind == ParsedAttr::AT_LifetimeOwns) {
       SourceLocation Loc = Tok.getLocation();
       TypeResult Type = ParseTypeName();
       if (Type.isUsable() && Tok.is(tok::ellipsis))
@@ -789,7 +798,7 @@ unsigned Parser::ParseClangAttributeArgs(
     while (Depth || Tok.isNot(tok::r_paren)) {
       if (!Tok.isOneOf(tok::identifier, tok::kw_this, tok::period, tok::comma,
                        tok::l_paren, tok::r_paren, tok::l_square, tok::r_square,
-                       tok::numeric_constant, tok::ellipsis)) {
+                       tok::numeric_constant, tok::ellipsis, tok::equal)) {
         Diag(Tok.getLocation(), diag::err_expected) << tok::identifier;
         SkipUntil(tok::r_paren, StopAtSemi);
         return 0;

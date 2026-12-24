@@ -7961,6 +7961,24 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
         S.Context, AL.getArgAsIdent(0)->getIdentifierInfo(),
         AL.getNumArgs() == 2 ? AL.getArgAsExpr(1) : nullptr, AL));
     break;
+  case ParsedAttr::AT_LifetimeDependsOn: {
+    if (!AL.checkAtLeastNumArgs(S, 1))
+      break;
+    SmallVector<const IdentifierInfo *, 4> Places;
+    for (unsigned I = 0; I < AL.getNumArgs(); ++I)
+      Places.push_back(AL.getArgAsIdent(I)->getIdentifierInfo());
+    D->addAttr(LifetimeDependsOnAttr::Create(S.Context, Places.data(),
+                                              Places.size(), AL));
+    break;
+  }
+  case ParsedAttr::AT_LifetimeSequence:
+    if (!AL.isArgIdent(0)) {
+      S.Diag(AL.getLoc(), diag::err_place_set) << "expected a dependency name";
+      break;
+    }
+    D->addAttr(LifetimeSequenceAttr::Create(
+        S.Context, AL.getArgAsIdent(0)->getIdentifierInfo(), AL));
+    break;
   case ParsedAttr::AT_LifetimeHandle:
     D->addAttr(LifetimeHandleAttr::Create(
         S.Context, AL.getNumArgs() ? AL.getArgAsExpr(0) : nullptr, AL));

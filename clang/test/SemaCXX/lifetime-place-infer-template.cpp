@@ -3,7 +3,7 @@
 // RUN: %clang_cc1 -std=c++26 -fsyntax-only -Rlifetime-contract -verify=expected,inspect -verify-ignore-unexpected=remark %s
 
 template <class I> [[clang::lifetime_checked(infer)]]
-I copy_loop(I first, I last, I out) { // inspect-remark {{same_sequence(origin(first), origin(last)), from(origin(out))}}
+I copy_loop(I first, I last, I out) { // inspect-remark {{same_sequence(first, last), from(out)}}
   for (; first != last; ++first, (void)++out)
     *out = *first;
   return out;

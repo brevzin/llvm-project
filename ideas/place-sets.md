@@ -1747,6 +1747,43 @@ same owner. Clearing and refilling a vector before returning it does not
 revive a loan into the old generation. No result-storage flow is inferred
 from a borrowed return type or from the spelling of `move` alone.
 
+### Step 40: name dependencies, not types
+
+```cpp
+struct [[clang::depends_on(nodes, order), clang::sequence(order)]] Cursor {
+    [[clang::points_into(nodes)]] int* current;
+    [[clang::points_into(order)]] int* link;
+
+    [[clang::returns_from(this.nodes)]] int& read() const { return *current; }
+    [[clang::uses(this.nodes), clang::returns_from(this.nodes)]]
+    int& peek() const { return *current; }
+};
+```
+
+`read` requires both dependencies but only lends `nodes`. `peek` needs
+only `nodes`. In an inferred body, reading a pointer mapped with `points_into`
+infers the latter contract. The named dependencies are a product: each has
+its own set of possible sources, validity, and sequence identity. Copies and
+control-flow joins preserve that distinction. No C++ template argument,
+overload, mangling, or runtime representation changes.
+
+* **Representation:** `depends_on` introduces names. One dependency is its
+  own sequence role; multiple names require an explicit `sequence` to use
+  the generic comparison. `origin(h)` still works for a single dependency.
+* **Preconditions:** absent a narrower `uses` clause, an explicit interface
+  requires all dependencies of that input. A definition may not access one
+  that it omitted. `same_sequence(first, last)` compares the selected roles,
+  not all the dependencies or the identities of the handle objects.
+* **Effects:** `invalidates` and `destroys` act on the underlying storage.
+* **Postconditions:** `returns_from(nodes = m.nodes, order = m.order)` binds
+  the components independently. For a same-type value result, `from(first)`
+  preserves the full mapping. On the right of a named binding, `this` names
+  the receiver object and `this.data` its dependency named `data`.
+
+See the [header-free controls](../clang/test/SemaCXX/lifetime-place-dependencies.cpp).
+The prototype supports named pointer representations and direct mappings,
+not arbitrary nested products or storing multi-dependency values in collections.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)
