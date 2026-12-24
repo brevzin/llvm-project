@@ -240,7 +240,7 @@ public:
   _LIBCPP_VECTOR_DEFAULT_ALLOCATOR
   _LIBCPP_LIFETIME_WHEN((ranges::forward_range<_Range> || ranges::sized_range<_Range>) &&
                         __lifetime_range<remove_cvref_t<_Range>>::value)
-  _LIBCPP_LIFETIME_TRUSTED(__copies__(__range))
+  _LIBCPP_LIFETIME_TRUSTED(__copies__(this.__elements__, __range))
   _LIBCPP_HIDE_FROM_ABI constexpr vector(
       from_range_t, _Range&& __range, const allocator_type& __alloc = allocator_type())
       : __alloc_(__alloc) {
@@ -285,7 +285,7 @@ public:
   _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI ~vector() { __destroy_vector (*this)(); }
 
-  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__copies__(__x.__elements__))
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__copies__(this.__elements__, __x.__elements__))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector(const vector& __x)
       : __alloc_(__alloc_traits::select_on_container_copy_construction(__x.__alloc_)) {
     __init_with_size(__x.__begin_, __x.__end_, __x.size());
@@ -295,11 +295,11 @@ public:
       : __alloc_(__a) {
     __init_with_size(__x.__begin_, __x.__end_, __x.size());
   }
-  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__copies__(__x.__elements__), __returns_from__(this))
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__copies__(this.__elements__, __x.__elements__), __returns_from__(this))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector& operator=(const vector& __x);
 
 #ifndef _LIBCPP_CXX03_LANG
-  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__copies__(__il))
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__copies__(this.__elements__, __il))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector(initializer_list<value_type> __il) {
     __init_with_size(__il.begin(), __il.end(), __il.size());
   }
@@ -310,7 +310,7 @@ public:
     __init_with_size(__il.begin(), __il.end(), __il.size());
   }
 
-  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__copies__(__il), __returns_from__(this))
+  _LIBCPP_VECTOR_DEFAULT_ALLOCATOR _LIBCPP_LIFETIME_TRUSTED(__copies__(this.__elements__, __il), __returns_from__(this))
   _LIBCPP_CONSTEXPR_SINCE_CXX20 _LIBCPP_HIDE_FROM_ABI vector& operator=(initializer_list<value_type> __il) {
     assign(__il.begin(), __il.end());
     return *this;

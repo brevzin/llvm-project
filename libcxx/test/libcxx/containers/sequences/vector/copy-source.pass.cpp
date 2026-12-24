@@ -22,7 +22,7 @@ struct Element {
 };
 
 #if TEST_STD_VER >= 23
-// copies(range) constructs from exactly what the iterator yields. With a known
+// copies(this.elements, range) constructs from exactly what the iterator yields. With a known
 // size nothing is relocated. The input-only path has no contract because it is.
 void from_range() {
   std::vector<Element> src(3);

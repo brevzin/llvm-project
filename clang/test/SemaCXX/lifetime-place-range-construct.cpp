@@ -15,7 +15,7 @@ template<class T>
 struct [[clang::owns(items, T, disjoint)]] Bag {
   [[clang::lifetime_checked(trusted, empty(this.items))]] Bag();
   template<class R>
-  [[clang::lifetime_checked(trusted, copies(range))]] Bag(tag_t, R &&range);
+  [[clang::lifetime_checked(trusted, copies(this.items, range))]] Bag(tag_t, R &&range);
 
   [[clang::lifetime_checked(trusted, returns_from(this.items))]] T &operator[](unsigned i);
   [[clang::lifetime_checked(trusted, clears(this.items))]] void clear();

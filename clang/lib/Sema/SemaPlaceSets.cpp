@@ -816,7 +816,10 @@ struct Contract : Effects {
     if (Trusted && take("copies")) {
       auto *M = dyn_cast<CXXMethodDecl>(F);
       auto *Ctor = dyn_cast<CXXConstructorDecl>(F);
-      if (!M || ForwardPack || !take("("))
+      Path Dst;
+      if (!M || ForwardPack || !take("(") || word() != "this" ||
+          !path(Dst, Construction) || Dst.Projections.size() != 1 ||
+          !Dst.Any.isNull() || !take(","))
         return false;
       if (!Ctor && (!Offset || M->getOverloadedOperator() != OO_Equal ||
                     !M->getReturnType()->isLValueReferenceType() ||
@@ -824,7 +827,7 @@ struct Contract : Effects {
                         M->getReturnType().getNonReferenceType(),
                         M->getFunctionObjectParameterType())))
         return false;
-      auto *A = singleRegion(M->getParent());
+      auto *A = typedRegion(Dst.Projections);
       if (!A)
         return false;
       if (Text.split(' ').second.starts_with(". ")) {
@@ -3572,7 +3575,7 @@ static Expr *rangeElement(Sema &S, Expr *Range, SourceLocation Loc) {
   return Element.isUsable() ? Element.get() : nullptr;
 }
 
-// copies(range) promises T(*it) for each element, in order, with otherwise
+// copies(this.region, range) promises T(*it) for each element, in order, with otherwise
 // lifetime-neutral iteration. As with writes(out, in), it does *not* promise
 // that either half is harmless. Check the read and the construction it feeds
 // zero or more times. A temporary element dies before the next one is read.

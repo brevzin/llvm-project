@@ -14,7 +14,7 @@ struct [[clang::lifetime_handle]] View {
 };
 struct [[clang::owns(entries, View, disjoint)]] List {
   [[clang::lifetime_checked(trusted, empty(this.entries))]] List();
-  [[clang::lifetime_checked(trusted, copies(src.entries))]] List(const List &src);
+  [[clang::lifetime_checked(trusted, copies(this.entries, src.entries))]] List(const List &src);
   [[clang::lifetime_checked(trusted, transfers(src.entries, this.entries))]] List(List &&src);
   template <class T> using Move = T &&;
   template <class... Args>

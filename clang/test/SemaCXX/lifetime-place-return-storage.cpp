@@ -6,7 +6,7 @@ struct [[clang::owns(items, int, disjoint)]] Box {
   [[clang::lifetime_checked(trusted, empty(this.items))]] Box();
   [[clang::lifetime_checked(trusted)]] Box(int);
   Box(double);
-  [[clang::lifetime_checked(trusted, copies(src.items))]] Box(const Box &src);
+  [[clang::lifetime_checked(trusted, copies(this.items, src.items))]] Box(const Box &src);
   [[clang::lifetime_checked(trusted, transfers(src.items, this.items))]] Box(Box &&src);
   [[clang::lifetime_checked(trusted, returns_from(this.items))]] int &item();
   [[clang::lifetime_checked(trusted, destroys(this.items))]] void reset();

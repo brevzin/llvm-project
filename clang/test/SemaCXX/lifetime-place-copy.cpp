@@ -26,8 +26,8 @@ struct Greedy {
 
 template<class T>
 struct [[clang::owns(data, T, disjoint)]] Batch {
-  [[clang::lifetime_checked(trusted, copies(src.data))]] Batch(const Batch &src);
-  [[clang::lifetime_checked(trusted, copies(src.data), returns_from(this))]]
+  [[clang::lifetime_checked(trusted, copies(this.data, src.data))]] Batch(const Batch &src);
+  [[clang::lifetime_checked(trusted, copies(this.data, src.data), returns_from(this))]]
   Batch &operator=(const Batch &src);
 };
 

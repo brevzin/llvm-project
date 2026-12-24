@@ -39,6 +39,11 @@ struct [[clang::depends_on(elements)]] iter {
     [[clang::returns_from(elements = origin(q))]]
     explicit iter(T* q) : p(q) {}
 
+    template<class U>
+    requires std::is_same_v<const U, T>
+    [[clang::returns_from(elements = other.elements)]]
+    iter(const iter<U>& other) : p(other.p) {}
+
     [[clang::returns_from(this.elements)]]
     T& operator*() const { return *p; }
 
@@ -69,21 +74,27 @@ public:
     [[clang::lifetime_checked(trusted, empty(this.elements))]]
     vector();
 
-    [[clang::lifetime_checked(trusted, copies(init))]]
+    [[clang::lifetime_when(__is_arithmetic(T)), clang::lifetime_checked(trusted)]]
+    explicit vector(size_type n);
+
+    [[clang::lifetime_when(__is_arithmetic(T)), clang::lifetime_checked(trusted)]]
+    vector(size_type n, const T& value);
+
+    [[clang::lifetime_checked(trusted, copies(this.elements, init))]]
     vector(std::initializer_list<T> init);
 
-    [[clang::lifetime_checked(trusted, copies(src.elements))]]
+    [[clang::lifetime_checked(trusted, copies(this.elements, src.elements))]]
     vector(const vector& src);
 
     // The iterator's operator* determines the source of each element.
     template<std::ranges::forward_range R>
-    [[clang::lifetime_checked(trusted, copies(range))]]
+    [[clang::lifetime_checked(trusted, copies(this.elements, range))]]
     vector(std::from_range_t, R&& range);
 
-    [[clang::lifetime_checked(trusted, copies(src.elements), returns_from(this))]]
+    [[clang::lifetime_checked(trusted, copies(this.elements, src.elements), returns_from(this))]]
     vector& operator=(const vector& src);
 
-    [[clang::lifetime_checked(trusted, copies(init), returns_from(this))]]
+    [[clang::lifetime_checked(trusted, copies(this.elements, init), returns_from(this))]]
     vector& operator=(std::initializer_list<T> init);
 
     [[clang::lifetime_checked(trusted, transfers(src.elements, this.elements))]]
@@ -147,6 +158,13 @@ public:
     [[clang::lifetime_checked(effects_of)]]
     void push_back(T&& x) { emplace_back(std::move(x)); }
 
+    [[clang::lifetime_checked(trusted, destroys(this.elements))]]
+    void pop_back();
+
+    [[clang::lifetime_checked(trusted, same_sequence(pos, this.elements),
+                              destroys(this.elements), returns_from(this.elements))]]
+    iterator erase(const_iterator pos);
+
     [[clang::lifetime_checked(trusted, exchanges(other.elements, this.elements))]]
     void swap(vector& other);
 };
@@ -159,7 +177,7 @@ void zero(V::iterator first, V::iterator last) {
 static_assert(std::forward_iterator<V::iterator>);
 
 void example() {
-    V v{1, 2, 3};
+    V v(3, 42);
     zero(v.begin(), v.end());
     v.push_back(v[0]);
     v.push_back(42);
@@ -167,6 +185,9 @@ void example() {
     V w = std::move(v);
     v.clear();
     ++x;
+    auto it = w.erase(w.begin());
+    ++*it;
+    w.pop_back();
 }
 
 void copies() {
@@ -213,6 +234,23 @@ void stale() {
     auto i = v.begin();
     v.clear(); // expected-note {{dependency invalidated here}}
     ++*i; // expected-error {{use of invalidated dependency}}
+}
+void stale_after_pop() {
+    V v(2, 1);
+    int& x = v.back();
+    v.pop_back(); // expected-note {{dependency invalidated here}}
+    ++x; // expected-error {{use of invalidated dependency}}
+}
+void stale_after_erase() {
+    V v{1, 2};
+    auto old = v.begin();
+    auto fresh = v.erase(old); // expected-note {{dependency invalidated here}}
+    ++*fresh;
+    ++*old; // expected-error {{use of invalidated dependency}}
+}
+void wrong_erase() {
+    V a{1}, b{2};
+    a.erase(b.begin()); // expected-error {{cannot prove arguments belong to the same sequence}}
 }
 #endif
 } // namespace blog

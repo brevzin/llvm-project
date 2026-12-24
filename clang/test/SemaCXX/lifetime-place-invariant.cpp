@@ -5,7 +5,7 @@
 
 struct [[clang::owns(data, int, disjoint)]] Page {
   [[clang::lifetime_checked(trusted)]] Page();
-  [[clang::lifetime_checked(trusted, copies(p.data))]] Page(const Page &p);
+  [[clang::lifetime_checked(trusted, copies(this.data, p.data))]] Page(const Page &p);
   [[clang::lifetime_checked(trusted, transfers(p.data, this.data))]] Page(Page &&p);
   [[clang::lifetime_checked(trusted, destroys(this.data))]] void reset();
 };
@@ -16,7 +16,7 @@ struct [[clang::lifetime_handle]] Link {
 };
 struct [[clang::owns(items, Link, disjoint)]] Chain {
   [[clang::lifetime_checked(trusted, empty(this.items))]] Chain();
-  [[clang::lifetime_checked(trusted, copies(c.items))]] Chain(const Chain &c);
+  [[clang::lifetime_checked(trusted, copies(this.items, c.items))]] Chain(const Chain &c);
   [[clang::lifetime_checked(trusted, transfers(c.items, this.items))]] Chain(Chain &&c);
   template<class T> using Move = T &&;
   template<class... Args>

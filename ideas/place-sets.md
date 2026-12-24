@@ -174,10 +174,11 @@ modes and library delegation primitives for container/range internals.
   multiple comma-separated sources (`returns_from(x, y)`), named component
   mappings (`returns_from(nodes = this.nodes, order = this)`), or a same-type
   handle shorthand (`returns_from(first)` preserves all components of `first`).
-* **`copies(src)`** says every new element is constructed from an element of
-  `src` (a braced `initializer_list`, another owner's region, or a range). The
-  checker resolves and checks the actual element constructors/assignments
-  (and rejects types whose copy behavior differs between `T&` and `const T&`).
+* **`copies(this.elements, src)`** says every new element in `this.elements` is
+  constructed from an element of `src` (a braced `initializer_list`, another
+  owner's region, or a range). The checker resolves and checks the actual
+  element constructors/assignments (and rejects types whose copy behavior
+  differs between `T&` and `const T&`).
 * **`transfers(src.elements, this.elements)`** / **`exchanges(other.elements, this.elements)`**
   promises that a move transfers an existing `disjoint` allocation to the new
   owner (or a swap exchanges both simultaneously), renaming live dependencies to
@@ -465,7 +466,7 @@ for header-free owners.
   `filter_view` or `split_view` iterator needs only the underlying elements,
   while incrementing still needs the live parent (`lazy.cpp`).
 * **Constructing from ranges:** `vector(std::from_range, r)` uses
-  `copies(range)`, evaluating what `*r.begin()` actually yields—including
+  `copies(this.elements, range)`, evaluating what `*r.begin()` actually yields—including
   evaluating a lazy `transform` lambda at the read—so
   `vector<string_view>(from_range, words | transform([](const string& s){ return s; }))`
   is rejected as storing views of temporaries (`ranges.cpp`).
@@ -478,7 +479,7 @@ for header-free owners.
   `back_insert_iterator` to `push_back`), and repeated callback effects with
   per-value symbolic capture bindings (reporting the exact loop increment inside
   libc++ on reentrant invalidation).
-* **Copying:** `copies(src.elements)` / `copies(init)` on `vector` copy
+* **Copying:** `copies(this.elements, src.elements)` / `copies(this.elements, init)` on `vector` copy
   construction and copy assignment checks the actual element constructors and
   assignments (both `const T&` and `T&` must select the same overload for
   container copies), replacing arithmetic whitelists.

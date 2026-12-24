@@ -21,9 +21,10 @@ It also tests `count`, `uniq -c` and the examples below.
 ## A minimal annotated vector
 
 [vector.cpp](vector.cpp) is a **compile-only** interface sketch with checked
-iterator operations and trusted storage primitives. It uses `copies(init)`
-for the initializer list, `copies(src.elements)` for the vector and
-`copies(range)` for `from_range`. The first two on assignment additionally
+iterator operations and trusted storage primitives. It uses
+`copies(this.elements, init)` for the initializer list,
+`copies(this.elements, src.elements)` for the vector and
+`copies(this.elements, range)` for `from_range`. The first two on assignment additionally
 check possible assignment into existing elements. No constructor needs an
 element-type whitelist.
 
@@ -99,7 +100,7 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking -fsyntax-only -D
 
 [ranges.cpp](ranges.cpp) builds a `vector<string_view>` from a `vector<string>`
 and from three transformations of it. The constructor's contract is just
-`copies(range)`. What the elements depend on follows from what the range yields:
+`copies(this.elements, range)`. What the elements depend on follows from what the range yields:
 
 ```cpp
 auto copies = words | std::views::transform([](const std::string& s) { return s; });
