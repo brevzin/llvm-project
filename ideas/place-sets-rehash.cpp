@@ -1,6 +1,7 @@
 // Copyright Jump Trading LLC
 // Compile only: compare two insufficient contracts with named dependencies.
-// A model of rehash, not an implementation of unordered_map.
+// A model of rehash. The third version is what std::unordered_map now uses;
+// see examples/place-sets/map.cpp.
 // build/bin/clang -cc1 -std=c++26 -flifetime-checking -verify -fsyntax-only ideas/place-sets-rehash.cpp
 
 struct [[clang::lifetime_handle]] Cursor {

@@ -57,6 +57,18 @@ struct [[clang::depends_on(elements)]] iter {
     friend bool operator==(iter a, iter b) { return a.p == b.p; }
 };
 
+template<class T>
+class vector;
+
+// copies() checks how each element is read and constructed. It trusts begin(),
+// ++ and ==, so list the ranges whose traversal is known to be harmless.
+template<class R>
+struct audited_range : std::false_type {};
+template<class T>
+struct audited_range<vector<T>> : std::true_type {};
+template<class T>
+struct audited_range<std::vector<T>> : std::negation<std::is_same<T, bool>> {};
+
 // Default allocator; no vector<bool> specialization. The checked iterator
 // bodies target arithmetic elements. Storage management is trusted.
 template<class T>
@@ -88,7 +100,8 @@ public:
 
     // The iterator's operator* determines the source of each element.
     template<std::ranges::forward_range R>
-    [[clang::lifetime_checked(trusted, copies(this.elements, range))]]
+    [[clang::lifetime_when(audited_range<std::remove_cvref_t<R>>::value),
+      clang::lifetime_checked(trusted, copies(this.elements, range))]]
     vector(std::from_range_t, R&& range);
 
     [[clang::lifetime_checked(trusted, copies(this.elements, src.elements), returns_from(this))]]
@@ -161,7 +174,9 @@ public:
     [[clang::lifetime_checked(trusted, destroys(this.elements))]]
     void pop_back();
 
-    [[clang::lifetime_checked(trusted, same_sequence(pos, this.elements),
+    // Moves the tail down with T's assignment, which these clauses don't check.
+    [[clang::lifetime_when(std::is_arithmetic<T>::value),
+      clang::lifetime_checked(trusted, same_sequence(pos, this.elements),
                               destroys(this.elements), returns_from(this.elements))]]
     iterator erase(const_iterator pos);
 
@@ -251,6 +266,27 @@ void stale_after_erase() {
 void wrong_erase() {
     V a{1}, b{2};
     a.erase(b.begin()); // expected-error {{cannot prove arguments belong to the same sequence}}
+}
+
+// The operations below could do anything, including invalidate their operands.
+struct Word { int n; Word& operator=(const Word&); };
+void unknown_assignment(vector<Word>& v, vector<Word>::const_iterator i) {
+    v.erase(i); // expected-error {{call to 'erase' has no verified lifetime contract}}
+}
+struct [[clang::depends_on(elements)]] Unknown {
+    using value_type = int;
+    using difference_type = std::ptrdiff_t;
+    [[clang::lifetime_checked(trusted, returns_from(this.elements))]] int& operator*() const;
+    Unknown& operator++();
+    Unknown operator++(int);
+    friend bool operator==(Unknown, Unknown);
+};
+struct [[clang::owns(elements, int, disjoint)]] Range {
+    [[clang::lifetime_checked(trusted, returns_from(this.elements))]] Unknown begin() const;
+    [[clang::lifetime_checked(trusted, returns_from(this.elements))]] Unknown end() const;
+};
+void unknown_traversal(Range& r) {
+    V v(std::from_range, r); // expected-error {{call to 'vector' has no verified lifetime contract}}
 }
 #endif
 } // namespace blog

@@ -107,8 +107,8 @@ modes and library delegation primitives for container/range internals.
 > macro-safe `__keyword__` spellings permitted in system headers). Common
 > clauses also have standalone attribute spellings: `[[clang::returns_from(...)]]`,
 > `[[clang::uses(...)]]`, `[[clang::invalidates(...)]]`, `[[clang::destroys(...)]]`,
-> `[[clang::disjoint(...)]]`, `[[clang::same_sequence(...)]]`, and
-> `[[clang::stores(...)]]`.
+> `[[clang::disjoint(...)]]`, and `[[clang::same_sequence(...)]]`. Every other
+> clause, including `stores`, is only valid inside `lifetime_checked(...)`.
 
 ### Representation
 
@@ -206,7 +206,7 @@ modes and library delegation primitives for container/range internals.
 | Operation | Must be live to call (`uses`) | Returned reference needs afterward (`returns_from`) |
 |---|---|---|
 | Filter iterator dereference | `elements` | `elements` |
-| [Rehash model](place-sets-rehash.cpp) dereference | `nodes` and `order` | `nodes` |
+| [`unordered_map`](../examples/place-sets/map.cpp) iterator dereference | `nodes` and `order` | `nodes` |
 
 Rehashing invalidates `order`, so you cannot dereference or advance an old
 iterator afterward—yet a reference obtained *before* rehashing remains valid.
@@ -258,7 +258,9 @@ Visible definitions infer both automatically.
   provider.
 * **`lifetime_when(cond)`:** restricts a template method's checked contract to
   specializations satisfying constant expression `cond` (e.g. default allocator)
-  without removing the overload for unchecked code.
+  without removing the overload for unchecked code. A condition that can't be
+  evaluated is false. Currently that includes variable templates, so write
+  `trait<T>::value`, not `trait_v<T>`.
 * **Container & range delegation (used in libc++):**
   `constructs(region, args...)`, `assigns(region, arg)`,
   `relocates(region, PolicyAlias)`, `one_of((arm1), (arm2))`, `writes(out, in)`, `invokes(cb, origin(i))`,
@@ -455,8 +457,8 @@ for header-free owners.
 
 * **Named dependencies:** `depends_on` + `points_into` + `sequence` let handles
   carry independent dependencies with named diagnostics
-  (`use of invalidated dependency 'limit'` in `dependencies.cpp`, and the
-  `nodes` vs. `order` rehash model in `place-sets-rehash.cpp`).
+  (`use of invalidated dependency 'limit'` in `dependencies.cpp`, and
+  `'order'` for an `unordered_map` iterator used after rehashing).
 * **Borrowed ranges:** `std::ranges::find` on `span{v}` vs. `span{V{1, 2, 3}}`
   tracks the storage *behind* the view (`borrowed.cpp`), catching delayed use of
   an iterator into a temporary vector even though `span` is a `borrowed_range`.
@@ -470,6 +472,35 @@ for header-free owners.
   evaluating a lazy `transform` lambda at the read—so
   `vector<string_view>(from_range, words | transform([](const string& s){ return s; }))`
   is rejected as storing views of temporaries (`ranges.cpp`).
+
+### Node-based containers: `std::unordered_map`
+
+The map owns two regions, and its iterators depend on both:
+
+```cpp
+class [[clang::owns(nodes, pair<const K, T>, disjoint),
+        clang::owns(order, void*, disjoint)]] unordered_map;
+class [[clang::depends_on(nodes, order), clang::sequence(order)]] iterator;
+```
+
+| Operation | Contract | Old iterators | Old `it->second` |
+|---|---|---|---|
+| `find`, `begin`, `end` | `returns_from(nodes = this.nodes, order = this.order)` | valid | valid |
+| `at` | `returns_from(this.nodes.second)` | valid | valid |
+| `rehash`, `reserve` | `invalidates(this.order)` | **invalid** | valid |
+| `clear` | `destroys(this.nodes, this.order)` | **invalid** | **invalid** |
+
+* Dereferencing an iterator needs both dependencies, but the reference keeps
+  only `nodes` (`returns_from(this.nodes)`), so it survives a rehash.
+* A lookup never depends on its key: `m.find(int(1))` is fine.
+* There is nothing about maps in Clang. `p->x` through a checked `operator->`
+  means `(*p).x`; the pointer itself can't be stored.
+* `order`'s element type is not part of the interface. It has to be some type
+  whose destruction is trivial.
+* These contracts are conditional (`lifetime_when`) on an integral key with
+  `std::hash`, `std::equal_to` and `std::allocator`, so no user code can run
+  during a lookup or a rehash. Other specializations work as usual in
+  unchecked code, and are rejected in checked code.
 
 ### Classic algorithms, callbacks, and copying
 
@@ -493,9 +524,10 @@ for header-free owners.
 | [`examples/place-sets/borrowed.cpp`](../examples/place-sets/borrowed.cpp), [`ranges.cpp`](../examples/place-sets/ranges.cpp) | `ranges::find` over temporary-backed `span`/`string_view`, and `vector(from_range, r)` over lazy transforms. |
 | [`examples/place-sets/table.cpp`](../examples/place-sets/table.cpp), [`checked-table.cpp`](../examples/place-sets/checked-table.cpp) | Self-referential tables across moves/copies and class-level `stores` invariants. |
 | [`examples/place-sets/owners.cpp`](../examples/place-sets/owners.cpp), [`dependencies.cpp`](../examples/place-sets/dependencies.cpp) | By-value owner storage flows (`owners.cpp`) and multi-dependency handles (`dependencies.cpp`). |
+| [`examples/place-sets/map.cpp`](../examples/place-sets/map.cpp) | What survives in a real `unordered_map`: iterators vs. references. |
 | [`examples/place-sets/vector.cpp`](../examples/place-sets/vector.cpp) | Standalone compile-only sketch of `vector` contracts without libc++ macros. |
-| `clang/test/SemaCXX/lifetime-place-*.cpp` | 28 header-free language tests covering every contract clause and inference rule. |
-| `libcxx/test/libcxx/**/lifetime-*.verify.cpp` | 21 libc++ verification tests across `vector`, `variant`, `algorithms`, and `ranges`. |
+| `clang/test/SemaCXX/lifetime-place-*.cpp` | 29 header-free language tests covering every contract clause and inference rule. |
+| `libcxx/test/libcxx/**/lifetime-*.verify.cpp` | 22 libc++ verification tests across `vector`, `unordered_map`, `variant`, `algorithms`, and `ranges`. |
 
 ---
 
@@ -544,9 +576,10 @@ for header-free owners.
   cleanup paths are not modeled.
 * **Audited libc++ slice only:** default allocators on `vector`, `string`
   (`char`, default traits), `string_view`, `span` (integral `T`), `variant`,
-  `back_insert_iterator`, `views::{all,filter,transform,split}`, and audited
-  classic/range algorithms. Custom allocators, associative containers
-  (`unordered_map`), `shared_ptr`, `vector<bool>`, `assign_range`/`append_range`/
+  `back_insert_iterator`, `views::{all,filter,transform,split}`, a few
+  operations of `unordered_map` with integral keys, and audited
+  classic/range algorithms. Custom allocators, other associative containers,
+  `shared_ptr`, `vector<bool>`, `assign_range`/`append_range`/
   `ranges::to`, and arbitrary user pointer graphs are not yet modeled.
 * **Lazy pipeline limits:** single-`return` unary lambdas with reference
   captures, at most one `transform` projection per pipeline, no passing a

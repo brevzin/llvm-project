@@ -769,7 +769,8 @@ template <class _Key, class _Tp>
 struct __hash_value_type;
 
 template <class _HashIterator>
-class __hash_map_iterator {
+class _LIBCPP_LIFETIME_HANDLE(__is_pointer(typename _HashIterator::pointer))
+    _LIBCPP_DEPENDS_ON(__nodes__, __order__) _LIBCPP_SEQUENCE(__order__) __hash_map_iterator {
   _HashIterator __i_;
 
   typedef __hash_node_types_from_iterator<_HashIterator> _NodeTypes;
@@ -785,19 +786,24 @@ public:
 
   _LIBCPP_HIDE_FROM_ABI __hash_map_iterator(_HashIterator __i) _NOEXCEPT : __i_(__i) {}
 
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this.__nodes__))
   _LIBCPP_HIDE_FROM_ABI reference operator*() const { return *__i_; }
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this.__nodes__))
   _LIBCPP_HIDE_FROM_ABI pointer operator->() const { return pointer_traits<pointer>::pointer_to(*__i_); }
 
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this))
   _LIBCPP_HIDE_FROM_ABI __hash_map_iterator& operator++() {
     ++__i_;
     return *this;
   }
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this))
   _LIBCPP_HIDE_FROM_ABI __hash_map_iterator operator++(int) {
     __hash_map_iterator __t(*this);
     ++(*this);
     return __t;
   }
 
+  _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__x, __y))
   friend _LIBCPP_HIDE_FROM_ABI bool operator==(const __hash_map_iterator& __x, const __hash_map_iterator& __y) {
     return __x.__i_ == __y.__i_;
   }
@@ -820,7 +826,8 @@ public:
 };
 
 template <class _HashIterator>
-class __hash_map_const_iterator {
+class _LIBCPP_LIFETIME_HANDLE(__is_pointer(typename _HashIterator::pointer))
+    _LIBCPP_DEPENDS_ON(__nodes__, __order__) _LIBCPP_SEQUENCE(__order__) __hash_map_const_iterator {
   _HashIterator __i_;
 
   typedef __hash_node_types_from_iterator<_HashIterator> _NodeTypes;
@@ -835,23 +842,29 @@ public:
   _LIBCPP_HIDE_FROM_ABI __hash_map_const_iterator() _NOEXCEPT {}
 
   _LIBCPP_HIDE_FROM_ABI __hash_map_const_iterator(_HashIterator __i) _NOEXCEPT : __i_(__i) {}
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__nodes__ = __i.__nodes__, __order__ = __i.__order__))
   _LIBCPP_HIDE_FROM_ABI
   __hash_map_const_iterator(__hash_map_iterator<typename _HashIterator::__non_const_iterator> __i) _NOEXCEPT
       : __i_(__i.__i_) {}
 
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this.__nodes__))
   _LIBCPP_HIDE_FROM_ABI reference operator*() const { return *__i_; }
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this.__nodes__))
   _LIBCPP_HIDE_FROM_ABI pointer operator->() const { return pointer_traits<pointer>::pointer_to(*__i_); }
 
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this))
   _LIBCPP_HIDE_FROM_ABI __hash_map_const_iterator& operator++() {
     ++__i_;
     return *this;
   }
+  _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this))
   _LIBCPP_HIDE_FROM_ABI __hash_map_const_iterator operator++(int) {
     __hash_map_const_iterator __t(*this);
     ++(*this);
     return __t;
   }
 
+  _LIBCPP_LIFETIME_TRUSTED(__same_sequence__(__x, __y))
   friend _LIBCPP_HIDE_FROM_ABI bool
   operator==(const __hash_map_const_iterator& __x, const __hash_map_const_iterator& __y) {
     return __x.__i_ == __y.__i_;
@@ -876,12 +889,23 @@ public:
 template <class _Key, class _Tp, class _Hash, class _Pred, class _Alloc>
 class unordered_multimap;
 
+// Nodes and the links between them are separate regions: rehashing changes the order of traversal without moving any
+// element. The contracts cover the audited cases only, in which no user-provided hash, equality or allocator can run.
+// Operations of the mapped type are checked at each use.
+#  define _LIBCPP_UNORDERED_MAP_AUDITED                                                                                \
+    _LIBCPP_LIFETIME_WHEN(__is_integral(_Key) && __is_same(_Hash, hash<_Key>) && __is_same(_Pred, equal_to<_Key>) &&   \
+                          __is_same(_Alloc, allocator<pair<const _Key, _Tp>>))
+#  define _LIBCPP_UNORDERED_MAP_POSITION                                                                               \
+    _LIBCPP_UNORDERED_MAP_AUDITED                                                                                      \
+    _LIBCPP_LIFETIME_TRUSTED(__returns_from__(__nodes__ = this.__nodes__, __order__ = this.__order__))
+
 template <class _Key,
           class _Tp,
           class _Hash  = hash<_Key>,
           class _Pred  = equal_to<_Key>,
           class _Alloc = allocator<pair<const _Key, _Tp> > >
-class unordered_map {
+class _LIBCPP_OWNS(__nodes__, pair<const _Key, _Tp>, __disjoint__)
+    _LIBCPP_OWNS(__order__, void*, __disjoint__) unordered_map {
 public:
   // types
   typedef _Key key_type;
@@ -934,6 +958,7 @@ public:
   template <class _Key2, class _Tp2, class _Hash2, class _Pred2, class _Alloc2>
   friend class unordered_multimap;
 
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_HIDE_FROM_ABI unordered_map() _NOEXCEPT_(is_nothrow_default_constructible<__table>::value) {}
   explicit _LIBCPP_HIDE_FROM_ABI
   unordered_map(size_type __n, const hasher& __hf = hasher(), const key_equal& __eql = key_equal());
@@ -980,6 +1005,7 @@ public:
 #  ifndef _LIBCPP_CXX03_LANG
   _LIBCPP_HIDE_FROM_ABI unordered_map(unordered_map&& __u) = default;
   _LIBCPP_HIDE_FROM_ABI unordered_map(unordered_map&& __u, const allocator_type& __a);
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED(__copies__(this.__nodes__, __il))
   _LIBCPP_HIDE_FROM_ABI unordered_map(initializer_list<value_type> __il);
   _LIBCPP_HIDE_FROM_ABI
   unordered_map(initializer_list<value_type> __il,
@@ -1024,6 +1050,7 @@ public:
   unordered_map(initializer_list<value_type> __il, size_type __n, const hasher& __hf, const allocator_type& __a)
       : unordered_map(__il, __n, __hf, key_equal(), __a) {}
 #  endif
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED()
   _LIBCPP_HIDE_FROM_ABI ~unordered_map() {
     static_assert(sizeof(std::__diagnose_unordered_container_requirements<_Key, _Hash, _Pred>(0)), "");
   }
@@ -1038,15 +1065,23 @@ public:
     return allocator_type(__table_.__node_alloc());
   }
 
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED()
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI bool empty() const _NOEXCEPT { return __table_.size() == 0; }
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED()
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI size_type size() const _NOEXCEPT { return __table_.size(); }
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI size_type max_size() const _NOEXCEPT { return __table_.max_size(); }
 
+  _LIBCPP_UNORDERED_MAP_POSITION
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI iterator begin() _NOEXCEPT { return __table_.begin(); }
+  _LIBCPP_UNORDERED_MAP_POSITION
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI iterator end() _NOEXCEPT { return __table_.end(); }
+  _LIBCPP_UNORDERED_MAP_POSITION
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI const_iterator begin() const _NOEXCEPT { return __table_.begin(); }
+  _LIBCPP_UNORDERED_MAP_POSITION
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI const_iterator end() const _NOEXCEPT { return __table_.end(); }
+  _LIBCPP_UNORDERED_MAP_POSITION
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI const_iterator cbegin() const _NOEXCEPT { return __table_.begin(); }
+  _LIBCPP_UNORDERED_MAP_POSITION
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI const_iterator cend() const _NOEXCEPT { return __table_.end(); }
 
   _LIBCPP_HIDE_FROM_ABI pair<iterator, bool> insert(const value_type& __x) { return __table_.__emplace_unique(__x); }
@@ -1158,6 +1193,7 @@ public:
   _LIBCPP_HIDE_FROM_ABI iterator erase(const_iterator __first, const_iterator __last) {
     return __table_.erase(__first.__i_, __last.__i_);
   }
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED(__destroys__(this.__nodes__, this.__order__))
   _LIBCPP_HIDE_FROM_ABI void clear() _NOEXCEPT { __table_.clear(); }
 
 #  if _LIBCPP_STD_VER >= 17
@@ -1213,7 +1249,9 @@ public:
   }
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI key_equal key_eq() const { return __table_.key_eq().key_eq(); }
 
+  _LIBCPP_UNORDERED_MAP_POSITION
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI iterator find(const key_type& __k) { return __table_.find(__k); }
+  _LIBCPP_UNORDERED_MAP_POSITION
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI const_iterator find(const key_type& __k) const { return __table_.find(__k); }
 #  if _LIBCPP_STD_VER >= 20
   template <class _K2,
@@ -1232,6 +1270,7 @@ public:
   }
 #  endif // _LIBCPP_STD_VER >= 20
 
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED()
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI size_type count(const key_type& __k) const {
     return __table_.__count_unique(__k);
   }
@@ -1246,6 +1285,7 @@ public:
 #  endif // _LIBCPP_STD_VER >= 20
 
 #  if _LIBCPP_STD_VER >= 20
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED()
   [[nodiscard]] _LIBCPP_HIDE_FROM_ABI bool contains(const key_type& __k) const { return find(__k) != end(); }
 
   template <class _K2,
@@ -1285,7 +1325,9 @@ public:
   _LIBCPP_HIDE_FROM_ABI mapped_type& operator[](key_type&& __k);
 #  endif
 
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this.__nodes__.second))
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI mapped_type& at(const key_type& __k);
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED(__returns_from__(this.__nodes__.second))
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI const mapped_type& at(const key_type& __k) const;
 
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI size_type bucket_count() const _NOEXCEPT { return __table_.bucket_count(); }
@@ -1312,7 +1354,9 @@ public:
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI float load_factor() const _NOEXCEPT { return __table_.load_factor(); }
   [[__nodiscard__]] _LIBCPP_HIDE_FROM_ABI float max_load_factor() const _NOEXCEPT { return __table_.max_load_factor(); }
   _LIBCPP_HIDE_FROM_ABI void max_load_factor(float __mlf) { __table_.max_load_factor(__mlf); }
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__order__))
   _LIBCPP_HIDE_FROM_ABI void rehash(size_type __n) { __table_.__rehash_unique(__n); }
+  _LIBCPP_UNORDERED_MAP_AUDITED _LIBCPP_LIFETIME_TRUSTED(__invalidates__(this.__order__))
   _LIBCPP_HIDE_FROM_ABI void reserve(size_type __n) { __table_.__reserve_unique(__n); }
 
 private:
@@ -1526,6 +1570,7 @@ unordered_map<_Key, _Tp, _Hash, _Pred, _Alloc>::unordered_map(unordered_map&& __
 }
 
 template <class _Key, class _Tp, class _Hash, class _Pred, class _Alloc>
+_LIBCPP_UNORDERED_MAP_AUDITED
 unordered_map<_Key, _Tp, _Hash, _Pred, _Alloc>::unordered_map(initializer_list<value_type> __il) {
   insert(__il.begin(), __il.end());
 }
@@ -1607,6 +1652,7 @@ _Tp& unordered_map<_Key, _Tp, _Hash, _Pred, _Alloc>::operator[](const key_type& 
 #  endif // _LIBCPP_CXX03_LANG
 
 template <class _Key, class _Tp, class _Hash, class _Pred, class _Alloc>
+_LIBCPP_UNORDERED_MAP_AUDITED
 _Tp& unordered_map<_Key, _Tp, _Hash, _Pred, _Alloc>::at(const key_type& __k) {
   iterator __i = find(__k);
   if (__i == end())
@@ -1615,12 +1661,16 @@ _Tp& unordered_map<_Key, _Tp, _Hash, _Pred, _Alloc>::at(const key_type& __k) {
 }
 
 template <class _Key, class _Tp, class _Hash, class _Pred, class _Alloc>
+_LIBCPP_UNORDERED_MAP_AUDITED
 const _Tp& unordered_map<_Key, _Tp, _Hash, _Pred, _Alloc>::at(const key_type& __k) const {
   const_iterator __i = find(__k);
   if (__i == end())
     std::__throw_out_of_range("unordered_map::at: key not found");
   return __i->second;
 }
+
+#  undef _LIBCPP_UNORDERED_MAP_POSITION
+#  undef _LIBCPP_UNORDERED_MAP_AUDITED
 
 template <class _Key, class _Tp, class _Hash, class _Pred, class _Alloc>
 inline _LIBCPP_HIDE_FROM_ABI void

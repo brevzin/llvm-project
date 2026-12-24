@@ -26,7 +26,9 @@ iterator operations and trusted storage primitives. It uses
 `copies(this.elements, src.elements)` for the vector and
 `copies(this.elements, range)` for `from_range`. The first two on assignment additionally
 check possible assignment into existing elements. No constructor needs an
-element-type whitelist.
+element-type whitelist. What a contract *doesn't* check has to be restricted
+instead, using `lifetime_when`: `erase` requires arithmetic elements because it
+assigns them, and `from_range` requires a range whose `++` and `==` are known.
 
 ```sh
 build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
@@ -54,8 +56,33 @@ build/bin/clang++ -std=c++26 -flifetime-checking -DBAD_DEPENDENCY \
 ```
 
 The second command should report `use of invalidated dependency 'limit'`.
-For the difference between using a dependency and returning one, see the
-[rehash model](../../ideas/place-sets-rehash.cpp).
+For the difference between using a dependency and returning one, see
+[the map below](#what-does-rehashing-invalidate).
+
+## What does rehashing invalidate?
+
+[map.cpp](map.cpp) uses the real `std::unordered_map`. An iterator depends on
+the `nodes` and on their `order`. A reference to an element depends only on
+its node:
+
+```cpp
+std::unordered_map<int, int> m{{1, 42}};
+auto it = m.find(1);
+int& x = it->second;
+m.rehash(100);
+++x;          // OK
+++it->second; // error: use of invalidated dependency 'order'
+```
+
+```sh
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
+    -Rlifetime-contract -fsyntax-only examples/place-sets/map.cpp
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
+    -DBAD_MAP -fsyntax-only examples/place-sets/map.cpp
+```
+
+The second command should fail. The functions in the example have no
+annotations. The checker doesn't know whether `find` succeeded.
 
 ## A new vector object needn't have new storage
 

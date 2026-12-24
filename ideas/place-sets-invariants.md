@@ -92,9 +92,11 @@ failures of the proposed contracts, not measurements on `unordered_map`.
 **Update after Step 41:** the third contract in the probe makes traversal
 state an independent named dependency rather than another possible origin.
 An iterator requires both; `read()` needs both for the operation but lends
-only the node. This replaces `anchored` instead of generalizing it. The
-next step is to check `find`, dereference, `rehash` and `clear` on the
-actual map. Start with audited hash, equality and
+only the node. This replaces `anchored` instead of generalizing it.
+
+**Update after Step 49:** `find`, dereference, `rehash` and `clear` now have
+these contracts on the [actual map](../examples/place-sets/map.cpp), with
+audited hash, equality and
 allocator operations. Don't claim precise `erase` until we can distinguish
 node identities. `extract` is harder still: an existing reference may stay
 valid but cannot be used while the node handle owns the element.

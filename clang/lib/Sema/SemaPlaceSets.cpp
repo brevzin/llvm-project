@@ -316,6 +316,13 @@ bool supportedElement(QualType T) {
   return T->isArithmeticType() || region(T) || scalarRecord(T);
 }
 
+// An overloaded operator-> lends a pointer to an element. Its referent can be
+// used at once, like that of operator*. This does not make such a pointer a
+// supported variable, parameter or stored handle.
+bool elementPointer(QualType T) {
+  return T->isPointerType() && supportedElement(T->getPointeeType());
+}
+
 // Stateless customization-point objects, default projections and empty
 // results can participate in checked calls without carrying a loan.
 bool stateless(QualType T) {
@@ -2582,7 +2589,7 @@ Value Checker::eval(const Expr *E, const Value *Init) {
     }
     auto *Field = dyn_cast<FieldDecl>(M->getMemberDecl());
     if (!Field ||
-        (M->isArrow() &&
+        (M->isArrow() && !elementPointer(M->getBase()->getType()) &&
          !isa<CXXThisExpr>(M->getBase()->IgnoreParenImpCasts())) ||
         Field->getType()->isReferenceType() || Field->getParent()->isUnion())
       return unsupported(E);
@@ -3805,9 +3812,9 @@ bool trustedContract(const FunctionDecl *F, Contract &C) {
     return !hasReceiver(F) && handleAdapter(F) && !P.Origin &&
            P.Projections.empty() && P.Any.isNull();
   }
-  if (T->isReferenceType() || supportedHandle(T))
-    return !C.From.empty() &&
-           (supportedHandle(T) || supportedElement(T.getNonReferenceType()));
+  if (T->isReferenceType() || supportedHandle(T) || elementPointer(T))
+    return !C.From.empty() && (supportedHandle(T) || elementPointer(T) ||
+                               supportedElement(T.getNonReferenceType()));
   return (T->isArithmeticType() || T->isVoidType()) && C.From.empty();
 }
 
