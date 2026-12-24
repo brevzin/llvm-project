@@ -1714,6 +1714,39 @@ order for a mutating argument against other potentially dependent arguments;
 only simple independent scalar reads are admitted alongside it. In particular
 this does not yet model arbitrary by-value records or owners of descriptors.
 
+### Step 39: where did the input allocation go?
+
+[Peter Dimov's examples](../examples/place-sets/owners.cpp) compare two
+functions with the same body, `if (b) return v; else return {};`, and two
+controls. For `V = std::vector<int>` the inferred summaries are:
+
+| Definition | Summary |
+|---|---|
+| `copy_or_empty(V const& v, bool b)` | `none` |
+| `value_or_empty(V v, bool b)` | `storage(v.elements -> result.elements \| destroyed)` |
+| `pass(V v) { return v; }` | `storage(v.elements -> result.elements)` |
+| `take_if(V& v, bool b)` returning `std::move(v)` or `{}` | `storage(v.elements -> result.elements \| v.elements)` |
+
+`v` on the left is the **parameter after initialization**. Passing `a` to
+`value_or_empty` copies it, so neither outcome affects old references into
+`a`. Passing `std::move(a)` transfers its allocation to the parameter. On
+one exit the parameter passes the allocation to the result; on the other it
+dies with the parameter. An old loan must be safe on *both* exits. This
+summary doesn't specialize on the value of `b`, even for literal `true`.
+
+With `take_if`, on the other hand, the source is still alive if the function
+returns an empty vector. The caller can keep using a saved reference until
+**either** possible owner releases the allocation. Discarding the result
+ends its lifetime at the semicolon. Unconditional relays substitute the
+caller's actual destination, including another return slot. When storage
+might be destroyed, the caller conservatively retires incoming loans;
+a wrapper can therefore summarize the effect as destruction alone.
+
+The checker tracks the entry allocation, not all future elements of the
+same owner. Clearing and refilling a vector before returning it does not
+revive a loan into the old generation. No result-storage flow is inferred
+from a borrowed return type or from the spelling of `move` alone.
+
 ### Open question: virtual dispatch
 
 [Step 10](place-sets-effects.md#6-from-templates-to-actual-runtime-erasure)

@@ -15,8 +15,23 @@ build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
 ```
 
 For the runtime checks and expected diagnostics, run `bash examples/place-sets/check.sh`.
-It also tests `count`, `uniq -c` and the three examples below.
+It also tests `count`, `uniq -c` and the examples below.
 **The negative cases are compile-only.**
+
+## A new vector object needn't have new storage
+
+[owners.cpp](owners.cpp) compares Peter Dimov's `const&` and by-value
+parameters. Both functions return `v` or `{}`. Only the by-value version can
+pass the parameter's allocation to the result. The parameter itself may have
+been copied or moved into. See the inferred summaries, then the two rejected
+uses, with:
+
+```sh
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
+    -Rlifetime-contract -fsyntax-only examples/place-sets/owners.cpp
+build/bin/clang++ -std=c++26 -stdlib=libc++ -flifetime-checking \
+    -DBAD_OWNER -fsyntax-only examples/place-sets/owners.cpp
+```
 
 ## What survives a move or a temporary pipeline?
 

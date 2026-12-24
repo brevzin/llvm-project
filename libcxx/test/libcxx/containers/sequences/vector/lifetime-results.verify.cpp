@@ -50,6 +50,51 @@ int temporary() {
   auto r = value_or_empty(V{1, 2}, true);
   return r[0];
 }
+V identity(V v) { return v; }
+V take(V& v) { return std::move(v); }
+V relay_owner(V& v) { return identity(std::move(v)); }
+V maybe_take(V& v, bool b) {
+  if (b)
+    return std::move(v);
+  return {};
+}
+int transfer() {
+  V a{1};
+  int& x = a[0];
+  auto b = relay_owner(a);
+  a.clear();
+  ++x;
+  auto c = take(b);
+  b.clear();
+  ++x;
+  c.clear(); // expected-note {{borrow invalidated here}}
+  return x; // expected-error {{use of invalidated borrow}}
+}
+int conditional_transfer(bool b) {
+  V a{1};
+  int& x = a[0];
+  auto r = maybe_take(a, b);
+  ++x;
+  r.clear(); // expected-note {{borrow invalidated here}}
+  return x; // expected-error {{use of invalidated borrow}}
+}
+int lose_result() {
+  V a{1};
+  int& x = a[0];
+  (void)identity(std::move(a)); // expected-note {{borrow invalidated here}}
+  return x; // expected-error {{use of invalidated borrow}}
+}
+V replace(V v) {
+  v.clear();
+  v.push_back(42);
+  return v;
+}
+int old_generation() {
+  V a{1};
+  int& x = a[0];
+  auto r = replace(std::move(a)); // expected-note {{borrow invalidated here}}
+  return r[0] + x; // expected-error {{use of invalidated borrow}}
+}
 V explicit_copy(const V& v) { return V(v); }
 V nonempty() { return {1, 2, 3}; }
 V repeated() { return V(3, 42); }

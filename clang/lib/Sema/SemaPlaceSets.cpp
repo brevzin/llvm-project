@@ -208,6 +208,15 @@ const LifetimeOwnsAttr *singleRegion(const CXXRecordDecl *D) {
   return Only;
 }
 
+const LifetimeOwnsAttr *scalarStorage(QualType T) {
+  auto *D = record(T);
+  auto *A = D ? singleRegion(D) : nullptr;
+  if (!A || !A->getLayout() || A->getPackIndex() >= 0 ||
+      !A->getElement()->isArithmeticType())
+    return nullptr;
+  return A;
+}
+
 const LifetimeCheckedAttr *invariant(const CXXRecordDecl *D) {
   auto *A = D ? D->getAttr<LifetimeCheckedAttr>() : nullptr;
   return A && !A->getContract().empty() ? A : nullptr;
@@ -383,6 +392,7 @@ struct Inference {
   struct Flow {
     Path Before;
     SmallVector<Path, 2> After;
+    bool MayDie = false;
   };
   SmallVector<Flow, 0> Flows;
 };
@@ -503,10 +513,8 @@ struct Contract : Effects {
       // A value parameter owns a distinct object but can receive storage
       // with live caller loans. Exclude other potential aliases for now.
       if (!T->isReferenceType() && region(T)) {
-        auto *A = singleRegion(D);
-        if (isa<CXXMethodDecl>(F) || F->isOverloadedOperator() || !A ||
-            !A->getLayout() || A->getPackIndex() >= 0 ||
-            !A->getElement()->isArithmeticType() ||
+        if (isa<CXXMethodDecl>(F) || F->isOverloadedOperator() ||
+            !scalarStorage(T) ||
             llvm::any_of(F->parameters(), [P](const ParmVarDecl *Other) {
               return Other != P && !Other->getType()->isArithmeticType();
             }))
@@ -1468,7 +1476,6 @@ class Checker {
   struct Witness {
     Slot Key;
     Inference::Flow Flow;
-    bool Lost = false;
   };
   struct Sink {
     CollectionKey Key;
@@ -1941,15 +1948,21 @@ class Checker {
       checkStores(Loc, Returning);
     for (auto &W : Witnesses) {
       const Value &V = Slots.at(W.Key);
-      if (V.Dead.isValid())
-        W.Lost = true;
+      if (V.Dead.isValid()) {
+        W.Flow.MayDie = true;
+        continue;
+      }
       for (const Place &P : V.Sources) {
-        // Storage still owned by a local dies on the way out.
-        if (!P.external() || !trackable(P)) {
-          W.Lost = true;
+        // The result is a destination in its own right. Other local owners,
+        // including value parameters, are destroyed on the way out.
+        Path Out{Path::Result, false, P.Path};
+        if (P.external() && trackable(P))
+          Out = inputPath(P, Loc);
+        else if (!Returning || !P.sameRoot(Place{}) || P.Any ||
+                 !llvm::is_contained(Spec.Infer->ResultRegions, P.Path)) {
+          W.Flow.MayDie = true;
           continue;
         }
-        Path Out = inputPath(P, Loc);
         if (!llvm::is_contained(W.Flow.After, Out))
           W.Flow.After.push_back(Out);
       }
@@ -2066,7 +2079,7 @@ public:
     if (statement(Function->getBody()))
       checkExit(Function->getBody()->getEndLoc());
     if (Spec.Infer && !Failed) {
-      if (MovedInput)
+      if (MovedInput || Spec.Infer->OwnerParameter)
         finishStorage();
       finishStores(Function->getEndLoc());
       QualType T = Function->getReturnType();
@@ -2187,6 +2200,8 @@ void Checker::reportContract() const {
         OS << " | ";
       path(Flow.After[I]);
     }
+    if (Flow.MayDie)
+      OS << " | destroyed";
     OS << ')';
   }
   for (const auto &R : Spec.Infer->Reads) {
@@ -3359,17 +3374,10 @@ void Checker::applyEffects(const Effects &E, const FunctionDecl *F,
 // ordinary slot dataflow. Restrict exported transfers to independent owners
 // of scalars: no hidden input loan can refer to a different generation.
 void Checker::trackStorage() {
-  if (auto *P = Spec.Infer->OwnerParameter) {
-    auto *A = singleRegion(record(P->getType()));
-    Path In{P->getFunctionScopeIndex(), false, {A}};
-    Witnesses.push_back({{P, A}, {In, {}}});
-    Slots[{P, A}] = bind(In, Inputs);
-    // Even an untouched allocation dies with the parameter at normal exit.
-    MovedInput = true;
-    return;
-  }
+  QualType Result = Function->getReturnType();
   if (hasReceiver(Function) || Spec.Infer->Callable ||
-      !Function->getReturnType()->isVoidType() ||
+      (!Spec.Infer->OwnerParameter && !Result->isVoidType() &&
+       (Result->isReferenceType() || !scalarStorage(Result))) ||
       isa<CXXConstructorDecl>(Function))
     return;
   SmallVector<Witness, 0> Tracked;
@@ -3377,17 +3385,11 @@ void Checker::trackStorage() {
     QualType T = Param->getType();
     if (T->isArithmeticType())
       continue;
-    auto *D = record(T);
-    if (!T->isReferenceType() || !D ||
-        T.getNonReferenceType().isConstQualified())
+    auto *A = scalarStorage(T);
+    if (!A ||
+        (Param != Spec.Infer->OwnerParameter &&
+         (!T->isReferenceType() || T.getNonReferenceType().isConstQualified())))
       return;
-    auto *A = D->getAttr<LifetimeOwnsAttr>();
-    if (!A || !A->getLayout() || !A->getElement()->isArithmeticType() ||
-        A->getPackIndex() >= 0)
-      return;
-    for (auto *Other : D->specific_attrs<LifetimeOwnsAttr>())
-      if (Other != A)
-        return;
     Path In{Param->getFunctionScopeIndex(), false, {A}};
     Tracked.push_back({{Param, A}, {In, {}}});
   }
@@ -3414,12 +3416,14 @@ void Checker::finishStorage() {
     llvm::erase_if(Spec.Kills, [&](const Path &P) {
       return In.Param == P.Param && In.Projections == P.Projections;
     });
-    if (W.Lost || W.Flow.After.empty()) {
+    if (!W.Flow.After.empty() &&
+        (W.Flow.After.size() != 1 || !(W.Flow.After.front() == In))) {
+      Spec.Infer->Flows.push_back(std::move(W.Flow));
+    } else if (W.Flow.MayDie || W.Flow.After.empty()) {
       Path Dead = In;
       Dead.Destroys = true;
       Spec.Kills.push_back(Dead);
-    } else if (W.Flow.After.size() != 1 || !(W.Flow.After.front() == In))
-      Spec.Infer->Flows.push_back(std::move(W.Flow));
+    }
   }
 }
 
@@ -3887,12 +3891,24 @@ Value Checker::apply(const FunctionDecl *F, ArrayRef<Value> Args,
   }
   if (C.Infer && !C.Infer->Flows.empty()) {
     SmallVector<StorageFlow, 2> Flows;
+    // A discarded owner still lives to the end of the full-expression.
+    Value Temporary;
+    if (!Init && Call)
+      Temporary = Value(Place{nullptr, Call});
+    const Value &Result = Init ? *Init : Temporary;
     for (const auto &F : C.Infer->Flows) {
       Value Before = bind(F.Before, Args);
       Value After;
-      for (const auto &P : F.After)
-        After.merge(bind(P, Args));
-      if (!Before.hasUniquePath() || !trackable(Before.Sources.front()) ||
+      bool Lost = F.MayDie;
+      for (const auto &P : F.After) {
+        if (P.Param == Path::Result) {
+          Lost |= Result.Sources.empty();
+          After.merge(Result.project(P.Projections));
+        } else
+          After.merge(bind(P, Args));
+      }
+      if (Lost || !Before.hasUniquePath() ||
+          !trackable(Before.Sources.front()) ||
           !llvm::all_of(After.Sources,
                         [&](const Place &P) { return trackable(P); })) {
         Path Dead = F.Before;

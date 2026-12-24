@@ -21,7 +21,7 @@ Box copy(const Box &v, bool b) { // inspect-remark {{inferred lifetime contract 
     return v;
   return {};
 }
-Box value(Box v, bool b) {
+Box value(Box v, bool b) { // inspect-remark {{storage(v.items -> result.items | destroyed)}}
   if (b)
     return v;
   return {};
@@ -44,6 +44,36 @@ void conditional(bool b) {
   Box a(1);
   int &x = a.item();
   auto r = value(move(a), b); // expected-note {{borrow invalidated here}}
+  ++x; // expected-error {{use of invalidated borrow}}
+}
+Box identity(Box v) { return v; } // inspect-remark {{storage(v.items -> result.items)}}
+Box take(Box &v) { return move(v); } // inspect-remark {{storage(v.items -> result.items)}}
+Box relay(Box &v) { return identity(move(v)); } // inspect-remark {{storage(v.items -> result.items)}}
+Box maybe(Box &v, bool b) { // inspect-remark {{storage(v.items -> result.items | v.items)}}
+  if (b) return move(v);
+  return {};
+}
+void follows_result() {
+  Box v(1);
+  int &x = v.item();
+  auto r = relay(v);
+  v.reset();
+  ++x;
+  r.reset(); // expected-note {{borrow invalidated here}}
+  ++x; // expected-error {{use of invalidated borrow}}
+}
+void either_owner(bool b) {
+  Box v(1);
+  int &x = v.item();
+  auto r = maybe(v, b);
+  ++x;
+  v.reset(); // expected-note {{borrow invalidated here}}
+  ++x; // expected-error {{use of invalidated borrow}}
+}
+void discarded() {
+  Box v(1);
+  int &x = v.item();
+  (void)take(v), ++x; // expected-note {{borrow invalidated here}}
   ++x; // expected-error {{use of invalidated borrow}}
 }
 Box construct() { return {42}; }
